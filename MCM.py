@@ -9215,13 +9215,15 @@ def run_interactive_wizard(
     print("=" * 60)
     action = prompt_choice(
         "Action",
-        ("client", "server", "search", "tui", "gui"),
+        ("client", "server", "search", "tui", "gui", "webui"),
         "client",
     )
     if action == "tui":
         return run_tui(meta_dir=meta_dir, mods_cache_dir=mods_cache_dir, cf_api_key=cf_api_key)
     if action == "gui":
         return run_gui(meta_dir=meta_dir, mods_cache_dir=mods_cache_dir, cf_api_key=cf_api_key)
+    if action == "webui":
+        return run_webui(meta_dir=meta_dir, mods_cache_dir=mods_cache_dir, cf_api_key=cf_api_key)
 
     if action == "search":
         q = prompt_value("Search query (blank to browse)", "") or ""
@@ -11629,7 +11631,17 @@ class LauncherPygameGUI:
         self.modal: dict | None = None
         self._hitboxes: list[tuple[object, object]] = []
         self._scroll_zones: list[tuple[object, object]] = []
+        self._splitters: list[tuple[str, str, object]] = []
         self._mouse_pos = (0, 0)
+
+        # Resizable panel layout state
+        self.rail_width = 212
+        self.inspector_width = 278
+        self.facet_width = 212
+        self._active_drag: dict | None = None
+        self._cursor_kind = "arrow"
+        self._console_expanded = False
+        self._saved_log_height = self.log_height
         self._last_click_time = 0.0
         self._last_click_tag: str | None = None
 
@@ -12312,6 +12324,7 @@ class LauncherPygameGUI:
             ("Go to Modpacks", "NAV | 4", lambda: self._switch_tab(3)),
             ("Go to System & Account", "NAV | 5", lambda: self._switch_tab(4)),
             ("Toggle Dev Console Drawer", "VIEW | `", self._toggle_console_drawer),
+            ("Reset Resizable Panel Sizes", "VIEW", self._reset_panel_layout),
             (
                 f"Toggle Real Icons (currently {'ON' if self.show_real_icons else 'OFF'})",
                 "VIEW",
@@ -12463,6 +12476,106 @@ class LauncherPygameGUI:
         }
         self.focused_input = None
 
+    def _get_panel_size(self, name: str) -> int:
+        if name == "rail":
+            return int(self.rail_width)
+        if name == "console":
+            return int(self.log_height)
+        if name == "inspector":
+            return int(self.inspector_width)
+        if name == "facets":
+            return int(self.facet_width)
+        return 200
+
+    def _apply_panel_drag(self, pos: tuple[int, int]) -> None:
+        if not self._active_drag:
+            return
+        name = self._active_drag["name"]
+        sx, sy = self._active_drag["start_pos"]
+        start_val = int(self._active_drag["start_val"])
+        dx = pos[0] - sx
+        dy = pos[1] - sy
+
+        if name == "rail":
+            max_rail = max(180, min(380, self.width - 520))
+            self.rail_width = max(156, min(max_rail, start_val + dx))
+        elif name == "console":
+            max_con = max(120, self.height - 220)
+            self.log_height = max(96, min(max_con, start_val - dy))
+            self._console_expanded = False
+        elif name == "inspector":
+            self.inspector_width = max(210, min(480, start_val - dx))
+        elif name == "facets":
+            self.facet_width = max(168, min(360, start_val + dx))
+
+    def _draw_splitter(self, surf, name: str, orient: str, rect, active: bool) -> None:
+        """Draws and registers a draggable splitter handle (orient: 'h' for left/right, 'v' for up/down)."""
+        if not active:
+            return
+        pg = self.pg
+        self._splitters.append((name, orient, rect))
+        is_drag = bool(self._active_drag and self._active_drag.get("name") == name)
+        hovered = is_drag or rect.collidepoint(self._mouse_pos)
+        if hovered:
+            col = self.C_ACCENT if is_drag else self.C_BORDER_HI
+            if orient == "h":
+                cx = rect.centerx
+                pg.draw.line(surf, col, (cx, rect.y + 4), (cx, rect.bottom - 4), 2)
+                pg.draw.rect(surf, col, pg.Rect(cx - 2, rect.centery - 14, 4, 28), border_radius=2)
+            else:
+                cy = rect.centery
+                pg.draw.line(surf, col, (rect.x + 4, cy), (rect.right - 4, cy), 2)
+                pg.draw.rect(surf, col, pg.Rect(rect.centerx - 18, cy - 2, 36, 4), border_radius=2)
+        else:
+            # Subtle centered grip pill so splitters are discoverable without visual clutter
+            if orient == "h":
+                pg.draw.rect(surf, self.C_BORDER, pg.Rect(rect.centerx - 1, rect.centery - 10, 2, 20))
+            else:
+                pg.draw.rect(surf, self.C_BORDER, pg.Rect(rect.centerx - 14, rect.centery - 1, 28, 2))
+
+    def _update_cursor(self) -> None:
+        """Switches the OS mouse cursor to a resize arrow when hovering or dragging a splitter."""
+        pg = self.pg
+        desired = "arrow"
+        if self._active_drag:
+            desired = "ew" if self._active_drag["orient"] == "h" else "ns"
+        elif self.modal is None:
+            for _name, orient, rect in self._splitters:
+                if rect.collidepoint(self._mouse_pos):
+                    desired = "ew" if orient == "h" else "ns"
+                    break
+        if desired == self._cursor_kind:
+            return
+        self._cursor_kind = desired
+        try:
+            cur_map = {
+                "arrow": pg.SYSTEM_CURSOR_ARROW,
+                "ew": pg.SYSTEM_CURSOR_SIZEWE,
+                "ns": pg.SYSTEM_CURSOR_SIZENS,
+            }
+            pg.mouse.set_cursor(cur_map[desired])
+        except Exception:
+            pass
+
+    def _toggle_console_expand_pg(self) -> None:
+        max_con = max(160, self.height - 220)
+        if not self._console_expanded:
+            self._saved_log_height = self.log_height
+            self.log_height = max(220, int(self.height * 0.62))
+            self.log_height = min(self.log_height, max_con)
+            self._console_expanded = True
+        else:
+            self.log_height = max(96, min(max_con, self._saved_log_height))
+            self._console_expanded = False
+
+    def _reset_panel_layout(self) -> None:
+        self.rail_width = 212
+        self.inspector_width = 278
+        self.facet_width = 212
+        self.log_height = 175
+        self._console_expanded = False
+        self.status_msg = "Reset all panel sizes to defaults."
+
     def _toggle_console_drawer(self) -> None:
         self.log_open = not self.log_open
         if self.log_open:
@@ -12502,16 +12615,18 @@ class LauncherPygameGUI:
         pg = self.pg
         self._hitboxes = []
         self._scroll_zones = []
+        self._splitters = []
         screen.fill(self.C_BG)
 
-        rail_w = 212
+        rail_w = max(156, min(380, int(self.rail_width), self.width - 520))
         header_h = 54
         status_h = 26
-        drawer_h = self.log_height if self.log_open else 0
+        max_drawer_h = max(110, self.height - header_h - status_h - 140)
+        drawer_h = max(96, min(max_drawer_h, int(self.log_height))) if self.log_open else 0
         main_x = rail_w
         main_w = self.width - rail_w
         content_y = header_h
-        content_h = max(200, self.height - header_h - drawer_h - status_h)
+        content_h = max(140, self.height - header_h - drawer_h - status_h)
         bg_active = self.modal is None
 
         # 1. Left Modrinth-Style Navigation Rail
@@ -12728,6 +12843,19 @@ class LauncherPygameGUI:
             drawer_rect = pg.Rect(main_x, self.height - status_h - drawer_h, main_w, drawer_h)
             self._render_console_drawer(screen, drawer_rect, bg_active)
 
+        # Draggable splitters for Left Rail and Bottom Console Drawer
+        self._draw_splitter(
+            screen, "rail", "h", pg.Rect(rail_w - 4, 0, 8, self.height - status_h), bg_active
+        )
+        if self.log_open and drawer_h > 0:
+            self._draw_splitter(
+                screen,
+                "console",
+                "v",
+                pg.Rect(main_x, self.height - status_h - drawer_h - 4, main_w, 8),
+                bg_active,
+            )
+
         # 5. Neovim / tmux-Style Bottom Statusline
         self._render_statusline(screen, pg.Rect(0, self.height - status_h, self.width, status_h))
 
@@ -12749,8 +12877,19 @@ class LauncherPygameGUI:
             lbl += f"  (SERVER PID {self.runner.active_pid} — stdin live)"
         elif self.runner.active_pid:
             lbl += f"  (CLIENT PID {self.runner.active_pid})"
-        self._draw_text(screen, self.f_mono_b, lbl, hdr.x + 26, hdr.y + 6, self.C_TEXT, max_px=hdr.w - 220)
+        self._draw_text(screen, self.f_mono_b, lbl, hdr.x + 26, hdr.y + 6, self.C_TEXT, max_px=hdr.w - 296)
 
+        self._button(
+            screen,
+            pg.Rect(hdr.right - 224, hdr.y + 3, 70, 20),
+            "Restore" if self._console_expanded else "Expand",
+            self._toggle_console_expand_pg,
+            bg=self.C_CARD,
+            hover_bg=self.C_CARD_HOVER,
+            fg=self.C_CYAN,
+            font=self.f_mono_sm,
+            register=active,
+        )
         self._button(
             screen,
             pg.Rect(hdr.right - 148, hdr.y + 3, 66, 20),
@@ -12946,7 +13085,7 @@ class LauncherPygameGUI:
 
         body_y = y + 44
         body_h = max(100, h - 44)
-        inspector_w = 278 if w >= 720 else 0
+        inspector_w = max(210, min(480, int(self.inspector_width), w - 320)) if w >= 620 else 0
         grid_w = w - (inspector_w + 14 if inspector_w else 0)
 
         grid_rect = pg.Rect(x, body_y, grid_w, body_h)
@@ -13073,8 +13212,11 @@ class LauncherPygameGUI:
             screen.set_clip(old_clip)
             self._draw_scrollbar(screen, grid_rect, total_rows, visible_rows, self.profile_scroll)
 
-        # Right-hand Instance Inspector Panel
+        # Right-hand Instance Inspector Panel + Draggable Splitter
         if inspector_w > 0:
+            self._draw_splitter(
+                screen, "inspector", "h", pg.Rect(grid_rect.right + 3, body_y, 8, body_h), active
+            )
             insp = pg.Rect(grid_rect.right + 14, body_y, inspector_w, body_h)
             self._draw_rect(screen, self.C_SURFACE, insp, radius=9)
             self._draw_rect(screen, self.C_BORDER, insp, radius=9, border=1)
@@ -13282,16 +13424,19 @@ class LauncherPygameGUI:
         pad = 14
         x, y, w, h = area.x + pad, area.y + 12, area.w - pad * 2, area.h - 20
 
-        facet_w = 212 if w >= 720 else 0
+        facet_w = max(168, min(360, int(self.facet_width), w - 380)) if w >= 620 else 0
         feed_x = x + (facet_w + 14 if facet_w else 0)
         feed_w = w - (facet_w + 14 if facet_w else 0)
 
-        # Left Facet Filter Sidebar (Modrinth App style)
+        # Left Facet Filter Sidebar (Modrinth App style) + Draggable Splitter
         if facet_w > 0:
             facet_rect = pg.Rect(x, y, facet_w, h)
             self._draw_rect(screen, self.C_SURFACE, facet_rect, radius=9)
             self._draw_rect(screen, self.C_BORDER, facet_rect, radius=9, border=1)
             self._render_search_facets(screen, facet_rect, active)
+            self._draw_splitter(
+                screen, "facets", "h", pg.Rect(x + facet_w + 3, y, 8, h), active
+            )
 
         # Top Search Bar + Sort + Pagination
         q_w = max(140, feed_w - 222)
@@ -14683,8 +14828,28 @@ class LauncherPygameGUI:
                             if z_rect.collidepoint(self._mouse_pos):
                                 z_cb(event.y)
                                 break
+                    elif event.type == pg.MOUSEMOTION:
+                        if self._active_drag is not None:
+                            self._apply_panel_drag(event.pos)
+                    elif event.type == pg.MOUSEBUTTONUP:
+                        if event.button == 1 and self._active_drag is not None:
+                            self._active_drag = None
                     elif event.type == pg.MOUSEBUTTONDOWN:
                         if event.button == 1:
+                            started_drag = False
+                            if self.modal is None:
+                                for s_name, s_orient, s_rect in self._splitters:
+                                    if s_rect.collidepoint(event.pos):
+                                        self._active_drag = {
+                                            "name": s_name,
+                                            "orient": s_orient,
+                                            "start_pos": event.pos,
+                                            "start_val": self._get_panel_size(s_name),
+                                        }
+                                        started_drag = True
+                                        break
+                            if started_drag:
+                                continue
                             clicked_any = False
                             for rect, cb in reversed(self._hitboxes):
                                 if rect.collidepoint(event.pos):
@@ -14701,6 +14866,7 @@ class LauncherPygameGUI:
                                     break
 
                 self._render(screen)
+                self._update_cursor()
                 pg.display.flip()
                 clock.tick(30)
             return 0
@@ -15779,6 +15945,1787 @@ def run_gui(
         ) from exc
 
 
+
+
+# ============================================================
+# STEP 8: ZERO-DEPENDENCY BROWSER WEB UI (`webui` / `web`)
+# ============================================================
+
+WEBUI_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Minecraft Launcher WebUI</title>
+<style>
+  :root {
+    --bg: #13151a;
+    --rail: #181b21;
+    --surface: #1d2028;
+    --card: #232731;
+    --card-hover: #2b303c;
+    --card-active: #1c362c;
+    --border: #323846;
+    --border-hi: #464e60;
+    --accent: #1bd96a;
+    --accent-hover: #34e87e;
+    --accent-dark: #102a1e;
+    --cyan: #38bdf8;
+    --blue: #3b82f6;
+    --amber: #f59e0b;
+    --danger: #ef4444;
+    --danger-hover: #f86666;
+    --text: #ecf0f7;
+    --muted: #9aa5b8;
+    --dim: #687286;
+    --input: #101217;
+    --log-bg: #0d0f14;
+    --rail-w: 224px;
+    --console-h: 195px;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+  }
+  .mono { font-family: "JetBrains Mono", "Cascadia Code", Consolas, ui-monospace, monospace; }
+
+  .app { display: flex; flex-direction: column; height: 100vh; width: 100vw; }
+  .main-row { display: flex; flex: 1; min-height: 0; overflow: hidden; }
+
+  /* Left Navigation Rail */
+  .rail {
+    width: var(--rail-w); min-width: 165px; max-width: 380px;
+    background: var(--rail); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; padding: 12px; gap: 10px;
+    flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 2px 4px; }
+  .brand-badge {
+    width: 32px; height: 32px; border-radius: 8px;
+    background: var(--accent-dark); border: 1px solid var(--accent);
+    color: var(--accent); display: grid; place-items: center; font-weight: 800;
+  }
+  .brand-title { font-weight: 700; font-size: 14px; line-height: 1.1; }
+  .brand-sub { color: var(--accent); font-size: 11px; }
+
+  .cmd-trigger {
+    background: var(--input); border: 1px solid var(--border); color: var(--muted);
+    border-radius: 7px; padding: 7px 10px; cursor: pointer;
+    display: flex; justify-content: space-between; align-items: center; font-size: 11px;
+  }
+  .cmd-trigger:hover { border-color: var(--border-hi); color: var(--text); }
+
+  .nav-label { color: var(--dim); font-size: 10px; letter-spacing: .08em; padding: 4px 6px 0; }
+  .nav-list { display: flex; flex-direction: column; gap: 4px; }
+  .nav-btn {
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    border-radius: 7px; padding: 8px 10px; cursor: pointer; text-align: left;
+    display: flex; justify-content: space-between; align-items: center; font-weight: 500;
+  }
+  .nav-btn:hover { background: var(--card); color: var(--text); }
+  .nav-btn.active {
+    background: var(--card-active); border-color: #245c40; color: var(--text); font-weight: 600;
+  }
+  .nav-btn.active .nav-key { color: var(--accent); }
+  .nav-key { font-size: 11px; color: var(--dim); }
+
+  .active-dock {
+    margin-top: auto; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .active-dock.running { border-color: var(--accent); }
+  .dock-hdr { display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--dim); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
+  .dot.running { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  .dot.busy { background: var(--amber); }
+
+  /* Splitters */
+  .splitter-v {
+    width: 6px; cursor: col-resize; background: transparent; flex-shrink: 0;
+    position: relative; margin: 0 -3px; z-index: 5;
+  }
+  .splitter-v:hover::after, .splitter-v.dragging::after {
+    content: ""; position: absolute; inset: 0 2px; background: var(--accent);
+  }
+  .splitter-h {
+    height: 6px; cursor: row-resize; background: transparent; flex-shrink: 0;
+    position: relative; margin: -3px 0; z-index: 5;
+  }
+  .splitter-h:hover::after, .splitter-h.dragging::after {
+    content: ""; position: absolute; inset: 2px 0; background: var(--accent);
+  }
+
+  /* Right Workspace */
+  .workspace { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .topbar {
+    height: 54px; background: var(--surface); border-bottom: 1px solid var(--border);
+    padding: 0 18px; display: flex; align-items: center; gap: 10px; flex-shrink: 0;
+  }
+  .topbar-title { font-size: 17px; font-weight: 700; }
+  .busy-pill {
+    font-size: 11px; padding: 3px 9px; border-radius: 999px;
+    background: #302612; border: 1px solid #785618; color: var(--amber);
+    display: none;
+  }
+  .busy-pill.show { display: inline-flex; align-items: center; gap: 6px; }
+  .topbar-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+
+  /* Buttons & Inputs */
+  .btn {
+    background: var(--card); border: 1px solid var(--border); color: var(--text);
+    border-radius: 7px; padding: 7px 12px; cursor: pointer; font-weight: 600;
+    font-size: 12px; display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn:hover:not(:disabled) { background: var(--card-hover); border-color: var(--border-hi); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #0a140e; }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .btn-blue { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .btn-danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+  .btn-danger:hover:not(:disabled) { background: var(--danger-hover); }
+  .btn-ghost-danger { background: #34181c; border-color: #6e2a2e; color: #f87171; }
+  .btn-ghost-danger:hover:not(:disabled) { background: var(--danger); color: #fff; }
+  .btn-on { background: var(--card-active); border-color: var(--accent); color: var(--accent); }
+  .btn-sm { padding: 4px 9px; font-size: 11px; }
+
+  input[type="text"], input[type="number"], input[type="password"], select {
+    background: var(--input); border: 1px solid var(--border); color: var(--text);
+    border-radius: 6px; padding: 7px 10px; font-size: 12px; outline: none;
+  }
+  input:focus, select:focus { border-color: var(--accent); }
+
+  /* Content Views */
+  .view-area { flex: 1; min-height: 0; overflow: hidden; padding: 14px 16px; display: flex; flex-direction: column; }
+  .view { display: none; flex: 1; min-height: 0; flex-direction: column; gap: 12px; overflow: hidden; }
+  .view.active { display: flex; }
+
+  .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .panel {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 9px;
+    padding: 12px; overflow: auto;
+  }
+
+  /* Profiles Grid + Inspector */
+  .profiles-layout { display: flex; gap: 14px; flex: 1; min-height: 0; overflow: hidden; }
+  .profile-grid-wrap { flex: 1; min-width: 0; overflow: auto; }
+  .profile-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px;
+  }
+  .pcard {
+    background: var(--card); border: 1px solid var(--border); border-radius: 9px;
+    padding: 12px; cursor: pointer; display: flex; flex-direction: column; gap: 8px;
+    transition: border-color .12s, background .12s;
+  }
+  .pcard:hover { background: var(--card-hover); border-color: var(--border-hi); }
+  .pcard.selected { background: var(--card-active); border-color: var(--accent); }
+  .pcard-top { display: flex; gap: 10px; align-items: center; }
+  .tile-icon {
+    width: 42px; height: 42px; border-radius: 8px; flex-shrink: 0;
+    background: var(--input); border: 1px solid var(--border-hi);
+    display: grid; place-items: center; font-weight: 800; overflow: hidden;
+  }
+  .tile-icon img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .pill {
+    display: inline-block; padding: 2px 7px; border-radius: 5px; font-size: 11px;
+    background: #181c24; border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.cli { background: var(--accent-dark); color: var(--accent); border-color: #245c40; }
+  .pill.srv { background: #1e3456; color: var(--cyan); border-color: #2c4c7c; }
+  .inspector { width: 290px; flex-shrink: 0; display: flex; flex-direction: column; gap: 8px; overflow: auto; }
+  .kv-row { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
+  .kv-k { color: var(--dim); }
+  .kv-v { color: var(--text); text-align: right; word-break: break-all; }
+
+  /* Discover 2-Column Layout */
+  .discover-layout { display: flex; gap: 14px; flex: 1; min-height: 0; overflow: hidden; }
+  .facets { width: 224px; flex-shrink: 0; overflow: auto; display: flex; flex-direction: column; gap: 12px; }
+  .facet-title { font-size: 11px; font-weight: 700; color: var(--muted); margin-bottom: 6px; }
+  .chip-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+  .chip {
+    background: var(--card); border: 1px solid var(--border); color: var(--muted);
+    border-radius: 6px; padding: 4px 6px; font-size: 11px; cursor: pointer; text-align: center;
+  }
+  .chip:hover { background: var(--card-hover); color: var(--text); }
+  .chip.on { background: var(--card-active); border-color: var(--accent); color: var(--accent); }
+  .feed-col { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; overflow: hidden; }
+  .results-list { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
+  .rcard {
+    background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; display: flex; gap: 12px; align-items: center;
+  }
+  .rcard:hover { background: var(--card-hover); border-color: var(--border-hi); }
+  .rcard-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+  .rcard-title { font-weight: 700; font-size: 14px; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .rcard-author { font-size: 11px; color: var(--muted); font-weight: 400; }
+  .rcard-desc { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .rcard-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 11px; color: var(--dim); }
+  .rcard-actions { display: flex; gap: 6px; flex-shrink: 0; }
+
+  /* Table-like rows for Library & Diagnostics */
+  .item-row {
+    background: var(--card); border: 1px solid var(--border); border-radius: 7px;
+    padding: 9px 12px; display: flex; align-items: center; gap: 10px;
+  }
+
+  /* Bottom Dev Console Drawer */
+  .console-drawer {
+    height: var(--console-h); min-height: 92px; max-height: 78vh;
+    background: var(--log-bg); border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; flex-shrink: 0;
+  }
+  .console-drawer.hidden { display: none; }
+  .console-hdr {
+    height: 30px; background: var(--surface); border-bottom: 1px solid var(--border);
+    padding: 0 12px; display: flex; align-items: center; gap: 8px; flex-shrink: 0;
+    font-size: 11px;
+  }
+  .console-log {
+    flex: 1; overflow: auto; padding: 8px 12px; font-size: 12px; line-height: 1.45;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .log-err { color: var(--danger); }
+  .log-warn { color: var(--amber); }
+  .log-cmd { color: var(--accent); }
+  .log-info { color: var(--cyan); }
+  .log-dim { color: var(--dim); }
+  .console-input-bar {
+    display: flex; align-items: center; gap: 6px; padding: 6px 10px;
+    border-top: 1px solid var(--border); background: #12151c;
+  }
+  .console-input-bar input { flex: 1; }
+
+  /* Statusline */
+  .statusline {
+    height: 24px; background: #16191f; border-top: 1px solid var(--border);
+    display: flex; align-items: center; font-size: 11px; flex-shrink: 0;
+  }
+  .mode-badge {
+    height: 100%; padding: 0 10px; display: flex; align-items: center; font-weight: 700;
+    background: var(--blue); color: #fff;
+  }
+  .mode-badge.running { background: var(--accent); color: #0a140e; }
+  .status-seg { padding: 0 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .status-right { margin-left: auto; padding: 0 12px; color: var(--dim); }
+
+  /* Modals */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(6, 8, 12, .72);
+    display: none; align-items: center; justify-content: center; z-index: 100; padding: 20px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--surface); border: 1px solid var(--border-hi); border-radius: 10px;
+    width: 100%; max-width: 620px; max-height: 86vh; display: flex; flex-direction: column;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, .55); overflow: hidden;
+  }
+  .modal.wide { max-width: 820px; }
+  .modal-hdr {
+    padding: 14px 18px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-weight: 700; font-size: 15px;
+  }
+  .modal-body { padding: 16px 18px; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
+  .modal-ftr {
+    padding: 12px 18px; border-top: 1px solid var(--border);
+    display: flex; justify-content: flex-end; gap: 8px;
+  }
+  .form-grid { display: grid; grid-template-columns: 125px 1fr; gap: 10px; align-items: center; }
+  .form-grid label { color: var(--muted); font-size: 12px; }
+
+  .palette-list { display: flex; flex-direction: column; gap: 4px; max-height: 320px; overflow: auto; }
+  .pal-item {
+    padding: 8px 10px; border-radius: 6px; cursor: pointer;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .pal-item:hover, .pal-item.sel { background: var(--card-active); color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="main-row">
+    <!-- Left Navigation Rail -->
+    <aside class="rail" id="rail">
+      <div class="brand">
+        <div class="brand-badge mono">MC</div>
+        <div>
+          <div class="brand-title">MC Launcher</div>
+          <div class="brand-sub mono" id="brandVer">WebUI</div>
+        </div>
+      </div>
+
+      <button class="cmd-trigger mono" onclick="openPalette()">
+        <span>&gt;_ Commands...</span><span>Ctrl+K</span>
+      </button>
+
+      <div class="nav-label mono">WORKSPACE</div>
+      <div class="nav-list">
+        <button class="nav-btn active" data-tab="profiles" onclick="switchTab('profiles')"><span>Profiles</span><span class="nav-key mono">1</span></button>
+        <button class="nav-btn" data-tab="discover" onclick="switchTab('discover')"><span>Discover</span><span class="nav-key mono">2</span></button>
+        <button class="nav-btn" data-tab="library" onclick="switchTab('library')"><span>Library</span><span class="nav-key mono">3</span></button>
+        <button class="nav-btn" data-tab="modpacks" onclick="switchTab('modpacks')"><span>Modpacks</span><span class="nav-key mono">4</span></button>
+        <button class="nav-btn" data-tab="system" onclick="switchTab('system')"><span>System</span><span class="nav-key mono">5</span></button>
+      </div>
+
+      <div class="active-dock" id="activeDock">
+        <div class="dock-hdr mono"><span class="dot" id="dockDot"></span><span id="dockState">ACTIVE INSTANCE</span></div>
+        <div id="dockName" style="font-weight:700;">No profile</div>
+        <div id="dockMeta" class="mono" style="font-size:11px;color:var(--muted);">Create one to start</div>
+      </div>
+
+      <button class="btn btn-sm mono" id="consoleToggleBtn" onclick="toggleConsole()">Console [`] ON</button>
+    </aside>
+
+    <div class="splitter-v" id="railSplitter" title="Drag to resize sidebar"></div>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-title" id="topTitle">Profiles</div>
+        <div class="busy-pill mono" id="busyPill">Working...</div>
+        <div class="topbar-actions">
+          <button class="btn btn-sm mono btn-on" id="iconsToggleBtn" onclick="toggleRealIcons()">Icons: ON</button>
+          <button class="btn btn-danger" id="stopBtn" onclick="stopActive()" disabled>Stop</button>
+          <button class="btn btn-primary" id="launchBtn" onclick="launchActive(false)">Launch Active</button>
+        </div>
+      </header>
+
+      <main class="view-area">
+        <!-- View 1: Profiles -->
+        <section class="view active" id="view-profiles">
+          <div class="toolbar">
+            <button class="btn btn-primary" onclick="openProfileModal(false)">+ New Profile</button>
+            <span class="mono" style="color:var(--dim);font-size:11px;" id="profCountLabel">0 instance(s)</span>
+          </div>
+          <div class="profiles-layout">
+            <div class="panel profile-grid-wrap">
+              <div class="profile-grid" id="profileGrid"></div>
+            </div>
+            <div class="panel inspector" id="profileInspector"></div>
+          </div>
+        </section>
+
+        <!-- View 2: Discover -->
+        <section class="view" id="view-discover">
+          <div class="discover-layout">
+            <div class="panel facets">
+              <div class="mono" style="font-size:10px;color:var(--dim);">FILTERS &amp; FACETS</div>
+              <div>
+                <div class="facet-title">Content Type</div>
+                <div class="chip-grid" id="facetType"></div>
+              </div>
+              <div>
+                <div class="facet-title">Repository</div>
+                <div class="chip-grid" id="facetSource"></div>
+              </div>
+              <div>
+                <div class="facet-title">Sort By</div>
+                <div class="chip-grid" id="facetSort"></div>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:6px;">
+                <div class="facet-title">Compatibility</div>
+                <input type="text" id="filterMc" class="mono" placeholder="MC Version (e.g. 1.21.4)" onchange="runSearch(1)" />
+                <input type="text" id="filterLoader" class="mono" placeholder="Loader (e.g. fabric)" onchange="runSearch(1)" />
+                <button class="btn btn-sm mono" onclick="syncSearchToActive()">Sync to Active Profile</button>
+              </div>
+            </div>
+            <div class="feed-col">
+              <div class="toolbar">
+                <input type="text" id="searchQuery" style="flex:1;" placeholder="Search mods, plugins, packs, shaders... (Enter)" onkeydown="if(event.key==='Enter')runSearch(1)" />
+                <button class="btn btn-primary" onclick="runSearch(1)">Search</button>
+                <button class="btn btn-sm mono" onclick="changeSearchPage(-1)">&lt;</button>
+                <span class="mono" id="searchPageLbl" style="color:var(--muted);">P1</span>
+                <button class="btn btn-sm mono" onclick="changeSearchPage(1)">&gt;</button>
+              </div>
+              <div class="panel results-list" id="searchResults">
+                <div style="color:var(--muted);">Enter a query (or leave blank to browse popular content) and click Search.</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 3: Library (Installed) -->
+        <section class="view" id="view-library">
+          <div class="toolbar">
+            <button class="btn btn-primary" onclick="openInstallSpecModal()">+ Install by Spec</button>
+            <button class="btn" onclick="loadInstalled()">Refresh</button>
+            <span class="mono" style="color:var(--dim);font-size:11px;" id="instDirLabel"></span>
+          </div>
+          <div class="panel results-list" id="installedList"></div>
+        </section>
+
+        <!-- View 4: Modpacks -->
+        <section class="view" id="view-modpacks">
+          <div class="mono" style="color:var(--dim);font-size:11px;">
+            Supported: Modrinth (.mrpack) | CurseForge (.zip) | Prism/MultiMC (.zip) | ATLauncher (.zip) | Technic (.zip)
+          </div>
+          <div class="toolbar">
+            <input type="text" id="modpackInput" class="mono" style="flex:1;" placeholder="Local .mrpack / .zip path or https:// URL..." onkeydown="if(event.key==='Enter')inspectModpack()" />
+            <button class="btn btn-blue" onclick="inspectModpack()">Inspect</button>
+          </div>
+          <div class="panel" id="modpackPanel" style="flex:1;display:flex;flex-direction:column;gap:10px;">
+            <div style="color:var(--muted);">Paste a modpack path or URL and click Inspect to view its Minecraft version &amp; loader.</div>
+          </div>
+        </section>
+
+        <!-- View 5: System & Account -->
+        <section class="view" id="view-system">
+          <div class="toolbar">
+            <button class="btn btn-primary" onclick="runAuth(false)">Sign In (Microsoft)</button>
+            <button class="btn" onclick="runAuth(true)">Force Re-Auth</button>
+            <button class="btn btn-ghost-danger" onclick="runLogout()">Logout</button>
+            <button class="btn" onclick="clearCache('mods')">Clear Mods Cache</button>
+            <button class="btn" onclick="clearCache('installers')">Clear Installers Cache</button>
+            <button class="btn" onclick="loadDiagnostics()">Refresh</button>
+          </div>
+          <div class="panel" id="diagPanel" style="flex:1;display:flex;flex-direction:column;gap:8px;"></div>
+        </section>
+      </main>
+
+      <!-- Resizable Bottom Dev Console Drawer -->
+      <div class="splitter-h" id="consoleSplitter" title="Drag to resize console"></div>
+      <section class="console-drawer" id="consoleDrawer">
+        <div class="console-hdr mono">
+          <span style="color:var(--accent);font-weight:700;">&gt;_ DEV CONSOLE</span>
+          <span id="consoleMeta" style="color:var(--muted);"></span>
+          <div style="margin-left:auto;display:flex;gap:6px;">
+            <button class="btn btn-sm mono" id="consoleExpandBtn" onclick="toggleConsoleExpand()">Expand</button>
+            <button class="btn btn-sm mono" onclick="clearConsole()">Clear</button>
+          </div>
+        </div>
+        <div class="console-log mono" id="consoleLog"></div>
+        <div class="console-input-bar">
+          <span class="mono" style="color:var(--accent);font-weight:700;">mc&gt;</span>
+          <input type="text" id="consoleInput" class="mono" disabled placeholder="Server console input (active when a Minecraft server is running)..." />
+          <button class="btn btn-sm btn-on mono" id="consoleSendBtn" onclick="sendConsoleCmd()" disabled>Send</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <footer class="statusline mono">
+    <div class="mode-badge" id="modeBadge">NORMAL</div>
+    <div class="status-seg" id="statusProf">no-profile</div>
+    <div class="status-seg" id="statusMsg" style="flex:1;color:var(--text);">Ready.</div>
+    <div class="status-right">Ctrl+K:Palette | 1-5:Tabs | `:Console</div>
+  </footer>
+</div>
+
+<!-- Generic Modal Container -->
+<div class="modal-backdrop" id="modalBackdrop" onclick="if(event.target===this)closeModal()">
+  <div class="modal" id="modalBox">
+    <div class="modal-hdr">
+      <span id="modalTitle">Modal</span>
+      <button class="btn btn-sm" onclick="closeModal()">Esc</button>
+    </div>
+    <div class="modal-body" id="modalBody"></div>
+    <div class="modal-ftr" id="modalFooter"></div>
+  </div>
+</div>
+
+<script>
+const CONTENT_TYPES = ["auto","mod","plugin","resourcepack","shaderpack","datapack","modpack","combo"];
+const SEARCH_SOURCES = ["auto","all","modrinth","curseforge","hangar","spiget","github"];
+const SEARCH_SORTS = ["relevance","downloads","follows","updated","newest","name"];
+const CLIENT_LOADERS = ["vanilla","fabric","forge","neoforge","quilt","custom"];
+const SERVER_LOADERS = ["vanilla","fabric","forge","neoforge","spigot","paper","arclight","custom"];
+
+let state = {
+  version: "",
+  profiles: {},
+  active_profile: null,
+  busy: false,
+  current_task: "",
+  has_process: false,
+  is_server: false,
+  pid: null,
+  stop_requested: false,
+  log_id: 0,
+};
+let curTab = "profiles";
+let showRealIcons = localStorage.getItem("mcl_real_icons") !== "0";
+let searchState = { type: "auto", source: "auto", sort: "downloads", page: 1, results: [] };
+let modpackState = { source: "", info: null };
+let consoleOpen = true;
+let consoleExpanded = false;
+let savedConsoleH = 195;
+let cmdHistory = [];
+let cmdHistIdx = -1;
+let authToken = localStorage.getItem("mcl_web_token") || "";
+
+function esc(s) {
+  return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+function fmtCount(n) {
+  n = Number(n || 0);
+  if (n >= 1e9) return (n/1e9).toFixed(1) + "B";
+  if (n >= 1e6) return (n/1e6).toFixed(1) + "M";
+  if (n >= 1e3) return (n/1e3).toFixed(1) + "K";
+  return String(Math.floor(n));
+}
+function setStatus(msg) {
+  document.getElementById("statusMsg").textContent = msg;
+}
+
+async function api(path, body = null) {
+  const opts = { headers: { "Content-Type": "application/json" } };
+  if (authToken) opts.headers["X-MCL-Token"] = authToken;
+  if (body !== null) {
+    opts.method = "POST";
+    opts.body = JSON.stringify(body);
+  }
+  const resp = await fetch(path, opts);
+  if (resp.status === 401) {
+    openTokenModal();
+    throw new Error("Access token required.");
+  }
+  const data = await resp.json();
+  if (!resp.ok || data.error) {
+    throw new Error(data.error || ("HTTP " + resp.status));
+  }
+  return data;
+}
+
+function switchTab(tab) {
+  curTab = tab;
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + tab));
+  const titles = { profiles: "Profiles", discover: "Discover", library: "Library", modpacks: "Modpacks", system: "System & Account" };
+  document.getElementById("topTitle").textContent = titles[tab] || tab;
+  if (tab === "library") loadInstalled();
+  if (tab === "system") loadDiagnostics();
+}
+
+function toggleRealIcons() {
+  showRealIcons = !showRealIcons;
+  localStorage.setItem("mcl_real_icons", showRealIcons ? "1" : "0");
+  updateIconsBtn();
+  renderSearchResults();
+  setStatus("Real icons: " + (showRealIcons ? "ON" : "OFF"));
+}
+function updateIconsBtn() {
+  const b = document.getElementById("iconsToggleBtn");
+  b.textContent = "Icons: " + (showRealIcons ? "ON" : "OFF");
+  b.classList.toggle("btn-on", showRealIcons);
+}
+
+/* ---------- Polling & State Sync ---------- */
+async function pollState() {
+  try {
+    const data = await api("/api/state?since=" + state.log_id);
+    const profilesChanged = JSON.stringify(data.profiles) !== JSON.stringify(state.profiles) || data.active_profile !== state.active_profile;
+    state.version = data.version || state.version;
+    state.profiles = data.profiles || {};
+    state.active_profile = data.active_profile;
+    state.busy = !!data.busy;
+    state.current_task = data.current_task || "";
+    state.has_process = !!data.has_process;
+    state.is_server = !!data.is_server;
+    state.pid = data.pid;
+    state.stop_requested = !!data.stop_requested;
+    state.log_id = data.next_log_id ?? state.log_id;
+
+    document.getElementById("brandVer").textContent = "v" + state.version + " // web";
+    updateLiveChrome();
+    if (profilesChanged) {
+      renderProfiles();
+      if (!document.getElementById("filterMc").value && state.active_profile && state.profiles[state.active_profile]) {
+        syncSearchToActive(false);
+      }
+    }
+    if (data.new_logs && data.new_logs.length) {
+      appendLogs(data.new_logs);
+    }
+  } catch (e) {
+    // Keep polling quietly on transient disconnects
+  }
+}
+
+function updateLiveChrome() {
+  const bp = document.getElementById("busyPill");
+  bp.classList.toggle("show", state.busy);
+  if (state.busy) bp.textContent = "Working: " + (state.current_task || "task");
+
+  const stopBtn = document.getElementById("stopBtn");
+  stopBtn.disabled = !(state.has_process || state.busy);
+  stopBtn.textContent = (state.stop_requested && state.has_process) ? "Force Kill" : "Stop";
+
+  const launchBtn = document.getElementById("launchBtn");
+  launchBtn.disabled = !state.active_profile || state.busy;
+
+  const dock = document.getElementById("activeDock");
+  const dot = document.getElementById("dockDot");
+  const dState = document.getElementById("dockState");
+  dock.classList.toggle("running", state.has_process);
+  dot.className = "dot" + (state.has_process ? " running" : (state.busy ? " busy" : ""));
+  dState.textContent = state.has_process ? "RUNNING" : (state.busy ? "BUSY" : "ACTIVE INSTANCE");
+
+  const prof = state.active_profile ? state.profiles[state.active_profile] : null;
+  document.getElementById("dockName").textContent = prof ? state.active_profile : "No profile";
+  document.getElementById("dockMeta").textContent = prof ? `${prof.loader || "?"} ${prof.mc_version || "?"}` : "Create one to start";
+
+  const mb = document.getElementById("modeBadge");
+  mb.textContent = state.has_process ? "RUNNING" : "NORMAL";
+  mb.classList.toggle("running", state.has_process);
+  document.getElementById("statusProf").textContent = prof ? `${state.active_profile} (${prof.loader}/${prof.mc_version})` : "no-profile";
+
+  const conIn = document.getElementById("consoleInput");
+  const conBtn = document.getElementById("consoleSendBtn");
+  const srvLive = state.has_process && state.is_server;
+  conIn.disabled = !srvLive;
+  conBtn.disabled = !srvLive;
+  document.getElementById("consoleMeta").textContent = srvLive
+    ? `(SERVER PID ${state.pid} — stdin live)`
+    : (state.pid ? `(CLIENT PID ${state.pid})` : "");
+}
+
+function appendLogs(lines) {
+  const el = document.getElementById("consoleLog");
+  const atBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 40;
+  for (const ln of lines) {
+    const div = document.createElement("div");
+    if (ln.includes("[ERROR]") || ln.includes("Traceback")) div.className = "log-err";
+    else if (ln.includes("[WARN]")) div.className = "log-warn";
+    else if (ln.startsWith("> ")) div.className = "log-cmd";
+    else if (/\[(AUTH|TUNNEL|PORT-FWD|INSTALL|COMBO)\]/.test(ln)) div.className = "log-info";
+    else if (/\[(HTTP|DOWNLOAD|MODS-CACHE|META)\]/.test(ln)) div.className = "log-dim";
+    div.textContent = ln;
+    el.appendChild(div);
+  }
+  while (el.childNodes.length > 800) el.removeChild(el.firstChild);
+  if (atBottom) el.scrollTop = el.scrollHeight;
+}
+
+/* ---------- Profiles ---------- */
+function renderProfiles() {
+  const names = Object.keys(state.profiles).sort();
+  document.getElementById("profCountLabel").textContent = `${names.length} instance(s)`;
+  const grid = document.getElementById("profileGrid");
+  if (!names.length) {
+    grid.innerHTML = `<div style="color:var(--muted);">No profiles yet. Click <b>+ New Profile</b> to create a client or server instance.</div>`;
+  } else {
+    grid.innerHTML = names.map(nm => {
+      const p = state.profiles[nm];
+      const isSel = nm === state.active_profile;
+      const sideCls = p.server ? "srv" : "cli";
+      const sideTxt = p.server ? "SRV" : "CLI";
+      const badge = (p.loader || "mc").slice(0, 2).toUpperCase();
+      return `
+        <div class="pcard ${isSel ? "selected" : ""}" onclick="selectProfile('${esc(nm)}')" ondblclick="selectAndLaunch('${esc(nm)}')">
+          <div class="pcard-top">
+            <div class="tile-icon mono" style="color:var(--accent);">${esc(badge)}</div>
+            <div style="min-width:0;flex:1;">
+              <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(nm)}</div>
+              <div style="display:flex;gap:5px;margin-top:4px;flex-wrap:wrap;">
+                <span class="pill mono ${sideCls}">${sideTxt}</span>
+                <span class="pill mono">${esc(p.loader || "?")} ${esc(p.mc_version || "?")}</span>
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
+            <span class="mono" style="font-size:11px;color:var(--dim);">RAM ${esc(p.min_mem || "512M")}-${esc(p.max_mem || "2G")}</span>
+            <button class="btn btn-sm btn-primary" onclick="event.stopPropagation();selectAndLaunch('${esc(nm)}')">Play</button>
+          </div>
+        </div>`;
+    }).join("");
+  }
+  renderInspector();
+}
+
+function renderInspector() {
+  const box = document.getElementById("profileInspector");
+  const nm = state.active_profile;
+  const p = nm ? state.profiles[nm] : null;
+  if (!p) {
+    box.innerHTML = `<div class="mono" style="font-size:10px;color:var(--dim);">INSTANCE INSPECTOR</div><div style="color:var(--muted);">Select a profile card to inspect settings.</div>`;
+    return;
+  }
+  const toggles = p.server ? `
+    <button class="btn btn-sm mono ${p.port_forward ? "btn-on" : ""}" onclick="toggleProfileOpt('port_forward')">UPnP Port Forward: ${p.port_forward ? "ON" : "OFF"}</button>
+    <button class="btn btn-sm mono ${p.tunnel ? "btn-on" : ""}" onclick="toggleProfileOpt('tunnel')">Port Tunnel: ${esc(p.tunnel || "OFF")}</button>
+    <button class="btn btn-sm mono ${p.accept_eula ? "btn-on" : ""}" onclick="toggleProfileOpt('accept_eula')">Auto-Accept EULA: ${p.accept_eula ? "ON" : "Prompt"}</button>
+  ` : `
+    <button class="btn btn-sm mono" onclick="openOfflineModal()">Auth: ${p.offline ? ("Offline (" + esc(p.offline) + ")") : "Microsoft Account"}</button>
+  `;
+  box.innerHTML = `
+    <div class="mono" style="font-size:10px;color:var(--dim);">INSTANCE INSPECTOR</div>
+    <div style="font-size:16px;font-weight:700;">${esc(nm)}</div>
+    <div class="mono" style="font-size:11px;color:${p.server ? "var(--cyan)" : "var(--accent)"};">${p.server ? "Dedicated Server" : "Game Client"}</div>
+    <hr style="border:0;border-top:1px solid var(--border);width:100%;" />
+    <div class="kv-row mono"><span class="kv-k">Loader</span><span class="kv-v">${esc(p.loader || "?")}</span></div>
+    <div class="kv-row mono"><span class="kv-k">MC Ver</span><span class="kv-v">${esc(p.mc_version || "?")}</span></div>
+    <div class="kv-row mono"><span class="kv-k">Memory</span><span class="kv-v">${esc(p.min_mem || "512M")} - ${esc(p.max_mem || "2G")}</span></div>
+    <div class="kv-row mono"><span class="kv-k">Folder</span><span class="kv-v">${esc(p.dir || "")}</span></div>
+    <hr style="border:0;border-top:1px solid var(--border);width:100%;" />
+    <div style="display:flex;flex-direction:column;gap:6px;">${toggles}</div>
+    <div style="display:flex;gap:6px;margin-top:8px;">
+      <button class="btn btn-sm" style="flex:1;" onclick="openProfileModal(true)">Edit</button>
+      <button class="btn btn-sm btn-ghost-danger" style="flex:1;" onclick="confirmDeleteProfile('${esc(nm)}')">Delete</button>
+    </div>`;
+}
+
+async function selectProfile(name) {
+  try {
+    await api("/api/profiles/select", { name });
+    state.active_profile = name;
+    renderProfiles();
+    syncSearchToActive(false);
+  } catch (e) { setStatus("Error: " + e.message); }
+}
+
+async function selectAndLaunch(name) {
+  await selectProfile(name);
+  await launchActive(false);
+}
+
+async function toggleProfileOpt(field) {
+  try {
+    await api("/api/profiles/toggle", { name: state.active_profile, field });
+    await pollState();
+  } catch (e) { setStatus("Error: " + e.message); }
+}
+
+async function launchActive(acceptEulaOverride) {
+  try {
+    const res = await api("/api/launch", { accept_eula_override: !!acceptEulaOverride });
+    if (res.eula_required) {
+      openEulaModal(res.profile_name, res.eula_path);
+      return;
+    }
+    setStatus(res.message || "Launching...");
+    if (!consoleOpen) toggleConsole();
+    await pollState();
+  } catch (e) { setStatus("Launch error: " + e.message); }
+}
+
+async function stopActive() {
+  try {
+    const res = await api("/api/stop", {});
+    setStatus(res.message || "Stop requested.");
+    await pollState();
+  } catch (e) { setStatus("Stop error: " + e.message); }
+}
+
+/* ---------- Discover / Search ---------- */
+function renderFacets() {
+  const mk = (id, list, cur, key) => {
+    document.getElementById(id).innerHTML = list.map(v =>
+      `<button class="chip mono ${v === cur ? "on" : ""}" onclick="setFacet('${key}','${v}')">${esc(v)}</button>`
+    ).join("");
+  };
+  mk("facetType", CONTENT_TYPES, searchState.type, "type");
+  mk("facetSource", SEARCH_SOURCES, searchState.source, "source");
+  mk("facetSort", SEARCH_SORTS, searchState.sort, "sort");
+}
+function setFacet(key, val) {
+  searchState[key] = val;
+  renderFacets();
+  runSearch(1);
+}
+function syncSearchToActive(trigger = true) {
+  const p = state.active_profile ? state.profiles[state.active_profile] : null;
+  if (p) {
+    document.getElementById("filterMc").value = p.mc_version || "";
+    document.getElementById("filterLoader").value = p.loader || "";
+  }
+  if (trigger) runSearch(1);
+}
+function changeSearchPage(delta) {
+  const next = Math.max(1, searchState.page + delta);
+  if (next !== searchState.page) runSearch(next);
+}
+
+async function runSearch(page = 1) {
+  searchState.page = page;
+  document.getElementById("searchPageLbl").textContent = "P" + page;
+  setStatus("Searching...");
+  try {
+    const res = await api("/api/search", {
+      query: document.getElementById("searchQuery").value,
+      content_type: searchState.type,
+      sources: searchState.source,
+      sort: searchState.sort,
+      mc_version: document.getElementById("filterMc").value.trim() || null,
+      loader: document.getElementById("filterLoader").value.trim().toLowerCase() || null,
+      page,
+    });
+    searchState.results = res.results || [];
+    renderSearchResults(res.warnings || []);
+    setStatus(`Found ${searchState.results.length} result(s) on page ${page}.`);
+  } catch (e) { setStatus("Search error: " + e.message); }
+}
+
+function renderSearchResults(warnings = []) {
+  const box = document.getElementById("searchResults");
+  let html = "";
+  for (const w of warnings) {
+    html += `<div class="mono" style="color:var(--amber);font-size:11px;">[WARN] ${esc(w)}</div>`;
+  }
+  if (!searchState.results.length) {
+    box.innerHTML = html + `<div style="color:var(--muted);">No results found.</div>`;
+    return;
+  }
+  const srcCode = { modrinth: "M", curseforge: "CF", hangar: "H", spiget: "SP", github: "GH" };
+  html += searchState.results.map((it, idx) => {
+    const dl = it.source === "github" ? (`★${fmtCount(it.follows)} stars`) : (`${fmtCount(it.downloads)} DL`);
+    const iconHtml = (showRealIcons && it.icon_url)
+      ? `<img src="${esc(it.icon_url)}" alt="" onerror="this.remove()" />`
+      : `<span>${esc(srcCode[it.source] || "?")}</span>`;
+    return `
+      <div class="rcard">
+        <div class="tile-icon mono" style="color:var(--accent);">${iconHtml}</div>
+        <div class="rcard-body">
+          <div class="rcard-title"><span>${esc(it.title)}</span><span class="rcard-author">by ${esc(it.author)}</span></div>
+          <div class="rcard-desc">${esc(it.description || "")}</div>
+          <div class="rcard-meta mono">
+            <span class="pill">${esc(it.source)}</span>
+            <span class="pill">${esc(it.content_type)}</span>
+            <span>${esc(dl)}</span>
+            <span>upd ${esc(it.updated_str || "-")}</span>
+          </div>
+        </div>
+        <div class="rcard-actions">
+          <button class="btn btn-sm" onclick="inspectItem(${idx})">Info</button>
+          <button class="btn btn-sm btn-primary" onclick="installSpec('${esc(it.install_spec)}','${esc(it.content_type || searchState.type)}')">Install</button>
+        </div>
+      </div>`;
+  }).join("");
+  box.innerHTML = html;
+}
+
+async function inspectItem(idx) {
+  const it = searchState.results[idx];
+  if (!it) return;
+  setStatus("Loading project info...");
+  try {
+    const info = await api("/api/info", { spec: it.install_spec });
+    openProjectInfoModal(info, it.content_type || searchState.type);
+    setStatus("Inspecting " + (info.title || it.title));
+  } catch (e) { setStatus("Info error: " + e.message); }
+}
+
+async function installSpec(spec, contentType = "auto") {
+  try {
+    const res = await api("/api/install", {
+      spec,
+      content_type: contentType,
+      mc_version: document.getElementById("filterMc").value.trim() || null,
+      loader: document.getElementById("filterLoader").value.trim().toLowerCase() || null,
+    });
+    setStatus(res.message || ("Installing " + spec + "..."));
+    if (!consoleOpen) toggleConsole();
+  } catch (e) { setStatus("Install error: " + e.message); }
+}
+
+/* ---------- Library (Installed) ---------- */
+async function loadInstalled() {
+  try {
+    const res = await api("/api/installed");
+    document.getElementById("instDirLabel").textContent = `${res.items.length} item(s) in ${res.dir}`;
+    const box = document.getElementById("installedList");
+    if (!res.items.length) {
+      box.innerHTML = `<div style="color:var(--muted);">No tracked content installed in this profile yet.</div>`;
+      return;
+    }
+    box.innerHTML = res.items.map(e => `
+      <div class="item-row">
+        <span class="pill mono">${esc(e.content_type || "?")}</span>
+        <div style="flex:1;min-width:0;">
+          <div style="font-weight:700;">${esc(e.title || "?")} <span class="mono" style="color:var(--muted);font-weight:400;">(${esc(e.version || "?")})</span></div>
+          <div class="mono" style="font-size:11px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;">${esc(e.key || "")} -&gt; ${esc((e.files || []).join(", "))}</div>
+        </div>
+        <button class="btn btn-sm btn-ghost-danger" onclick="confirmUninstall('${esc(e.key || e.title)}','${esc(e.title || e.key)}')">Remove</button>
+      </div>`).join("");
+  } catch (e) { setStatus("Library error: " + e.message); }
+}
+
+/* ---------- Modpacks ---------- */
+async function inspectModpack() {
+  const src = document.getElementById("modpackInput").value.trim();
+  if (!src) return;
+  setStatus("Inspecting modpack...");
+  try {
+    const info = await api("/api/modpack/inspect", { source: src });
+    modpackState = { source: src, info };
+    document.getElementById("modpackPanel").innerHTML = `
+      <div class="kv-row mono"><span class="kv-k">Format</span><span class="kv-v">${esc(info.format_label || info.format)}</span></div>
+      <div class="kv-row mono"><span class="kv-k">Name</span><span class="kv-v">${esc(info.name)} ${esc(info.version_id || "")}</span></div>
+      <div class="kv-row mono"><span class="kv-k">Minecraft</span><span class="kv-v">${esc(info.mc_version || "unknown")}</span></div>
+      <div class="kv-row mono"><span class="kv-k">Loader</span><span class="kv-v">${esc(info.loader || "unknown")} (${esc(info.loader_version || "latest")})</span></div>
+      <div style="display:flex;gap:8px;margin-top:10px;">
+        <button class="btn btn-blue" onclick="installModpack(false)">Install into Active Profile</button>
+        <button class="btn btn-primary" onclick="openCreateModpackProfileModal()">Create New Profile &amp; Install</button>
+      </div>`;
+    setStatus("Inspected " + info.name);
+  } catch (e) { setStatus("Modpack error: " + e.message); }
+}
+
+async function installModpack(createNew, newName = "") {
+  try {
+    const res = await api("/api/modpack/install", { source: modpackState.source, create_new: !!createNew, profile_name: newName });
+    setStatus(res.message || "Installing modpack...");
+    if (!consoleOpen) toggleConsole();
+  } catch (e) { setStatus("Modpack install error: " + e.message); }
+}
+
+/* ---------- System & Account ---------- */
+async function loadDiagnostics() {
+  try {
+    const res = await api("/api/diagnostics");
+    document.getElementById("diagPanel").innerHTML = (res.rows || []).map(([k, v]) => `
+      <div class="kv-row mono" style="padding:4px 0;border-bottom:1px solid #242934;">
+        <span style="color:var(--cyan);font-weight:600;">${esc(k)}</span>
+        <span style="color:var(--text);">${esc(v)}</span>
+      </div>`).join("");
+  } catch (e) { setStatus("Diagnostics error: " + e.message); }
+}
+async function runAuth(force) {
+  try {
+    const res = await api("/api/auth/login", { force: !!force });
+    setStatus(res.message || "Check Dev Console & browser for Microsoft sign-in.");
+    if (!consoleOpen) toggleConsole();
+  } catch (e) { setStatus("Auth error: " + e.message); }
+}
+async function runLogout() {
+  try {
+    const res = await api("/api/auth/logout", {});
+    setStatus(res.message || "Logged out.");
+    loadDiagnostics();
+  } catch (e) { setStatus("Logout error: " + e.message); }
+}
+async function clearCache(target) {
+  openConfirmModal("Clear Cache", `Delete cached files in '${target}' cache?`, async () => {
+    const res = await api("/api/cache/clear", { target });
+    setStatus(res.message || "Cache cleared.");
+    loadDiagnostics();
+  });
+}
+
+/* ---------- Console ---------- */
+function toggleConsole() {
+  consoleOpen = !consoleOpen;
+  document.getElementById("consoleDrawer").classList.toggle("hidden", !consoleOpen);
+  document.getElementById("consoleSplitter").style.display = consoleOpen ? "block" : "none";
+  document.getElementById("consoleToggleBtn").textContent = "Console [`] " + (consoleOpen ? "ON" : "OFF");
+}
+function toggleConsoleExpand() {
+  const root = document.documentElement;
+  if (!consoleExpanded) {
+    savedConsoleH = document.getElementById("consoleDrawer").offsetHeight || 195;
+    root.style.setProperty("--console-h", Math.round(window.innerHeight * 0.65) + "px");
+    consoleExpanded = true;
+    document.getElementById("consoleExpandBtn").textContent = "Restore";
+  } else {
+    root.style.setProperty("--console-h", savedConsoleH + "px");
+    consoleExpanded = false;
+    document.getElementById("consoleExpandBtn").textContent = "Expand";
+  }
+}
+async function clearConsole() {
+  document.getElementById("consoleLog").innerHTML = "";
+  try { await api("/api/console/clear", {}); } catch (e) {}
+}
+async function sendConsoleCmd() {
+  const inp = document.getElementById("consoleInput");
+  const cmd = inp.value.trim();
+  if (!cmd) return;
+  try {
+    await api("/api/console/send", { command: cmd });
+    cmdHistory.push(cmd);
+    cmdHistIdx = -1;
+    inp.value = "";
+  } catch (e) { setStatus("Console error: " + e.message); }
+}
+
+/* ---------- Modals ---------- */
+function openModal(title, bodyHtml, footerHtml, wide = false) {
+  document.getElementById("modalTitle").textContent = title;
+  document.getElementById("modalBody").innerHTML = bodyHtml;
+  document.getElementById("modalFooter").innerHTML = footerHtml;
+  document.getElementById("modalBox").classList.toggle("wide", !!wide);
+  document.getElementById("modalBackdrop").classList.add("open");
+}
+function closeModal() {
+  document.getElementById("modalBackdrop").classList.remove("open");
+}
+
+function openConfirmModal(title, msg, onConfirm) {
+  window._confirmCb = async () => { closeModal(); await onConfirm(); };
+  openModal(title, `<div>${esc(msg)}</div>`,
+    `<button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-danger" onclick="window._confirmCb()">Confirm</button>`);
+}
+
+function openEulaModal(profileName, eulaPath) {
+  openModal("Accept Minecraft Server EULA", `
+    <div>To launch server <b>${esc(profileName)}</b>, you must agree to Mojang's Minecraft EULA:</div>
+    <div><a href="https://aka.ms/MinecraftEULA" target="_blank" style="color:var(--cyan);font-weight:700;">https://aka.ms/MinecraftEULA</a></div>
+    <div style="color:var(--muted);font-size:12px;">Clicking <b>Accept &amp; Launch</b> writes <code>eula=true</code> to:</div>
+    <div class="mono" style="background:var(--input);padding:8px;border-radius:6px;font-size:11px;">${esc(eulaPath)}</div>
+  `, `
+    <button class="btn" onclick="closeModal()">Decline</button>
+    <button class="btn btn-primary" onclick="closeModal();launchActive(true)">Accept &amp; Launch</button>
+  `);
+}
+
+function openProfileModal(edit) {
+  const existing = (edit && state.active_profile) ? state.profiles[state.active_profile] : null;
+  const isSrv = existing ? !!existing.server : false;
+  const loaders = isSrv ? SERVER_LOADERS : CLIENT_LOADERS;
+  const curLoader = existing ? (existing.loader || loaders[0]) : "fabric";
+  openModal(edit ? "Edit Profile" : "Create New Profile", `
+    <div class="form-grid">
+      <label>Profile Name</label><input type="text" id="pfName" value="${esc(edit ? state.active_profile : "")}" placeholder="e.g. survival" />
+      <label>Side</label>
+      <select id="pfSide" onchange="syncProfileModalLoaders()">
+        <option value="client" ${!isSrv ? "selected" : ""}>Client</option>
+        <option value="server" ${isSrv ? "selected" : ""}>Server</option>
+      </select>
+      <label>Loader</label><select id="pfLoader">${loaders.map(l => `<option value="${l}" ${l===curLoader?"selected":""}>${l}</option>`).join("")}</select>
+      <label>MC Version</label><input type="text" id="pfMc" class="mono" value="${esc(existing ? existing.mc_version : "1.21.11")}" />
+      <label>Max RAM</label><input type="text" id="pfMem" class="mono" value="${esc(existing ? (existing.max_mem || "2G") : "2G")}" />
+      <label>Directory</label><input type="text" id="pfDir" class="mono" value="${esc(existing ? existing.dir : "")}" placeholder="(leave blank for auto folder)" />
+      <label>Custom Path</label><input type="text" id="pfCustom" class="mono" value="${esc(existing ? (existing.custom_path || "") : "")}" placeholder="(only when loader = custom)" />
+    </div>
+  `, `
+    <button class="btn" onclick="closeModal()">Cancel</button>
+    <button class="btn btn-primary" onclick="saveProfileModal(${!!edit},'${esc(edit ? state.active_profile : "")}')">Save</button>
+  `);
+}
+
+function syncProfileModalLoaders() {
+  const isSrv = document.getElementById("pfSide").value === "server";
+  const loaders = isSrv ? SERVER_LOADERS : CLIENT_LOADERS;
+  document.getElementById("pfLoader").innerHTML = loaders.map(l => `<option value="${l}">${l}</option>`).join("");
+}
+
+async function saveProfileModal(edit, origName) {
+  try {
+    await api("/api/profiles/save", {
+      edit,
+      orig_name: origName || null,
+      name: document.getElementById("pfName").value.trim(),
+      server: document.getElementById("pfSide").value === "server",
+      loader: document.getElementById("pfLoader").value,
+      mc_version: document.getElementById("pfMc").value.trim(),
+      max_mem: document.getElementById("pfMem").value.trim(),
+      dir: document.getElementById("pfDir").value.trim(),
+      custom_path: document.getElementById("pfCustom").value.trim(),
+    });
+    closeModal();
+    await pollState();
+    setStatus("Saved profile.");
+  } catch (e) { setStatus("Save error: " + e.message); }
+}
+
+function confirmDeleteProfile(name) {
+  openConfirmModal("Delete Profile", `Remove saved profile '${name}' from launcher list? (Files on disk are kept)`, async () => {
+    await api("/api/profiles/delete", { name });
+    await pollState();
+    setStatus("Removed profile " + name);
+  });
+}
+
+function openOfflineModal() {
+  const p = state.profiles[state.active_profile];
+  openModal("Client Authentication", `
+    <div style="color:var(--muted);">Enter an offline username, or leave blank to use Microsoft Account sign-in.</div>
+    <input type="text" id="offUserInput" value="${esc(p?.offline || "")}" placeholder="Offline username (blank = Microsoft)" />
+  `, `
+    <button class="btn" onclick="closeModal()">Cancel</button>
+    <button class="btn btn-primary" onclick="saveOfflineUser()">Save</button>
+  `);
+}
+async function saveOfflineUser() {
+  const val = document.getElementById("offUserInput").value.trim();
+  await api("/api/profiles/toggle", { name: state.active_profile, field: "offline", value: val });
+  closeModal();
+  await pollState();
+}
+
+function openInstallSpecModal() {
+  openModal("Install Content by Spec", `
+    <div style="color:var(--muted);">Examples: <code>modrinth:sodium</code>, <code>curseforge:jei</code>, <code>hangar:ViaVersion</code>, <code>github:owner/repo</code>, or a direct URL.</div>
+    <input type="text" id="specInput" class="mono" placeholder="modrinth:sodium" />
+  `, `
+    <button class="btn" onclick="closeModal()">Cancel</button>
+    <button class="btn btn-primary" onclick="const v=document.getElementById('specInput').value.trim();if(v){closeModal();installSpec(v);}">Install</button>
+  `);
+}
+
+function confirmUninstall(key, title) {
+  openConfirmModal("Uninstall Content", `Delete installed files for '${title}'?`, async () => {
+    await api("/api/uninstall", { query: key });
+    loadInstalled();
+    setStatus("Uninstalled " + title);
+  });
+}
+
+function openCreateModpackProfileModal() {
+  const def = modpackState.info?.name || "modpack";
+  openModal("Create Profile from Modpack", `
+    <input type="text" id="mpProfName" value="${esc(def)}" placeholder="Profile name" />
+  `, `
+    <button class="btn" onclick="closeModal()">Cancel</button>
+    <button class="btn btn-primary" onclick="const n=document.getElementById('mpProfName').value.trim();if(n){closeModal();installModpack(true,n);}">Create &amp; Install</button>
+  `);
+}
+
+function openProjectInfoModal(info, ctype) {
+  const maker = info.author || (info.creators && info.creators[0]) || "unknown";
+  const vers = info.recent_versions || [];
+  const iconHtml = (showRealIcons && info.icon_url)
+    ? `<img src="${esc(info.icon_url)}" style="width:48px;height:48px;border-radius:8px;border:1px solid var(--border-hi);" />` : "";
+  const versHtml = vers.length ? vers.slice(0, 15).map(v => `
+    <div class="item-row">
+      <div style="flex:1;min-width:0;">
+        <div class="mono" style="font-weight:700;">${esc(v.version || "?")} <span style="color:var(--muted);font-weight:400;">[${esc(v.version_type || "release")}]</span></div>
+        <div class="mono" style="font-size:11px;color:var(--dim);">loaders: ${esc((v.loaders||[]).join(", ")||"-")} | mc: ${esc((v.mc||[]).slice(-4).join(", ")||"-")} | ${esc(v.date||"-")}</div>
+      </div>
+      <button class="btn btn-sm btn-primary" onclick="closeModal();installSpec('${esc(v.install_spec || info.install_spec)}','${esc(ctype)}')">Install</button>
+    </div>`).join("") : `<div style="color:var(--muted);">No version list available for this source.</div>`;
+
+  openModal(`${info.title || "?"} by ${maker}`, `
+    <div style="display:flex;gap:12px;align-items:center;">
+      ${iconHtml}
+      <div>
+        <div class="mono" style="color:var(--accent);font-size:12px;">[${esc(info.source)}] ${fmtCount(info.downloads)} DL | ${fmtCount(info.follows)} follows | Updated ${esc(info.updated || "-")}</div>
+        <div style="color:var(--muted);margin-top:4px;">${esc(info.description || "")}</div>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;" class="mono">
+      <span class="pill">License: ${esc(info.license || "-")}</span>
+      <span class="pill">Loaders: ${esc((info.loaders||[]).join(", ") || "-")}</span>
+      ${info.url ? `<a class="btn btn-sm" href="${esc(info.url)}" target="_blank">Open Page</a>` : ""}
+    </div>
+    <div style="font-weight:700;margin-top:6px;">Recent Versions</div>
+    <div style="display:flex;flex-direction:column;gap:6px;">${versHtml}</div>
+  `, `
+    <button class="btn" onclick="closeModal()">Close</button>
+    <button class="btn btn-primary" onclick="closeModal();installSpec('${esc(info.install_spec)}','${esc(ctype)}')">Install Latest</button>
+  `, true);
+}
+
+function openTokenModal() {
+  openModal("WebUI Access Token Required", `
+    <div style="color:var(--muted);">This WebUI server was started with <code>--token</code>. Enter the access token to connect:</div>
+    <input type="password" id="webTokInput" placeholder="Access token" />
+  `, `
+    <button class="btn btn-primary" onclick="authToken=document.getElementById('webTokInput').value.trim();localStorage.setItem('mcl_web_token',authToken);closeModal();pollState();">Connect</button>
+  `);
+}
+
+function openPalette() {
+  const cmds = [
+    { label: "Launch Active Profile", tag: "ACTION", fn: () => launchActive(false) },
+    { label: "Stop / Force Kill Process", tag: "ACTION", fn: () => stopActive() },
+    { label: "Create New Profile", tag: "PROFILE", fn: () => openProfileModal(false) },
+    { label: "Toggle Real Icons", tag: "VIEW", fn: () => toggleRealIcons() },
+    { label: "Toggle Dev Console", tag: "VIEW", fn: () => toggleConsole() },
+    { label: "Go to Profiles", tag: "NAV | 1", fn: () => switchTab("profiles") },
+    { label: "Go to Discover (Search)", tag: "NAV | 2", fn: () => switchTab("discover") },
+    { label: "Go to Library (Installed)", tag: "NAV | 3", fn: () => switchTab("library") },
+    { label: "Go to Modpacks", tag: "NAV | 4", fn: () => switchTab("modpacks") },
+    { label: "Go to System & Account", tag: "NAV | 5", fn: () => switchTab("system") },
+  ];
+  for (const nm of Object.keys(state.profiles).sort()) {
+    cmds.push({ label: "Launch Profile: " + nm, tag: "PROFILE", fn: () => selectAndLaunch(nm) });
+  }
+  window._palCmds = cmds;
+  openModal("Command Palette", `
+    <input type="text" id="palQuery" class="mono" placeholder="Type a command or profile..." oninput="filterPalette()" />
+    <div class="palette-list" id="palList"></div>
+  `, `<button class="btn" onclick="closeModal()">Close</button>`);
+  filterPalette();
+  setTimeout(() => document.getElementById("palQuery")?.focus(), 20);
+}
+function filterPalette() {
+  const q = (document.getElementById("palQuery")?.value || "").trim().toLowerCase();
+  const list = (window._palCmds || []).filter(c => (c.label + " " + c.tag).toLowerCase().includes(q));
+  window._palFiltered = list;
+  document.getElementById("palList").innerHTML = list.map((c, i) => `
+    <div class="pal-item ${i===0?"sel":""}" onclick="closeModal();window._palFiltered[${i}].fn()">
+      <span>${esc(c.label)}</span><span class="mono" style="font-size:11px;color:var(--dim);">${esc(c.tag)}</span>
+    </div>`).join("") || `<div style="color:var(--dim);padding:8px;">No matching commands.</div>`;
+}
+
+/* ---------- Resizable Splitters & Shortcuts ---------- */
+function initSplitters() {
+  const railSp = document.getElementById("railSplitter");
+  railSp.addEventListener("mousedown", e => {
+    e.preventDefault();
+    railSp.classList.add("dragging");
+    const onMove = ev => {
+      const w = Math.max(165, Math.min(380, ev.clientX));
+      document.documentElement.style.setProperty("--rail-w", w + "px");
+    };
+    const onUp = () => {
+      railSp.classList.remove("dragging");
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  });
+
+  const conSp = document.getElementById("consoleSplitter");
+  conSp.addEventListener("mousedown", e => {
+    e.preventDefault();
+    conSp.classList.add("dragging");
+    const onMove = ev => {
+      const h = Math.max(92, Math.min(window.innerHeight - 160, window.innerHeight - ev.clientY - 24));
+      document.documentElement.style.setProperty("--console-h", h + "px");
+      consoleExpanded = false;
+      document.getElementById("consoleExpandBtn").textContent = "Expand";
+    };
+    const onUp = () => {
+      conSp.classList.remove("dragging");
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  });
+}
+
+document.addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    openPalette();
+    return;
+  }
+  if (e.key === "Escape") { closeModal(); return; }
+  const tag = (document.activeElement?.tagName || "").toLowerCase();
+  if (tag === "input" || tag === "textarea" || tag === "select") return;
+  if (e.key === "`") { toggleConsole(); return; }
+  const tabMap = { "1": "profiles", "2": "discover", "3": "library", "4": "modpacks", "5": "system" };
+  if (tabMap[e.key]) switchTab(tabMap[e.key]);
+});
+
+document.getElementById("consoleInput").addEventListener("keydown", e => {
+  if (e.key === "Enter") { sendConsoleCmd(); }
+  else if (e.key === "ArrowUp" && cmdHistory.length) {
+    e.preventDefault();
+    cmdHistIdx = cmdHistIdx < 0 ? cmdHistory.length - 1 : Math.max(0, cmdHistIdx - 1);
+    e.target.value = cmdHistory[cmdHistIdx];
+  } else if (e.key === "ArrowDown" && cmdHistIdx >= 0) {
+    e.preventDefault();
+    cmdHistIdx++;
+    e.target.value = cmdHistIdx >= cmdHistory.length ? (cmdHistIdx = -1, "") : cmdHistory[cmdHistIdx];
+  }
+});
+
+initSplitters();
+updateIconsBtn();
+renderFacets();
+pollState();
+setInterval(pollState, 600);
+</script>
+</body>
+</html>
+"""
+
+
+class _WebUIState:
+    """Thread-safe shared state backing the local WebUI HTTP server."""
+
+    def __init__(
+        self,
+        meta_dir: Path,
+        mods_cache_dir: Path,
+        cf_api_key: str | None = None,
+        auth_token: str | None = None,
+    ) -> None:
+        self.meta_dir = meta_dir
+        self.mods_cache_dir = mods_cache_dir
+        self.cf_api_key = cf_api_key
+        self.auth_token = auth_token
+        self.runner = _GUIBackgroundRunner()
+        self._lock = threading.Lock()
+        self.profiles: dict[str, dict] = load_saved_profiles(meta_dir)
+        self.active_profile_name: str | None = (
+            sorted(self.profiles.keys())[0] if self.profiles else None
+        )
+        self._logs: list[tuple[int, str]] = [
+            (1, f"[SYSTEM] Minecraft Launcher WebUI v{LAUNCHER_VERSION} started."),
+            (2, "[TIP] Press Ctrl+K for Command Palette, 1-5 for tabs, or drag panel borders to resize."),
+        ]
+        self._next_log_id = 3
+
+    def pump_logs(self) -> None:
+        while True:
+            try:
+                ln = self.runner.log_queue.get_nowait()
+            except queue.Empty:
+                break
+            with self._lock:
+                self._logs.append((self._next_log_id, ln))
+                self._next_log_id += 1
+                if len(self._logs) > 800:
+                    self._logs = self._logs[-800:]
+        while True:
+            try:
+                cb, res, err = self.runner.event_queue.get_nowait()
+                cb(res, err)
+            except queue.Empty:
+                break
+
+    def get_logs_since(self, since_id: int) -> tuple[list[str], int]:
+        self.pump_logs()
+        with self._lock:
+            new_lines = [txt for lid, txt in self._logs if lid >= since_id]
+            return new_lines, self._next_log_id
+
+    def clear_logs(self) -> None:
+        with self._lock:
+            self._logs.clear()
+
+    def reload_profiles(self, select_name: str | None = None) -> None:
+        self.profiles = load_saved_profiles(self.meta_dir)
+        if select_name and select_name in self.profiles:
+            self.active_profile_name = select_name
+        elif self.active_profile_name not in self.profiles:
+            self.active_profile_name = sorted(self.profiles.keys())[0] if self.profiles else None
+
+    def active_profile(self) -> dict | None:
+        if self.active_profile_name and self.active_profile_name in self.profiles:
+            return self.profiles[self.active_profile_name]
+        return None
+
+    def active_instance_dir(self) -> Path:
+        prof = self.active_profile()
+        return resolve_path(prof["dir"]) if (prof and prof.get("dir")) else self.meta_dir
+
+
+def run_webui(
+    meta_dir: Path,
+    mods_cache_dir: Path,
+    cf_api_key: str | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    open_browser: bool = True,
+    auth_token: str | None = None,
+) -> int:
+    """Starts the zero-dependency browser WebUI on http://<host>:<port>."""
+    import http.server
+
+    state = _WebUIState(
+        meta_dir=meta_dir,
+        mods_cache_dir=mods_cache_dir,
+        cf_api_key=cf_api_key,
+        auth_token=auth_token,
+    )
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args) -> None:
+            # Suppress noisy per-poll HTTP access logs in terminal
+            return
+
+        def _send_json(self, payload: dict, status: int = 200) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(min(length, 4 * 1024 * 1024))
+            return json.loads(raw.decode("utf-8"))
+
+        def _check_auth(self) -> bool:
+            if not state.auth_token:
+                return True
+            if self.headers.get("X-MCL-Token", "") == state.auth_token:
+                return True
+            self._send_json({"error": "Unauthorized"}, status=401)
+            return False
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if path in ("/", "/index.html"):
+                body = WEBUI_HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if not self._check_auth():
+                return
+
+            try:
+                if path == "/api/state":
+                    since = int((qs.get("since") or ["0"])[0])
+                    new_logs, next_id = state.get_logs_since(since)
+                    self._send_json({
+                        "version": LAUNCHER_VERSION,
+                        "profiles": state.profiles,
+                        "active_profile": state.active_profile_name,
+                        "busy": state.runner.busy,
+                        "current_task": state.runner.current_task,
+                        "has_process": state.runner.has_active_process,
+                        "is_server": state.runner.active_is_server,
+                        "pid": state.runner.active_pid,
+                        "stop_requested": state.runner.stop_requested,
+                        "new_logs": new_logs,
+                        "next_log_id": next_id,
+                    })
+                elif path == "/api/installed":
+                    inst_dir = state.active_instance_dir()
+                    self._send_json({
+                        "dir": str(inst_dir),
+                        "items": load_installed_manifest(inst_dir),
+                    })
+                elif path == "/api/diagnostics":
+                    self._send_json({
+                        "rows": _build_diagnostics_list(state.meta_dir, state.mods_cache_dir),
+                    })
+                else:
+                    self._send_json({"error": "Not found"}, status=404)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if not self._check_auth():
+                return
+            try:
+                data = self._read_json()
+
+                if path == "/api/profiles/select":
+                    nm = str(data.get("name") or "")
+                    if nm in state.profiles:
+                        state.active_profile_name = nm
+                    self._send_json({"ok": True, "active_profile": state.active_profile_name})
+
+                elif path == "/api/profiles/save":
+                    nm = str(data.get("name") or "").strip()
+                    if not nm:
+                        raise RuntimeError("Profile name is required.")
+                    is_srv = bool(data.get("server"))
+                    edit = bool(data.get("edit"))
+                    orig = data.get("orig_name")
+                    if not edit and nm in state.profiles:
+                        raise RuntimeError(f"Profile '{nm}' already exists.")
+                    rec = dict(state.profiles.get(orig, {})) if orig else {}
+                    if orig and orig != nm:
+                        state.profiles.pop(orig, None)
+                    raw_dir = strip_quotes(str(data.get("dir") or ""))
+                    inst_dir = raw_dir or str(
+                        (Path.cwd() / ("servers" if is_srv else "instances") / sanitize_filename(nm)).resolve()
+                    )
+                    rec.update({
+                        "name": nm,
+                        "server": is_srv,
+                        "loader": str(data.get("loader") or (DEFAULT_SERVER_LOADER if is_srv else DEFAULT_CLIENT_LOADER)),
+                        "mc_version": str(data.get("mc_version") or DEFAULT_MC_VERSION).strip(),
+                        "dir": str(resolve_path(inst_dir)),
+                        "min_mem": rec.get("min_mem") or MIN_MEMORY,
+                        "max_mem": str(data.get("max_mem") or MAX_MEMORY).strip(),
+                        "custom_path": strip_quotes(str(data.get("custom_path") or "")) or None,
+                    })
+                    state.profiles[nm] = rec
+                    save_saved_profiles(state.meta_dir, state.profiles)
+                    state.reload_profiles(select_name=nm)
+                    self._send_json({"ok": True})
+
+                elif path == "/api/profiles/delete":
+                    nm = str(data.get("name") or "")
+                    if nm in state.profiles:
+                        del state.profiles[nm]
+                        save_saved_profiles(state.meta_dir, state.profiles)
+                        state.reload_profiles()
+                    self._send_json({"ok": True})
+
+                elif path == "/api/profiles/toggle":
+                    nm = str(data.get("name") or state.active_profile_name or "")
+                    field = str(data.get("field") or "")
+                    prof = state.profiles.get(nm)
+                    if not prof:
+                        raise RuntimeError("No active profile.")
+                    if field == "port_forward":
+                        prof["port_forward"] = not bool(prof.get("port_forward"))
+                    elif field == "accept_eula":
+                        prof["accept_eula"] = not bool(prof.get("accept_eula"))
+                    elif field == "tunnel":
+                        opts = (None,) + TUNNEL_PROVIDERS
+                        cur = prof.get("tunnel")
+                        prof["tunnel"] = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else opts[1]
+                    elif field == "offline":
+                        prof["offline"] = str(data.get("value") or "").strip() or None
+                    save_saved_profiles(state.meta_dir, state.profiles)
+                    self._send_json({"ok": True})
+
+                elif path == "/api/launch":
+                    prof = state.active_profile()
+                    if not prof or not state.active_profile_name:
+                        raise RuntimeError("Select or create a profile first.")
+                    pname = state.active_profile_name
+                    accept_override = bool(data.get("accept_eula_override"))
+                    if prof.get("server") and not accept_override and not prof.get("accept_eula"):
+                        eula_dir = _resolve_server_eula_dir(prof)
+                        if not is_server_eula_accepted(eula_dir):
+                            self._send_json({
+                                "eula_required": True,
+                                "profile_name": pname,
+                                "eula_path": str(eula_dir / "eula.txt"),
+                            })
+                            return
+
+                    def _launch_task() -> int:
+                        inst_dir = resolve_path(prof["dir"])
+                        if prof.get("server"):
+                            return build_and_launch_server(
+                                meta_dir=state.meta_dir,
+                                server_dir=inst_dir,
+                                loader=prof.get("loader") or DEFAULT_SERVER_LOADER,
+                                mc_version=prof.get("mc_version") or DEFAULT_MC_VERSION,
+                                loader_version=prof.get("loader_version"),
+                                arclight_loader=prof.get("arclight_loader"),
+                                custom_path=prof.get("custom_path"),
+                                java_path=prof.get("java_path"),
+                                min_memory=prof.get("min_mem") or MIN_MEMORY,
+                                max_memory=prof.get("max_mem") or MAX_MEMORY,
+                                extra_jvm_args=[],
+                                extra_server_args=[],
+                                accept_eula=bool(prof.get("accept_eula") or accept_override),
+                                server_port=prof.get("server_port"),
+                                port_forward=bool(prof.get("port_forward")),
+                                tunnel=prof.get("tunnel"),
+                                process_callback=state.runner.register_process,
+                                cancel_event=state.runner.cancel_event,
+                                stream_output=True,
+                            )
+                        if prof.get("offline"):
+                            off = str(prof["offline"])
+                            auth = {
+                                "username": off,
+                                "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{off}").hex,
+                                "access_token": "0",
+                                "user_type": "legacy",
+                            }
+                        else:
+                            auth = authenticate(state.meta_dir, client_id=DEFAULT_MS_CLIENT_ID)
+                        return build_and_launch_client(
+                            meta_dir=state.meta_dir,
+                            profile_dir=inst_dir,
+                            loader=prof.get("loader") or DEFAULT_CLIENT_LOADER,
+                            mc_version=prof.get("mc_version") or DEFAULT_MC_VERSION,
+                            loader_version=prof.get("loader_version"),
+                            custom_path=prof.get("custom_path"),
+                            custom_main_class=None,
+                            java_path=prof.get("java_path"),
+                            username=auth["username"],
+                            player_uuid=auth["uuid"],
+                            access_token=auth["access_token"],
+                            user_type=auth.get("user_type", "msa"),
+                            min_memory=prof.get("min_mem") or MIN_MEMORY,
+                            max_memory=prof.get("max_mem") or MAX_MEMORY,
+                            extra_jvm_args=[],
+                            extra_game_args=[],
+                            process_callback=state.runner.register_process,
+                            cancel_event=state.runner.cancel_event,
+                            stream_output=True,
+                        )
+
+                    started = state.runner.start(f"Launch {pname}", _launch_task)
+                    if not started:
+                        raise RuntimeError(f"Launcher is busy with '{state.runner.current_task}'.")
+                    self._send_json({"ok": True, "message": f"Launching '{pname}'..."})
+
+                elif path == "/api/stop":
+                    msg = state.runner.stop_active()
+                    self._send_json({"ok": True, "message": msg})
+
+                elif path == "/api/console/send":
+                    cmd = str(data.get("command") or "")
+                    ok = state.runner.send_stdin(cmd)
+                    self._send_json({"ok": ok})
+
+                elif path == "/api/console/clear":
+                    state.clear_logs()
+                    self._send_json({"ok": True})
+
+                elif path == "/api/search":
+                    prof = state.active_profile()
+                    items, warns = search_content(
+                        query=str(data.get("query") or ""),
+                        sources_spec=str(data.get("sources") or "auto"),
+                        content_type=str(data.get("content_type") or "auto"),
+                        mc_version=data.get("mc_version") or None,
+                        loader=data.get("loader") or None,
+                        sort_by=str(data.get("sort") or "downloads"),
+                        limit=25,
+                        page=int(data.get("page") or 1),
+                        is_server=bool(prof.get("server")) if prof else False,
+                        cf_api_key=state.cf_api_key,
+                    )
+                    self._send_json({"results": items, "warnings": warns})
+
+                elif path == "/api/info":
+                    spec = str(data.get("spec") or "")
+                    info = inspect_content_info(spec, cf_api_key=state.cf_api_key)
+                    self._send_json(info)
+
+                elif path == "/api/install":
+                    spec = str(data.get("spec") or "").strip()
+                    if not spec:
+                        raise RuntimeError("Install spec is required.")
+                    prof = state.active_profile()
+                    inst_dir = state.active_instance_dir()
+                    is_srv = bool(prof.get("server")) if prof else False
+                    mc_v = data.get("mc_version") or (prof.get("mc_version") if prof else DEFAULT_MC_VERSION)
+                    ld = data.get("loader") or (prof.get("loader") if prof else DEFAULT_CLIENT_LOADER)
+                    ctype = str(data.get("content_type") or "auto")
+
+                    def _inst_task():
+                        return install_content_spec(
+                            raw_spec=spec,
+                            instance_dir=inst_dir,
+                            content_type=ctype,
+                            mc_version=mc_v,
+                            loader=ld,
+                            is_server=is_srv,
+                            mods_cache_dir=state.mods_cache_dir,
+                            cf_api_key=state.cf_api_key,
+                        )
+
+                    if not state.runner.start(f"Install {spec}", _inst_task):
+                        raise RuntimeError(f"Busy with '{state.runner.current_task}'.")
+                    self._send_json({"ok": True, "message": f"Installing {spec}..."})
+
+                elif path == "/api/uninstall":
+                    q = str(data.get("query") or "")
+                    uninstall_content(state.active_instance_dir(), q)
+                    self._send_json({"ok": True})
+
+                elif path == "/api/modpack/inspect":
+                    src = strip_quotes(str(data.get("source") or ""))
+                    info, tmp_p, is_tmp = inspect_modpack_source(src)
+                    if is_tmp and tmp_p.exists():
+                        tmp_p.unlink(missing_ok=True)
+                    self._send_json(info)
+
+                elif path == "/api/modpack/install":
+                    src = strip_quotes(str(data.get("source") or ""))
+                    create_new = bool(data.get("create_new"))
+                    if create_new:
+                        info, tmp_p, is_tmp = inspect_modpack_source(src)
+                        if is_tmp and tmp_p.exists():
+                            tmp_p.unlink(missing_ok=True)
+                        pname = str(data.get("profile_name") or info.get("name") or "modpack").strip()
+                        pdir = (Path.cwd() / "instances" / sanitize_filename(pname)).resolve()
+                        state.profiles[pname] = {
+                            "name": pname,
+                            "server": False,
+                            "loader": info.get("loader") or DEFAULT_CLIENT_LOADER,
+                            "loader_version": info.get("loader_version"),
+                            "mc_version": info.get("mc_version") or DEFAULT_MC_VERSION,
+                            "dir": str(pdir),
+                            "min_mem": MIN_MEMORY,
+                            "max_mem": MAX_MEMORY,
+                        }
+                        save_saved_profiles(state.meta_dir, state.profiles)
+                        state.reload_profiles(select_name=pname)
+                        target_dir = pdir
+                        side = "client"
+                    else:
+                        target_dir = state.active_instance_dir()
+                        prof = state.active_profile()
+                        side = "server" if (prof and prof.get("server")) else "client"
+
+                    if not state.runner.start(
+                        "Install Modpack",
+                        lambda: install_modpack(
+                            src,
+                            target_dir,
+                            cf_api_key=state.cf_api_key,
+                            mods_cache_dir=state.mods_cache_dir,
+                            side=side,
+                        ),
+                    ):
+                        raise RuntimeError(f"Busy with '{state.runner.current_task}'.")
+                    self._send_json({"ok": True, "message": f"Installing modpack into {target_dir.name}..."})
+
+                elif path == "/api/auth/login":
+                    force = bool(data.get("force"))
+                    if not state.runner.start(
+                        "Microsoft Sign-In",
+                        lambda: authenticate(state.meta_dir, client_id=DEFAULT_MS_CLIENT_ID, force_reauth=force),
+                    ):
+                        raise RuntimeError(f"Busy with '{state.runner.current_task}'.")
+                    self._send_json({"ok": True, "message": "Check browser & Dev Console to finish sign-in."})
+
+                elif path == "/api/auth/logout":
+                    af = state.meta_dir / "auth_cache.json"
+                    if af.is_file():
+                        af.unlink(missing_ok=True)
+                    self._send_json({"ok": True, "message": "Logged out (removed auth_cache.json)."})
+
+                elif path == "/api/cache/clear":
+                    target = str(data.get("target") or "mods")
+                    if target in ("mods", "all") and state.mods_cache_dir.is_dir():
+                        shutil.rmtree(state.mods_cache_dir, ignore_errors=True)
+                    if target in ("installers", "all") and (state.meta_dir / "installers").is_dir():
+                        shutil.rmtree(state.meta_dir / "installers", ignore_errors=True)
+                    self._send_json({"ok": True, "message": f"Cleared {target} cache."})
+
+                else:
+                    self._send_json({"error": "Not found"}, status=404)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=400)
+
+    class _ThreadingServer(http.server.ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    server = _ThreadingServer((host, int(port)), _Handler)
+    actual_port = server.server_address[1]
+    browse_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    url = f"http://{browse_host}:{actual_port}"
+
+    print()
+    print("=" * 64)
+    print(f" Minecraft Launcher WebUI v{LAUNCHER_VERSION}")
+    print("=" * 64)
+    print(f"  Local URL : {url}")
+    if host == "0.0.0.0":
+        print(f"  LAN URL   : http://{get_local_lan_ip()}:{actual_port}")
+        if not auth_token:
+            print("  [WARN] Bound to 0.0.0.0 without --token! Consider passing --token <secret>.")
+    if auth_token:
+        print("  Auth      : Token protection enabled (--token)")
+    print("  Press Ctrl+C in this terminal to stop the WebUI server.")
+    print("=" * 64)
+    print()
+
+    if open_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+    try:
+        server.serve_forever()
+        return 0
+    except KeyboardInterrupt:
+        print("\n[WEBUI] Shutting down WebUI server...")
+        return 0
+    finally:
+        server.server_close()
+
+
 # ============================================================
 # CLI PARSERS (STEP 5 SUBCOMMANDS + LEGACY FLAT FLAGS) & MAIN
 # ============================================================
@@ -15801,6 +17748,8 @@ SUBCOMMANDS = {
     "shell",
     "tui",
     "gui",
+    "webui",
+    "web",
 }
 
 
@@ -16055,6 +18004,15 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     sp_gui.add_argument("--no-pygame", action="store_true", help="Skip pygame and use built-in tkinter.")
     sp_gui.add_argument("--width", type=int, default=1180, help="Initial window width (default: 1180).")
     sp_gui.add_argument("--height", type=int, default=760, help="Initial window height (default: 760).")
+    sp_web = sub.add_parser(
+        "webui",
+        aliases=["web"],
+        help="Launch the zero-dependency browser WebUI.",
+    )
+    sp_web.add_argument("--host", type=str, default="127.0.0.1", help="Bind address (default: 127.0.0.1; use 0.0.0.0 for LAN).")
+    sp_web.add_argument("--port", type=int, default=8765, help="HTTP port (default: 8765; 0 = auto free port).")
+    sp_web.add_argument("--no-browser", action="store_true", help="Do not automatically open the browser.")
+    sp_web.add_argument("--token", type=str, default=None, help="Optional access token (recommended when using --host 0.0.0.0).")
 
     return p
 
@@ -16301,6 +18259,17 @@ def _dispatch_subcommand(argv: list[str]) -> int:
             backend=chosen_backend,
             width=args.width,
             height=args.height,
+        )
+
+    if cmd in ("webui", "web"):
+        return run_webui(
+            meta_dir=meta_dir,
+            mods_cache_dir=mods_cache_dir,
+            cf_api_key=args.cf_api_key,
+            host=args.host,
+            port=args.port,
+            open_browser=not args.no_browser,
+            auth_token=args.token,
         )
 
     if cmd == "wizard":
