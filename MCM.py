@@ -139,6 +139,11 @@ INSTALL_SOURCES = (
     "hangar",
     "spiget",
     "github",
+    "ftb",
+    "smithed",
+    "codeberg",
+    "polymart",
+    "ore",
     "url",
     "local",
 )
@@ -150,6 +155,11 @@ SEARCH_SOURCES = (
     "hangar",
     "spiget",
     "github",
+    "ftb",
+    "smithed",
+    "codeberg",
+    "polymart",
+    "ore",
 )
 SEARCH_SORT_OPTIONS = (
     "relevance",
@@ -222,6 +232,11 @@ MODRINTH_API_BASE = "https://api.modrinth.com/v2"
 HANGAR_API_BASE = "https://hangar.papermc.io/api/v1"
 SPIGET_API_BASE = "https://api.spiget.org/v2"
 GITHUB_API_BASE = "https://api.github.com"
+FTB_API_BASE = "https://api.modpacks.ch/public"
+SMITHED_API_BASE = "https://api.smithed.dev/v2"
+CODEBERG_API_BASE = "https://codeberg.org/api/v1"
+POLYMART_API_BASE = "https://api.polymart.org/v1"
+ORE_API_BASE = "https://ore.spongepowered.org/api/v2"
 
 CURSEFORGE_CLASS_TO_TYPE = {
     5: "plugin",        # Bukkit Plugins
@@ -1490,7 +1505,7 @@ def reset_mc_skin(meta_dir: Path) -> None:
 
 
 
-SKIN_BROWSER_SOURCES = ("all", "mineskin", "skindex", "mcskinsnet", "skinmc", "player")
+SKIN_BROWSER_SOURCES = ("all", "mineskin", "skindex", "mcskinsnet", "skinmc", "novaskin", "planetmc", "player")
 MINESKIN_V2_SKINS_URL = "https://api.mineskin.org/v2/skins"
 DEFAULT_MINESKIN_API_KEY = os.environ.get("MINESKIN_API_KEY")
 _SKIN_PREVIEW_CACHE_LOCK = threading.Lock()
@@ -1792,6 +1807,68 @@ def _browse_player_skins(query: str = "", limit: int = 12) -> list[dict]:
     return results
 
 
+
+def _browse_novaskin(query: str = "", page: int = 1, limit: int = 20) -> list[dict]:
+    """Browses or searches NovaSkin Gallery (`minecraft.novaskin.me`)."""
+    q = query.strip()
+    url = (
+        f"https://minecraft.novaskin.me/gallery/tag/{urllib.parse.quote(q, safe='')}"
+        if q
+        else "https://minecraft.novaskin.me/gallery"
+    )
+    html = _fetch_html_page(url)
+    seen: set[str] = set()
+    results: list[dict] = []
+    for m in re.finditer(r'href="/skin/(\d+)/([^/"?#]+)"', html):
+        sid, slug = m.group(1), m.group(2)
+        if sid in seen:
+            continue
+        seen.add(sid)
+        title = urllib.parse.unquote(slug).replace("-", " ").strip().title() or f"NovaSkin #{sid}"
+        results.append({
+            "source": "novaskin",
+            "id": sid,
+            "name": title,
+            "author": "NovaSkin",
+            "variant": "classic",
+            "skin_url": f"https://minecraft.novaskin.me/skin/{sid}/download",
+            "page_url": f"https://minecraft.novaskin.me/skin/{sid}/{slug}",
+        })
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _browse_planetmc_skins(query: str = "", page: int = 1, limit: int = 20) -> list[dict]:
+    """Browses or searches Planet Minecraft Skins (`planetminecraft.com/skins/`)."""
+    q = query.strip()
+    p = max(1, int(page))
+    if q:
+        url = f"https://www.planetminecraft.com/skins/?keywords={urllib.parse.quote(q, safe='')}&p={p}"
+    else:
+        url = f"https://www.planetminecraft.com/skins/?p={p}"
+    html = _fetch_html_page(url)
+    seen: set[str] = set()
+    results: list[dict] = []
+    for m in re.finditer(r'href="/skin/([a-z0-9][a-z0-9-]{2,80})/"[^>]*title="([^"]+)"', html, re.I):
+        slug, title = m.group(1), m.group(2).strip()
+        if slug in seen:
+            continue
+        seen.add(slug)
+        results.append({
+            "source": "planetmc",
+            "id": slug,
+            "name": title or slug.replace("-", " ").title(),
+            "author": "PlanetMC",
+            "variant": "classic",
+            "skin_url": f"https://www.planetminecraft.com/skin/{slug}/download/file/",
+            "page_url": f"https://www.planetminecraft.com/skin/{slug}/",
+        })
+        if len(results) >= limit:
+            break
+    return results
+
+
 def search_online_skins(
     query: str = "",
     source: str = "all",
@@ -1809,7 +1886,7 @@ def search_online_skins(
             f"Unknown skin source '{source}'. Choose from: {', '.join(SKIN_BROWSER_SOURCES)}."
         )
 
-    targets = ["mineskin", "skindex", "mcskinsnet", "skinmc"] if src == "all" else [src]
+    targets = ["mineskin", "skindex", "mcskinsnet", "skinmc", "novaskin", "planetmc"] if src == "all" else [src]
     if src == "all" and query.strip() and re.fullmatch(r"[A-Za-z0-9_]{3,16}", query.strip()):
         targets.append("player")
 
@@ -1827,6 +1904,10 @@ def search_online_skins(
             return name, (_browse_mcskinsnet(query=query, page=page, limit=per_src), None)
         if name == "skinmc":
             return name, (_browse_skinmc(query=query, page=page, limit=per_src), None)
+        if name == "novaskin":
+            return name, (_browse_novaskin(query=query, page=page, limit=per_src), None)
+        if name == "planetmc":
+            return name, (_browse_planetmc_skins(query=query, page=page, limit=per_src), None)
         if name == "player":
             return name, (_browse_player_skins(query=query, limit=per_src), None)
         return name, ([], None)
@@ -7285,6 +7366,21 @@ def parse_content_spec(
         if plower in ("github", "gh"):
             ident, ver = _split_at_version(rest)
             return {"source": "github", "identifier": ident, "version": ver, "hint_type": None, "cf_section": None}
+        if plower == "ftb":
+            ident, ver = _split_at_version(rest)
+            return {"source": "ftb", "identifier": ident, "version": ver, "hint_type": "modpack", "cf_section": None}
+        if plower in ("smithed", "sm"):
+            ident, ver = _split_at_version(rest)
+            return {"source": "smithed", "identifier": ident, "version": ver, "hint_type": "datapack", "cf_section": None}
+        if plower in ("codeberg", "cb"):
+            ident, ver = _split_at_version(rest)
+            return {"source": "codeberg", "identifier": ident, "version": ver, "hint_type": None, "cf_section": None}
+        if plower in ("polymart", "pm"):
+            ident, ver = _split_at_version(rest)
+            return {"source": "polymart", "identifier": ident, "version": ver, "hint_type": "plugin", "cf_section": None}
+        if plower in ("ore", "sponge"):
+            ident, ver = _split_at_version(rest)
+            return {"source": "ore", "identifier": ident, "version": ver, "hint_type": "plugin", "cf_section": None}
         if plower == "url":
             return {"source": "url", "identifier": rest.strip(), "version": None, "hint_type": None, "cf_section": None}
         if plower in ("file", "local"):
@@ -7401,6 +7497,27 @@ def _parse_url_spec(url: str) -> dict:
                 "hint_type": None,
                 "cf_section": None,
             }
+
+    if host in ("codeberg.org", "www.codeberg.org") and len(parts) >= 2:
+        if not (len(parts) >= 5 and parts[2] == "releases" and parts[3] == "download"):
+            tag = parts[4] if (len(parts) >= 5 and parts[2] == "releases" and parts[3] == "tag") else None
+            return {"source": "codeberg", "identifier": f"{parts[0]}/{parts[1]}", "version": tag, "hint_type": None, "cf_section": None}
+
+    if "smithed.net" in host and len(parts) >= 2 and parts[0].lower() == "packs":
+        return {"source": "smithed", "identifier": parts[1], "version": None, "hint_type": "datapack", "cf_section": None}
+
+    if "polymart.org" in host and len(parts) >= 2 and parts[0].lower() == "resource":
+        m = re.search(r"(\d+)$", parts[1])
+        if m:
+            return {"source": "polymart", "identifier": m.group(1), "version": None, "hint_type": "plugin", "cf_section": None}
+
+    if "ore.spongepowered.org" in host and len(parts) >= 2:
+        return {"source": "ore", "identifier": parts[1], "version": None, "hint_type": "plugin", "cf_section": None}
+
+    if "feed-the-beast.com" in host and len(parts) >= 2 and parts[0].lower() == "modpacks":
+        pid = parts[1].split("-", 1)[0]
+        if pid.isdigit():
+            return {"source": "ftb", "identifier": pid, "version": None, "hint_type": "modpack", "cf_section": None}
 
     return {"source": "url", "identifier": url, "version": None, "hint_type": None, "cf_section": None}
 
@@ -8283,6 +8400,431 @@ def install_from_github(
     return installed_paths
 
 
+
+
+def install_from_ftb(
+    pack_id_str: str,
+    version_spec: str | None,
+    instance_dir: Path,
+    is_server: bool = False,
+    mods_cache_dir: Path | None = None,
+) -> list[Path]:
+    """
+    Installs an FTB modpack directly from the official keyless `api.modpacks.ch` API
+    using `~/.mcmodscache`, respecting clientonly/serveronly flags.
+    """
+    pid = pack_id_str.strip()
+    if not pid.isdigit():
+        # Resolve pack name via FTB search
+        sresp = get_json(f"{FTB_API_BASE}/modpack/search/10?term={urllib.parse.quote(pid, safe='')}", quiet=True)
+        packs = sresp.get("packs") or []
+        if not packs:
+            raise RuntimeError(f"FTB modpack '{pid}' not found.")
+        pid = str(packs[0])
+
+    pack = get_json(f"{FTB_API_BASE}/modpack/{pid}")
+    pack_name = str(pack.get("name") or f"FTB #{pid}")
+    versions = pack.get("versions") or []
+    if not versions:
+        raise RuntimeError(f"FTB modpack '{pack_name}' has no published versions.")
+
+    chosen_v = None
+    if version_spec:
+        for v in versions:
+            if str(v.get("id")) == version_spec or str(v.get("name")) == version_spec:
+                chosen_v = v
+                break
+        if chosen_v is None:
+            raise RuntimeError(f"Version '{version_spec}' not found in FTB pack '{pack_name}'.")
+    else:
+        versions_sorted = sorted(versions, key=lambda v: int(v.get("id", 0)), reverse=True)
+        chosen_v = versions_sorted[0]
+
+    vid = str(chosen_v["id"])
+    vname = str(chosen_v.get("name") or vid)
+    manifest = get_json(f"{FTB_API_BASE}/modpack/{pid}/{vid}")
+
+    mc_ver = None
+    loader = "vanilla"
+    loader_ver = None
+    for tgt in manifest.get("targets") or []:
+        ttype = str(tgt.get("type") or "").lower()
+        tname = str(tgt.get("name") or "").lower()
+        tver = str(tgt.get("version") or "")
+        if ttype == "game" and tname == "minecraft":
+            mc_ver = tver
+        elif ttype == "modloader":
+            loader = tname
+            loader_ver = tver
+
+    files = manifest.get("files") or []
+    side = "server" if is_server else "client"
+    print()
+    print("=" * 60)
+    print(f" Installing FTB Modpack: {pack_name} ({vname}) [{side}]")
+    print("=" * 60)
+    print(f"[FTB] MC: {mc_ver or '?'} | Loader: {loader} ({loader_ver or 'latest'}) | Files: {len(files)}")
+
+    instance_dir.mkdir(parents=True, exist_ok=True)
+    installed_paths: list[Path] = []
+    skipped = 0
+    for idx, entry in enumerate(files, start=1):
+        if is_server and entry.get("clientonly"):
+            skipped += 1
+            continue
+        if not is_server and entry.get("serveronly"):
+            skipped += 1
+            continue
+        url = entry.get("url")
+        if not url:
+            continue
+        rel_dir = str(entry.get("path") or "").strip("/")
+        fname = sanitize_filename(str(entry.get("name") or Path(urllib.parse.urlparse(url).path).name))
+        rel_full = f"{rel_dir}/{fname}" if rel_dir else fname
+        dest = safe_join(instance_dir, rel_full)
+        sha1 = entry.get("sha1")
+        hashes = {"sha1": sha1} if sha1 else None
+        try:
+            download_mod_cached(urls=[url], dest=dest, hashes=hashes, cache_dir=mods_cache_dir, quiet=True)
+            installed_paths.append(dest)
+        except Exception as exc:
+            print(f"[FTB] Warning: Could not download {rel_full}: {exc}")
+        if idx % 25 == 0 or idx == len(files):
+            print(f"[FTB] Progress: {idx}/{len(files)} (skipped {skipped} other-side)")
+
+    marker_path = instance_dir / ".modpack_installed.json"
+    marker_path.write_text(
+        json.dumps(
+            {
+                "source": f"ftb:{pid}@{vid}",
+                "side": side,
+                "format": "ftb",
+                "name": pack_name,
+                "versionId": vname,
+                "mc_version": mc_ver,
+                "loader": loader,
+                "loader_version": loader_ver,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    record_installed_content(
+        instance_dir=instance_dir,
+        source="ftb",
+        project_id=pid,
+        title=pack_name,
+        content_type="modpack",
+        version=vname,
+        files=[marker_path],
+        mc_version=mc_ver,
+        loader=loader,
+    )
+    print(f"[FTB] Finished installing '{pack_name}' ({len(installed_paths)} file(s)).")
+    return installed_paths or [marker_path]
+
+
+def install_from_smithed(
+    identifier: str,
+    version_spec: str | None,
+    instance_dir: Path,
+    mc_version: str | None = None,
+    is_server: bool = False,
+    world: str | None = None,
+    mods_cache_dir: Path | None = None,
+) -> list[Path]:
+    """
+    Installs a datapack (and optional paired resourcepack!) from Smithed (`api.smithed.dev/v2`).
+    """
+    pack_id = identifier.strip()
+    pack = get_json(f"{SMITHED_API_BASE}/packs/{urllib.parse.quote(pack_id, safe='')}")
+    disp = pack.get("display") or {}
+    title = str(disp.get("name") or pack.get("id") or pack_id)
+    versions = pack.get("versions") or []
+    if not versions:
+        raise RuntimeError(f"Smithed pack '{title}' has no published versions.")
+
+    chosen = None
+    if version_spec:
+        chosen = next((v for v in versions if str(v.get("name")) == version_spec), None)
+    if chosen is None and mc_version:
+        for v in reversed(versions):
+            if _mc_version_matches(v.get("supports") or [], mc_version, allow_minor_fallback=True):
+                chosen = v
+                break
+    if chosen is None:
+        chosen = versions[-1]
+
+    vname = str(chosen.get("name") or "latest")
+    dls = chosen.get("downloads") or {}
+    dp_url = dls.get("datapack")
+    rp_url = dls.get("resourcepack")
+    if not dp_url and not rp_url:
+        raise RuntimeError(f"Smithed pack '{title}' ({vname}) has no download URLs.")
+
+    installed_paths: list[Path] = []
+    safe_stem = sanitize_filename(f"{title}-{vname}")
+    with tempfile.TemporaryDirectory(prefix="mc_smithed_") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        if dp_url:
+            dp_file = tmp_dir / f"{safe_stem}_dp.zip"
+            download_mod_cached(urls=[dp_url], dest=dp_file, cache_dir=mods_cache_dir)
+            _, paths = place_content_file(
+                src_file=dp_file,
+                dest_filename=dp_file.name,
+                content_type="datapack",
+                instance_dir=instance_dir,
+                is_server=is_server,
+                world=world,
+                mods_cache_dir=mods_cache_dir,
+            )
+            installed_paths.extend(paths)
+        if rp_url:
+            rp_file = tmp_dir / f"{safe_stem}_rp.zip"
+            download_mod_cached(urls=[rp_url], dest=rp_file, cache_dir=mods_cache_dir)
+            _, paths = place_content_file(
+                src_file=rp_file,
+                dest_filename=rp_file.name,
+                content_type="resourcepack",
+                instance_dir=instance_dir,
+                is_server=is_server,
+                world=world,
+                mods_cache_dir=mods_cache_dir,
+            )
+            installed_paths.extend(paths)
+
+    final_type = "combo" if (dp_url and rp_url) else ("datapack" if dp_url else "resourcepack")
+    record_installed_content(
+        instance_dir=instance_dir,
+        source="smithed",
+        project_id=str(pack.get("id") or pack_id),
+        title=title,
+        content_type=final_type,
+        version=vname,
+        files=installed_paths,
+        mc_version=mc_version,
+        loader="datapack",
+    )
+    print(f"[SMITHED] Installed '{title}' ({vname}) as {final_type}.")
+    return installed_paths
+
+
+def install_from_codeberg(
+    repo_slug: str,
+    tag_spec: str | None,
+    instance_dir: Path,
+    content_type: str = "auto",
+    mc_version: str | None = None,
+    loader: str | None = None,
+    is_server: bool = False,
+    world: str | None = None,
+    mods_cache_dir: Path | None = None,
+    cf_api_key: str | None = None,
+) -> list[Path]:
+    """Installs a release asset (.jar/.zip/.mrpack) from a Codeberg (Forgejo/Gitea) repository."""
+    slug = repo_slug.strip().strip("/")
+    if slug.count("/") != 1:
+        raise RuntimeError(f"Codeberg spec must be 'owner/repo' (got '{slug}').")
+
+    releases = get_json(f"{CODEBERG_API_BASE}/repos/{slug}/releases?limit=20")
+    if not isinstance(releases, list) or not releases:
+        raise RuntimeError(f"No Codeberg releases found for '{slug}'.")
+    if tag_spec:
+        releases = [r for r in releases if str(r.get("tag_name") or "") == tag_spec]
+        if not releases:
+            raise RuntimeError(f"Codeberg release tag '{tag_spec}' not found for '{slug}'.")
+
+    mc_pat = re.compile(rf"(?<![0-9.]){re.escape(mc_version)}(?![0-9.])") if mc_version else None
+    wanted_exts = {
+        "mod": (".jar",),
+        "plugin": (".jar",),
+        "resourcepack": (".zip",),
+        "shaderpack": (".zip",),
+        "datapack": (".zip",),
+        "combo": (".zip",),
+        "modpack": (".mrpack", ".zip"),
+        "auto": (".mrpack", ".jar", ".zip"),
+    }.get(content_type, (".mrpack", ".jar", ".zip"))
+
+    scored: list[tuple[int, str, dict]] = []
+    for rel in releases:
+        tag = str(rel.get("tag_name") or "")
+        rtext = f"{rel.get('name') or ''}\n{tag}\n{rel.get('body') or ''}"
+        is_pre = bool(rel.get("prerelease"))
+        for asset in rel.get("assets") or []:
+            aname = str(asset.get("name") or "")
+            alower = aname.lower()
+            if not any(alower.endswith(ext) for ext in wanted_exts):
+                continue
+            if any(bad in alower for bad in ("-sources", "-javadoc", "-dev.", "-dev-", ".asc", ".sha")):
+                continue
+            score = 0
+            if not is_pre:
+                score += 10
+            if mc_pat and mc_pat.search(aname):
+                score += 50
+            elif mc_pat and mc_pat.search(rtext):
+                score += 20
+            if loader and loader.lower() in alower:
+                score += 30
+            if content_type == "modpack" and alower.endswith(".mrpack"):
+                score += 40
+            scored.append((score, tag, asset))
+
+    if not scored:
+        raise RuntimeError(f"No matching downloadable assets found in Codeberg releases of '{slug}'.")
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    _, chosen_tag, chosen_asset = scored[0]
+    fname = sanitize_filename(chosen_asset["name"])
+    dl_url = chosen_asset["browser_download_url"]
+
+    print(f"[CODEBERG] Installing '{slug}' ({chosen_tag} -> {fname})...")
+    with tempfile.TemporaryDirectory(prefix="mc_cb_dl_") as tmp_str:
+        staged = Path(tmp_str) / fname
+        download_mod_cached(urls=[dl_url], dest=staged, cache_dir=mods_cache_dir)
+        final_type, installed_paths = place_content_file(
+            src_file=staged,
+            dest_filename=fname,
+            content_type=content_type,
+            instance_dir=instance_dir,
+            is_server=is_server,
+            loader=loader,
+            world=world,
+            cf_api_key=cf_api_key,
+            mods_cache_dir=mods_cache_dir,
+        )
+
+    record_installed_content(
+        instance_dir=instance_dir,
+        source="codeberg",
+        project_id=slug,
+        title=slug,
+        content_type=final_type,
+        version=chosen_tag,
+        files=installed_paths,
+        mc_version=mc_version,
+        loader=loader,
+    )
+    return installed_paths
+
+
+def install_from_polymart(
+    resource_id: str,
+    instance_dir: Path,
+    mc_version: str | None = None,
+    loader: str | None = None,
+    mods_cache_dir: Path | None = None,
+) -> list[Path]:
+    """Installs a free server plugin from Polymart (`api.polymart.org/v1`)."""
+    rid = resource_id.strip()
+    if not rid.isdigit():
+        raise RuntimeError(f"Polymart requires a numeric resource ID (got '{rid}').")
+
+    meta_resp = get_json(f"{POLYMART_API_BASE}/getResourceInfo/?resource_id={rid}")
+    res = (meta_resp.get("response") or {}).get("resource") or {}
+    if not res:
+        raise RuntimeError(f"Polymart resource #{rid} not found.")
+    title = str(res.get("title") or f"polymart-{rid}")
+    price = float(res.get("price") or 0)
+    if price > 0:
+        raise RuntimeError(
+            f"Polymart plugin '{title}' (#{rid}) is paid (${price:.2f}) and cannot be downloaded automatically.\n"
+            f"  Page: {res.get('url') or f'https://polymart.org/resource/{rid}'}"
+        )
+
+    dl_resp = get_json(f"{POLYMART_API_BASE}/getDownloadURL/?resource_id={rid}")
+    dl_url = ((dl_resp.get("response") or {}).get("result") or {}).get("url")
+    if not dl_url:
+        raise RuntimeError(
+            f"Polymart did not provide a direct download URL for '{title}' (#{rid}).\n"
+            f"  Download manually: {res.get('url') or f'https://polymart.org/resource/{rid}'}"
+        )
+
+    ver_str = str(((res.get("updates") or {}).get("latest") or {}).get("version") or "latest")
+    fname = sanitize_filename(f"{title}-{ver_str}.jar")
+    print(f"[POLYMART] Installing plugin '{title}' ({ver_str})...")
+    with tempfile.TemporaryDirectory(prefix="mc_pm_dl_") as tmp_str:
+        staged = Path(tmp_str) / fname
+        download_mod_cached(urls=[dl_url], dest=staged, cache_dir=mods_cache_dir)
+        _, installed_paths = place_content_file(
+            src_file=staged,
+            dest_filename=fname,
+            content_type="plugin",
+            instance_dir=instance_dir,
+            is_server=True,
+            loader=loader,
+            mods_cache_dir=mods_cache_dir,
+        )
+
+    record_installed_content(
+        instance_dir=instance_dir,
+        source="polymart",
+        project_id=rid,
+        title=title,
+        content_type="plugin",
+        version=ver_str,
+        files=installed_paths,
+        mc_version=mc_version,
+        loader=loader,
+    )
+    return installed_paths
+
+
+def install_from_ore(
+    plugin_id: str,
+    version_spec: str | None,
+    instance_dir: Path,
+    mc_version: str | None = None,
+    loader: str | None = None,
+    mods_cache_dir: Path | None = None,
+) -> list[Path]:
+    """Installs a plugin from Sponge Ore API v2 (`ore.spongepowered.org/api/v2`)."""
+    pid = plugin_id.strip().split("/")[-1]
+    proj = get_json(f"{ORE_API_BASE}/projects/{urllib.parse.quote(pid, safe='')}")
+    title = str(proj.get("name") or pid)
+    vers_resp = get_json(f"{ORE_API_BASE}/projects/{urllib.parse.quote(pid, safe='')}/versions?limit=20")
+    versions = vers_resp.get("result") or []
+    if not versions:
+        raise RuntimeError(f"Sponge Ore project '{title}' has no published versions.")
+
+    chosen = None
+    if version_spec:
+        chosen = next((v for v in versions if str(v.get("name")) == version_spec), None)
+    if chosen is None:
+        chosen = versions[0]
+
+    vname = str(chosen.get("name") or "latest")
+    dl_url = f"{ORE_API_BASE}/projects/{urllib.parse.quote(pid, safe='')}/versions/{urllib.parse.quote(vname, safe='')}/download"
+    fname = sanitize_filename(f"{pid}-{vname}.jar")
+    print(f"[ORE] Installing Sponge plugin '{title}' ({vname})...")
+    with tempfile.TemporaryDirectory(prefix="mc_ore_dl_") as tmp_str:
+        staged = Path(tmp_str) / fname
+        download_mod_cached(urls=[dl_url], dest=staged, cache_dir=mods_cache_dir)
+        _, installed_paths = place_content_file(
+            src_file=staged,
+            dest_filename=fname,
+            content_type="plugin",
+            instance_dir=instance_dir,
+            is_server=True,
+            loader=loader,
+            mods_cache_dir=mods_cache_dir,
+        )
+
+    record_installed_content(
+        instance_dir=instance_dir,
+        source="ore",
+        project_id=pid,
+        title=title,
+        content_type="plugin",
+        version=vname,
+        files=installed_paths,
+        mc_version=mc_version,
+        loader=loader,
+    )
+    return installed_paths
+
+
 def install_from_direct_url(
     url: str,
     instance_dir: Path,
@@ -8465,6 +9007,54 @@ def install_content_spec(
             world=world,
             mods_cache_dir=mods_cache_dir,
             cf_api_key=cf_api_key,
+        )
+    if source == "ftb":
+        return install_from_ftb(
+            pack_id_str=ident,
+            version_spec=ver,
+            instance_dir=instance_dir,
+            is_server=is_server,
+            mods_cache_dir=mods_cache_dir,
+        )
+    if source == "smithed":
+        return install_from_smithed(
+            identifier=ident,
+            version_spec=ver,
+            instance_dir=instance_dir,
+            mc_version=mc_version,
+            is_server=is_server,
+            world=world,
+            mods_cache_dir=mods_cache_dir,
+        )
+    if source == "codeberg":
+        return install_from_codeberg(
+            repo_slug=ident,
+            tag_spec=ver,
+            instance_dir=instance_dir,
+            content_type=effective_type,
+            mc_version=mc_version,
+            loader=loader,
+            is_server=is_server,
+            world=world,
+            mods_cache_dir=mods_cache_dir,
+            cf_api_key=cf_api_key,
+        )
+    if source == "polymart":
+        return install_from_polymart(
+            resource_id=ident,
+            instance_dir=instance_dir,
+            mc_version=mc_version,
+            loader=loader,
+            mods_cache_dir=mods_cache_dir,
+        )
+    if source == "ore":
+        return install_from_ore(
+            plugin_id=ident,
+            version_spec=ver,
+            instance_dir=instance_dir,
+            mc_version=mc_version,
+            loader=loader,
+            mods_cache_dir=mods_cache_dir,
         )
     if source == "url":
         return install_from_direct_url(
@@ -8721,29 +9311,46 @@ def resolve_search_sources(
     if not raw_tokens:
         raw_tokens = ["auto"]
 
-    valid_concrete = ("modrinth", "curseforge", "hangar", "spiget", "github")
-    aliases = {"mr": "modrinth", "cf": "curseforge", "spigot": "spiget", "gh": "github"}
+    valid_concrete = ("modrinth", "curseforge", "hangar", "spiget", "github", "ftb", "smithed", "codeberg", "polymart", "ore")
+    aliases = {
+        "mr": "modrinth",
+        "cf": "curseforge",
+        "spigot": "spiget",
+        "gh": "github",
+        "sm": "smithed",
+        "cb": "codeberg",
+        "pm": "polymart",
+        "sponge": "ore",
+    }
 
     resolved: list[str] = []
     for tok in raw_tokens:
         tok = aliases.get(tok, tok)
         if tok == "auto":
             if content_type == "plugin" or (is_server and loader in PLUGIN_ONLY_LOADERS):
-                auto_list = ["modrinth", "hangar", "spiget"]
+                auto_list = ["modrinth", "hangar", "spiget", "polymart"]
+            elif content_type == "modpack":
+                auto_list = ["modrinth", "ftb", "curseforge"]
+            elif content_type in ("datapack", "combo"):
+                auto_list = ["modrinth", "smithed"]
             else:
                 auto_list = ["modrinth"]
-            if cf_api_key:
+            if cf_api_key and "curseforge" not in auto_list:
                 auto_list.append("curseforge")
             for s in auto_list:
                 if s not in resolved:
                     resolved.append(s)
         elif tok == "all":
             if content_type == "plugin":
-                all_list = ["modrinth", "curseforge", "hangar", "spiget", "github"]
-            elif content_type in ("mod", "modpack", "resourcepack", "shaderpack", "datapack", "combo"):
-                all_list = ["modrinth", "curseforge", "github"]
+                all_list = ["modrinth", "curseforge", "hangar", "spiget", "polymart", "ore", "github", "codeberg"]
+            elif content_type == "modpack":
+                all_list = ["modrinth", "ftb", "curseforge", "github", "codeberg"]
+            elif content_type in ("datapack", "combo"):
+                all_list = ["modrinth", "smithed", "curseforge", "github", "codeberg"]
+            elif content_type in ("mod", "resourcepack", "shaderpack"):
+                all_list = ["modrinth", "curseforge", "github", "codeberg"]
             else:
-                all_list = ["modrinth", "curseforge", "hangar", "spiget", "github"]
+                all_list = ["modrinth", "curseforge", "ftb", "smithed", "hangar", "spiget", "polymart", "ore", "github", "codeberg"]
             for s in all_list:
                 if s not in resolved:
                     resolved.append(s)
@@ -9382,6 +9989,362 @@ def _search_github(
     return results
 
 
+
+
+def _search_ftb(
+    query: str,
+    sort_by: str = "relevance",
+    limit: int = 15,
+    page: int = 1,
+) -> list[dict]:
+    """Searches official FTB Modpacks via `api.modpacks.ch`."""
+    q = query.strip()
+    eff_limit = max(1, min(int(limit), 25))
+    if q:
+        sdata = get_json(
+            f"{FTB_API_BASE}/modpack/search/{eff_limit}?term={urllib.parse.quote(q, safe='')}",
+            quiet=True,
+        )
+    elif sort_by == "updated":
+        sdata = get_json(f"{FTB_API_BASE}/modpack/updated/{eff_limit}", quiet=True)
+    else:
+        sdata = get_json(f"{FTB_API_BASE}/modpack/popular/installs/{eff_limit}", quiet=True)
+
+    pack_ids = [str(p) for p in (sdata.get("packs") or [])]
+    start = max(0, (max(1, int(page)) - 1) * eff_limit)
+    chosen_ids = pack_ids[start : start + eff_limit] if not q else pack_ids[:eff_limit]
+    if not chosen_ids:
+        return []
+
+    def _fetch_pack(idx_pid: tuple[int, str]) -> dict | None:
+        idx, pid = idx_pid
+        try:
+            p = get_json(f"{FTB_API_BASE}/modpack/{pid}", quiet=True)
+            if p.get("status") == "error":
+                return None
+            art = p.get("art") or []
+            icon_url = ""
+            for a in art:
+                if a.get("type") == "square" and a.get("url"):
+                    icon_url = str(a["url"])
+                    break
+            if not icon_url and art:
+                icon_url = str(art[0].get("url") or "")
+            authors = p.get("authors") or []
+            author_name = str(authors[0].get("name") or "FTB") if authors else "FTB"
+            updated_ts = parse_iso_timestamp(p.get("updated"))
+            created_ts = parse_iso_timestamp(p.get("released"))
+            tags = [str(t.get("name")) for t in (p.get("tags") or []) if t.get("name")]
+            return {
+                "source": "ftb",
+                "id": pid,
+                "slug": pid,
+                "install_spec": f"ftb:{pid}",
+                "title": str(p.get("name") or f"FTB #{pid}"),
+                "author": author_name,
+                "description": str(p.get("synopsis") or p.get("description") or ""),
+                "icon_url": icon_url,
+                "content_type": "modpack",
+                "downloads": int(p.get("installs") or p.get("plays") or 0),
+                "follows": int(p.get("plays") or 0),
+                "updated_ts": updated_ts,
+                "created_ts": created_ts,
+                "updated_str": format_timestamp_date(updated_ts),
+                "mc_versions": [],
+                "loaders": [],
+                "categories": tags[:6],
+                "client_side": "required",
+                "server_side": "optional",
+                "license": "",
+                "url": f"https://www.feed-the-beast.com/modpacks/{pid}",
+                "premium": False,
+                "relevance_rank": idx,
+            }
+        except Exception:
+            return None
+
+    results: list[dict] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(chosen_ids))) as pool:
+        for item in pool.map(_fetch_pack, enumerate(chosen_ids)):
+            if item is not None:
+                results.append(item)
+    return results
+
+
+def _search_smithed(
+    query: str,
+    mc_version: str | None = None,
+    sort_by: str = "relevance",
+    limit: int = 15,
+    page: int = 1,
+) -> list[dict]:
+    """Searches Smithed (`api.smithed.dev/v2`) for Minecraft datapacks & data+resourcepack combos."""
+    eff_limit = max(1, min(int(limit), 50))
+    smithed_sort = {
+        "downloads": "downloads",
+        "updated": "updated",
+        "newest": "newest",
+        "name": "alphabetically",
+    }.get(sort_by, "downloads")
+    params: dict[str, object] = {
+        "limit": eff_limit,
+        "page": max(1, int(page)),
+        "sort": smithed_sort,
+    }
+    if query.strip():
+        params["search"] = query.strip()
+    if mc_version:
+        params["version"] = mc_version
+
+    items = get_json(f"{SMITHED_API_BASE}/packs?{urllib.parse.urlencode(params)}", quiet=True)
+    if not isinstance(items, list):
+        return []
+
+    results: list[dict] = []
+    for idx, entry in enumerate(items):
+        pid = str(entry.get("id") or "")
+        if not pid:
+            continue
+        disp = entry.get("display") or {}
+        if not disp and entry.get("data"):
+            disp = (entry["data"].get("display")) or {}
+        stats = entry.get("stats") or (entry.get("data") or {}).get("stats") or {}
+        meta = entry.get("meta") or (entry.get("data") or {}).get("meta") or {}
+        updated_ts = parse_iso_timestamp(meta.get("updated") or entry.get("updated"))
+        created_ts = parse_iso_timestamp(meta.get("created") or entry.get("created"))
+        dl_total = (
+            int((stats.get("downloads") or {}).get("total") or 0)
+            if isinstance(stats.get("downloads"), dict)
+            else int(stats.get("downloads") or 0)
+        )
+        results.append({
+            "source": "smithed",
+            "id": pid,
+            "slug": pid,
+            "install_spec": f"smithed:{pid}",
+            "title": str(disp.get("name") or entry.get("displayName") or pid),
+            "author": str(meta.get("owner") or entry.get("owner") or "Smithed"),
+            "description": str(disp.get("description") or ""),
+            "icon_url": str(disp.get("icon") or ""),
+            "content_type": "datapack",
+            "downloads": dl_total,
+            "follows": int(stats.get("score") or 0),
+            "updated_ts": updated_ts,
+            "created_ts": created_ts,
+            "updated_str": format_timestamp_date(updated_ts),
+            "mc_versions": [],
+            "loaders": ["datapack"],
+            "categories": list(entry.get("categories") or []),
+            "client_side": "optional",
+            "server_side": "required",
+            "license": "",
+            "url": f"https://smithed.net/packs/{pid}",
+            "premium": False,
+            "relevance_rank": idx,
+        })
+    return results
+
+
+def _search_codeberg(
+    query: str,
+    content_type: str = "auto",
+    loader: str | None = None,
+    sort_by: str = "relevance",
+    sort_order: str = "desc",
+    limit: int = 15,
+    page: int = 1,
+) -> list[dict]:
+    """Searches Codeberg (`codeberg.org/api/v1`) repositories for open-source Minecraft projects."""
+    terms: list[str] = []
+    q = query.strip()
+    if q:
+        terms.append(q)
+    if "minecraft" not in q.lower():
+        terms.append("minecraft")
+    if loader and loader not in ("vanilla", "custom") and loader not in q.lower():
+        terms.append(loader)
+
+    cb_sort = {
+        "downloads": "stars",
+        "follows": "stars",
+        "updated": "updated",
+        "newest": "created",
+        "name": "alpha",
+    }.get(sort_by, "stars")
+    params: dict[str, object] = {
+        "q": " ".join(terms),
+        "limit": max(1, min(int(limit), 50)),
+        "page": max(1, int(page)),
+        "sort": cb_sort,
+        "order": "asc" if sort_order == "asc" else "desc",
+    }
+    payload = get_json(f"{CODEBERG_API_BASE}/repos/search?{urllib.parse.urlencode(params)}", quiet=True)
+    items = payload.get("data") or []
+    results: list[dict] = []
+    for idx, repo in enumerate(items):
+        full_name = str(repo.get("full_name") or "")
+        owner_obj = repo.get("owner") or {}
+        owner = str(owner_obj.get("login") or owner_obj.get("username") or "unknown")
+        stars = int(repo.get("stars_count") or 0)
+        updated_ts = parse_iso_timestamp(repo.get("updated_at"))
+        created_ts = parse_iso_timestamp(repo.get("created_at"))
+        inferred = content_type if content_type != "auto" else "mod"
+        results.append({
+            "source": "codeberg",
+            "id": full_name,
+            "slug": full_name,
+            "install_spec": f"codeberg:{full_name}",
+            "title": str(repo.get("name") or full_name),
+            "author": owner,
+            "description": str(repo.get("description") or ""),
+            "icon_url": str(owner_obj.get("avatar_url") or ""),
+            "content_type": inferred,
+            "downloads": stars,
+            "follows": stars,
+            "updated_ts": updated_ts,
+            "created_ts": created_ts,
+            "updated_str": format_timestamp_date(updated_ts),
+            "mc_versions": [],
+            "loaders": [],
+            "categories": [],
+            "client_side": "unknown",
+            "server_side": "unknown",
+            "license": "",
+            "url": str(repo.get("html_url") or f"https://codeberg.org/{full_name}"),
+            "premium": False,
+            "relevance_rank": idx,
+        })
+    return results
+
+
+def _search_polymart(
+    query: str,
+    sort_by: str = "relevance",
+    limit: int = 15,
+    page: int = 1,
+    include_premium: bool = False,
+) -> list[dict]:
+    """Searches Polymart (`api.polymart.org/v1`) for Minecraft server plugins."""
+    eff_limit = max(1, min(int(limit), 50))
+    pm_sort = {
+        "downloads": "downloads",
+        "updated": "updated",
+        "newest": "created",
+        "follows": "rating",
+    }.get(sort_by, "relevant")
+    params: dict[str, object] = {
+        "limit": eff_limit,
+        "start": max(0, (max(1, int(page)) - 1) * eff_limit),
+        "sort": pm_sort,
+    }
+    if query.strip():
+        params["query"] = query.strip()
+    if not include_premium:
+        params["premium"] = "0"
+
+    payload = get_json(f"{POLYMART_API_BASE}/search/?{urllib.parse.urlencode(params)}", quiet=True)
+    items = ((payload.get("response") or {}).get("result")) or []
+    results: list[dict] = []
+    for idx, res in enumerate(items):
+        rid = str(res.get("id") or "")
+        if not rid:
+            continue
+        price = float(res.get("price") or 0)
+        is_prem = price > 0
+        if is_prem and not include_premium:
+            continue
+        owner = str((res.get("owner") or {}).get("name") or "Polymart")
+        updated_ts = parse_iso_timestamp(res.get("lastUpdateTime"))
+        created_ts = parse_iso_timestamp(res.get("creationTime"))
+        results.append({
+            "source": "polymart",
+            "id": rid,
+            "slug": rid,
+            "install_spec": f"polymart:{rid}",
+            "title": str(res.get("title") or f"Polymart #{rid}") + (f" [${price:.2f}]" if is_prem else ""),
+            "author": owner,
+            "description": str(res.get("subtitle") or ""),
+            "icon_url": str(res.get("thumbnailURL") or ""),
+            "content_type": "plugin",
+            "downloads": int(res.get("downloads") or 0),
+            "follows": int(res.get("reviews", {}).get("count") or 0) if isinstance(res.get("reviews"), dict) else 0,
+            "updated_ts": updated_ts,
+            "created_ts": created_ts,
+            "updated_str": format_timestamp_date(updated_ts),
+            "mc_versions": [],
+            "loaders": ["paper", "spigot"],
+            "categories": [],
+            "client_side": "unsupported",
+            "server_side": "required",
+            "license": "",
+            "url": str(res.get("url") or f"https://polymart.org/resource/{rid}"),
+            "premium": is_prem,
+            "relevance_rank": idx,
+        })
+    return results
+
+
+def _search_ore(
+    query: str,
+    sort_by: str = "relevance",
+    limit: int = 15,
+    page: int = 1,
+) -> list[dict]:
+    """Searches Sponge Ore API v2 (`ore.spongepowered.org/api/v2`) for plugins."""
+    eff_limit = max(1, min(int(limit), 25))
+    ore_sort = {
+        "downloads": "-downloads",
+        "follows": "-stars",
+        "updated": "-updated",
+        "newest": "-newest",
+        "name": "name",
+    }.get(sort_by, "-downloads")
+    params: dict[str, object] = {
+        "limit": eff_limit,
+        "offset": max(0, (max(1, int(page)) - 1) * eff_limit),
+        "sort": ore_sort,
+    }
+    if query.strip():
+        params["q"] = query.strip()
+
+    payload = get_json(f"{ORE_API_BASE}/projects?{urllib.parse.urlencode(params)}", quiet=True)
+    items = payload.get("result") or []
+    results: list[dict] = []
+    for idx, proj in enumerate(items):
+        ns = proj.get("namespace") or {}
+        owner = str(ns.get("owner") or "Sponge")
+        slug = str(ns.get("slug") or proj.get("name") or "")
+        stats = proj.get("stats") or {}
+        updated_ts = parse_iso_timestamp(proj.get("last_updated"))
+        created_ts = parse_iso_timestamp(proj.get("created_at"))
+        results.append({
+            "source": "ore",
+            "id": slug,
+            "slug": slug,
+            "install_spec": f"ore:{slug}",
+            "title": str(proj.get("name") or slug),
+            "author": owner,
+            "description": str(proj.get("description") or ""),
+            "icon_url": str(proj.get("icon_url") or ""),
+            "content_type": "plugin",
+            "downloads": int(stats.get("downloads") or 0),
+            "follows": int(stats.get("stars") or 0),
+            "updated_ts": updated_ts,
+            "created_ts": created_ts,
+            "updated_str": format_timestamp_date(updated_ts),
+            "mc_versions": [],
+            "loaders": ["sponge"],
+            "categories": [str(proj.get("category") or "")] if proj.get("category") else [],
+            "client_side": "unsupported",
+            "server_side": "required",
+            "license": "",
+            "url": f"https://ore.spongepowered.org/{owner}/{slug}",
+            "premium": False,
+            "relevance_rank": idx,
+        })
+    return results
+
+
 def search_content(
     query: str,
     sources_spec: str | list[str] | None = "auto",
@@ -9480,6 +10443,30 @@ def search_content(
                 limit=limit,
                 page=page,
             )
+        if src == "ftb":
+            return _search_ftb(query=query, sort_by=sort_by, limit=limit, page=page)
+        if src == "smithed":
+            return _search_smithed(query=query, mc_version=mc_version, sort_by=sort_by, limit=limit, page=page)
+        if src == "codeberg":
+            return _search_codeberg(
+                query=query,
+                content_type=norm_type,
+                loader=loader,
+                sort_by=sort_by,
+                sort_order=sort_order,
+                limit=limit,
+                page=page,
+            )
+        if src == "polymart":
+            return _search_polymart(
+                query=query,
+                sort_by=sort_by,
+                limit=limit,
+                page=page,
+                include_premium=include_premium,
+            )
+        if src == "ore":
+            return _search_ore(query=query, sort_by=sort_by, limit=limit, page=page)
         return []
 
     combined: list[dict] = []
@@ -9919,6 +10906,133 @@ def inspect_content_info(
                 }
                 for r in (rels if isinstance(rels, list) else [])[:15]
             ],
+        })
+    elif source == "ftb":
+        p = get_json(f"{FTB_API_BASE}/modpack/{ident}", quiet=True)
+        art = p.get("art") or []
+        icon_url = next((a.get("url") for a in art if a.get("type") == "square" and a.get("url")), "") or (art[0].get("url") if art else "")
+        authors = [str(a.get("name")) for a in (p.get("authors") or []) if a.get("name")]
+        vers = sorted(p.get("versions") or [], key=lambda v: int(v.get("id", 0)), reverse=True)
+        info.update({
+            "title": p.get("name") or f"FTB #{ident}",
+            "id": str(ident),
+            "author": authors[0] if authors else "FTB",
+            "creators": authors,
+            "icon_url": str(icon_url or ""),
+            "project_type": "modpack",
+            "description": p.get("synopsis") or "",
+            "body": p.get("description") or p.get("synopsis") or "",
+            "downloads": p.get("installs") or p.get("plays") or 0,
+            "follows": p.get("plays") or 0,
+            "updated": format_timestamp_date(parse_iso_timestamp(p.get("updated"))),
+            "url": f"https://www.feed-the-beast.com/modpacks/{ident}",
+            "install_spec": f"ftb:{ident}",
+            "recent_versions": [
+                {
+                    "id": str(v.get("id")),
+                    "version": str(v.get("name") or v.get("id")),
+                    "version_type": str(v.get("type") or "release").lower(),
+                    "loaders": [],
+                    "mc": [],
+                    "date": format_timestamp_date(parse_iso_timestamp(v.get("updated"))),
+                    "install_spec": f"ftb:{ident}@{v.get('id')}",
+                }
+                for v in vers[:15]
+            ],
+        })
+    elif source == "smithed":
+        p = get_json(f"{SMITHED_API_BASE}/packs/{urllib.parse.quote(ident, safe='')}", quiet=True)
+        disp = p.get("display") or {}
+        vers = list(reversed(p.get("versions") or []))
+        info.update({
+            "title": disp.get("name") or ident,
+            "id": str(p.get("id") or ident),
+            "author": str((p.get("meta") or {}).get("owner") or "Smithed"),
+            "icon_url": str(disp.get("icon") or ""),
+            "project_type": "datapack",
+            "description": disp.get("description") or "",
+            "body": disp.get("description") or "",
+            "loaders": ["datapack"],
+            "url": f"https://smithed.net/packs/{ident}",
+            "install_spec": f"smithed:{ident}",
+            "recent_versions": [
+                {
+                    "id": str(v.get("name")),
+                    "version": str(v.get("name")),
+                    "version_type": "release",
+                    "loaders": ["datapack"],
+                    "mc": list(v.get("supports") or []),
+                    "date": "-",
+                    "install_spec": f"smithed:{ident}@{v.get('name')}",
+                }
+                for v in vers[:15]
+            ],
+        })
+    elif source == "codeberg":
+        repo = get_json(f"{CODEBERG_API_BASE}/repos/{ident}", quiet=True)
+        rels = get_json(f"{CODEBERG_API_BASE}/repos/{ident}/releases?limit=15", quiet=True)
+        owner = (repo.get("owner") or {}).get("login") or "unknown"
+        info.update({
+            "title": repo.get("full_name") or ident,
+            "id": repo.get("full_name") or ident,
+            "author": owner,
+            "icon_url": str((repo.get("owner") or {}).get("avatar_url") or ""),
+            "project_type": "codeberg",
+            "description": repo.get("description") or "",
+            "body": repo.get("description") or "",
+            "downloads": repo.get("stars_count") or 0,
+            "follows": repo.get("stars_count") or 0,
+            "updated": format_timestamp_date(parse_iso_timestamp(repo.get("updated_at"))),
+            "url": repo.get("html_url") or f"https://codeberg.org/{ident}",
+            "install_spec": f"codeberg:{ident}",
+            "recent_versions": [
+                {
+                    "id": r.get("tag_name"),
+                    "version": r.get("tag_name"),
+                    "version_type": "prerelease" if r.get("prerelease") else "release",
+                    "loaders": [],
+                    "mc": [],
+                    "date": format_timestamp_date(parse_iso_timestamp(r.get("published_at"))),
+                    "install_spec": f"codeberg:{ident}@{r.get('tag_name')}",
+                }
+                for r in (rels if isinstance(rels, list) else [])[:15]
+            ],
+        })
+    elif source == "polymart":
+        resp = get_json(f"{POLYMART_API_BASE}/getResourceInfo/?resource_id={ident}", quiet=True)
+        res = (resp.get("response") or {}).get("resource") or {}
+        info.update({
+            "title": res.get("title") or f"Polymart #{ident}",
+            "id": ident,
+            "author": str((res.get("owner") or {}).get("name") or "Polymart"),
+            "icon_url": str(res.get("thumbnailURL") or ""),
+            "project_type": "plugin",
+            "description": res.get("subtitle") or "",
+            "body": res.get("subtitle") or "",
+            "downloads": int(res.get("downloads") or 0),
+            "updated": format_timestamp_date(parse_iso_timestamp(res.get("lastUpdateTime"))),
+            "url": res.get("url") or f"https://polymart.org/resource/{ident}",
+            "install_spec": f"polymart:{ident}",
+        })
+    elif source == "ore":
+        proj = get_json(f"{ORE_API_BASE}/projects/{urllib.parse.quote(ident, safe='')}", quiet=True)
+        ns = proj.get("namespace") or {}
+        owner = str(ns.get("owner") or "Sponge")
+        slug = str(ns.get("slug") or ident)
+        stats = proj.get("stats") or {}
+        info.update({
+            "title": proj.get("name") or slug,
+            "id": slug,
+            "author": owner,
+            "icon_url": str(proj.get("icon_url") or ""),
+            "project_type": "plugin",
+            "description": proj.get("description") or "",
+            "body": proj.get("description") or "",
+            "downloads": int(stats.get("downloads") or 0),
+            "follows": int(stats.get("stars") or 0),
+            "updated": format_timestamp_date(parse_iso_timestamp(proj.get("last_updated"))),
+            "url": f"https://ore.spongepowered.org/{owner}/{slug}",
+            "install_spec": f"ore:{slug}",
         })
     else:
         raise RuntimeError(f"Detailed --info inspection is not supported for source '{source}'.")
@@ -12373,6 +13487,28 @@ def _get_clipboard_text(pg_module=None) -> str:
         return ""
 
 
+
+def _browse_world_zip_dialog() -> str | None:
+    """Opens a native .zip file picker via stdlib tkinter (returns None if unavailable)."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        selected = filedialog.askopenfilename(
+            title="Select Minecraft World Archive (.zip)",
+            filetypes=[("Minecraft World ZIP", "*.zip"), ("All Files", "*.*")],
+        )
+        root.destroy()
+        return selected or None
+    except Exception:
+        return None
+
+
 def _browse_modpack_file_dialog() -> str | None:
     """Opens a native file picker via stdlib tkinter (returns None if unavailable)."""
     try:
@@ -12718,6 +13854,9 @@ class LauncherPygameGUI:
         ("Modpacks", "4", "box"),
         ("System", "5", "sliders"),
         ("Skins", "6", "user"),
+        ("Worlds", "7", "globe"),
+        ("Servers", "8", "server"),
+        ("Logs", "9", "file"),
     )
 
     # Modrinth Dark + Catppuccin/Tokyo-Night inspired dev palette
@@ -12753,6 +13892,11 @@ class LauncherPygameGUI:
         "hangar": (56, 189, 248),
         "spiget": (245, 158, 11),
         "github": (167, 139, 250),
+        "ftb": (45, 212, 191),
+        "smithed": (52, 211, 153),
+        "codeberg": (96, 165, 250),
+        "polymart": (251, 146, 60),
+        "ore": (250, 204, 21),
     }
 
     LOADER_COLORS = {
@@ -12890,9 +14034,53 @@ class LauncherPygameGUI:
         self._skin_ed_surf = None
         self._skin_canvas_rect = None
         self._skin_painting = False
+        self.skin_3d_yaw = -0.42
+        self.skin_3d_pitch = 0.16
+        self.skin_3d_zoom = 1.0
+        self.skin_3d_overlay = True
+        self.skin_3d_wire = False
+        self.skin_3d_hover_label = "3D Model Ready"
+        self._skin_3d_rect = None
+        self._skin_3d_drag_mode = None
+        self._skin_3d_last_pos = (0, 0)
+
+        # Worlds tab state
+        self.worlds_subtab = "local"
+        self.local_worlds: list[dict] = []
+        self.world_idx = 0
+        self.world_scroll = 0
+        self.world_browse_query = ""
+        self.world_browse_source = "all"
+        self.world_browse_category = "all"
+        self.world_browse_page = 1
+        self.world_browse_results: list[dict] = []
+        self.world_browse_warnings: list[str] = []
+        self.world_browse_idx = 0
+        self.world_browse_scroll = 0
+
+        # Servers, RCON & Logs state
+        self.servers_subtab = "favorites"
+        self.favorite_servers: list[dict] = load_favorite_servers(meta_dir)
+        self.server_ping_cache: dict[str, dict] = {}
+        self.server_scroll = 0
+        self.srv_browse_query = ""
+        self.srv_browse_cat = "all"
+        self.server_browse_results: list[dict] = []
+        self.server_browse_scroll = 0
+        self.rcon_host = "127.0.0.1:25575"
+        self.rcon_pass = ""
+        self.rcon_cmd = ""
+        self.rcon_output: list[str] = ["[RCON] Enter host:port + rcon.password and send commands."]
+        self.log_files: list[dict] = []
+        self.log_file_idx = 0
+        self.log_file_lines: list[str] = []
+        self.log_file_scroll = 0
+        self.log_filter = ""
 
         self._refresh_installed()
         self._refresh_diagnostics()
+        self._refresh_local_worlds()
+        self._refresh_logs_tab()
 
     # ---- State helpers ----
 
@@ -13059,6 +14247,17 @@ class LauncherPygameGUI:
         elif kind == "terminal":
             pg.draw.lines(surf, color, False, [(cx - 5, cy - 4), (cx - 1, cy), (cx - 5, cy + 4)], 2)
             pg.draw.line(surf, color, (cx + 1, cy + 4), (cx + 6, cy + 4), 2)
+        elif kind == "globe":
+            pg.draw.circle(surf, color, (cx, cy), s - 1, 1)
+            pg.draw.line(surf, color, (cx - s + 1, cy), (cx + s - 1, cy), 1)
+            pg.draw.ellipse(surf, color, pg.Rect(cx - s // 2, cy - s + 1, max(3, s), (s - 1) * 2), 1)
+        elif kind == "server":
+            pg.draw.rect(surf, color, pg.Rect(cx - 6, cy - 6, 12, 5), 1)
+            pg.draw.rect(surf, color, pg.Rect(cx - 6, cy + 1, 12, 5), 1)
+        elif kind == "file":
+            pg.draw.rect(surf, color, pg.Rect(cx - 5, cy - 6, 10, 12), 1)
+            pg.draw.line(surf, color, (cx - 3, cy - 2), (cx + 3, cy - 2), 1)
+            pg.draw.line(surf, color, (cx - 3, cy + 2), (cx + 2, cy + 2), 1)
         elif kind == "folder":
             pg.draw.rect(surf, color, pg.Rect(cx - 6, cy - 3, 12, 8), 1)
             pg.draw.rect(surf, color, pg.Rect(cx - 6, cy - 5, 5, 3), 1)
@@ -13567,6 +14766,7 @@ class LauncherPygameGUI:
             ("Go to System & Account", "NAV | 5", lambda: self._switch_tab(4)),
             ("Go to Skins (Library / Browser / Editor)", "NAV | 6", lambda: self._switch_tab(5)),
             ("Open 64x64 Skin Editor", "SKINS", lambda: self._open_skins_tab("editor")),
+            ("Open 3D Model Skin Editor", "SKINS", lambda: self._open_skins_tab("editor3d")),
             ("Toggle Dev Console Drawer", "VIEW | `", self._toggle_console_drawer),
             ("Reset Resizable Panel Sizes", "VIEW", self._reset_panel_layout),
             (
@@ -13586,6 +14786,16 @@ class LauncherPygameGUI:
             ("Logout Microsoft Session", "AUTH", self._do_logout),
             ("Clear ~/.mcmodscache", "CACHE", self._confirm_clear_mods_cache),
             ("Refresh Environment Diagnostics", "SYSTEM", self._refresh_diagnostics),
+            ("Go to Worlds (My Worlds & Online Browser)", "NAV | 7", lambda: self._open_worlds_tab("local")),
+            ("Browse Online Worlds (CurseForge/MCMaps/PMC)", "WORLDS", lambda: self._open_worlds_tab("browse")),
+            ("Import World from .zip...", "WORLDS", self._pg_world_import_zip),
+            ("Check & Update Mods/Plugins (SHA-1 Batch)", "TOOLS", self._pg_check_mod_updates),
+            ("Enable / Disable Mods & Plugins (.disabled)", "TOOLS", self._pg_open_toggle_modal),
+            ("Analyze Latest Crash Log (+ mclo.gs)", "TOOLS", self._pg_open_crash_analyzer),
+            ("Ping Minecraft Server (Live Status)", "TOOLS", self._pg_ping_server_modal),
+            ("Go to Servers (Favorites, Browser & RCON)", "NAV | 8", lambda: self._open_servers_tab("favorites")),
+            ("Open RCON Console", "RCON", lambda: self._open_servers_tab("rcon")),
+            ("Go to Logs & Crash Reports", "NAV | 9", lambda: self._switch_tab(8)),
             ("Show Keyboard Shortcuts", "HELP | ?", self._open_help_modal),
         ]
         for idx, pname in enumerate(self.profile_names):
@@ -13857,6 +15067,12 @@ class LauncherPygameGUI:
                 self._refresh_installed()
             elif idx == 4:
                 self._refresh_diagnostics()
+            elif idx == 6:
+                self._refresh_local_worlds()
+            elif idx == 7:
+                self.favorite_servers = load_favorite_servers(self.meta_dir)
+            elif idx == 8:
+                self._refresh_logs_tab()
             elif idx == 5:
                 self._refresh_skins_tab()
 
@@ -13912,7 +15128,7 @@ class LauncherPygameGUI:
         self._draw_text(screen, self.f_mono_sm, "WORKSPACE", 16, 98, self.C_DIM)
         nav_y = 116
         for idx, (label, key_hint, icon_name) in enumerate(self.NAV_ITEMS):
-            r = pg.Rect(12, nav_y + idx * 40, rail_w - 24, 34)
+            r = pg.Rect(12, nav_y + idx * 34, rail_w - 24, 30)
             is_cur = idx == self.tab
             hovered = bg_active and r.collidepoint(self._mouse_pos)
             fill = self.C_CARD_ACTIVE if is_cur else (self.C_CARD if hovered else self.C_RAIL)
@@ -13933,7 +15149,7 @@ class LauncherPygameGUI:
         # Running / Active Instance Dock pinned near bottom of sidebar
         dock_h = 112
         dock_y = self.height - status_h - dock_h - 46
-        if dock_y > nav_y + len(self.NAV_ITEMS) * 40 + 10:
+        if dock_y > nav_y + len(self.NAV_ITEMS) * 34 + 6:
             dock = pg.Rect(12, dock_y, rail_w - 24, dock_h)
             self._draw_rect(screen, self.C_SURFACE, dock, radius=8)
             self._draw_rect(
@@ -14088,8 +15304,14 @@ class LauncherPygameGUI:
             self._render_modpacks(screen, body_rect, bg_active)
         elif self.tab == 4:
             self._render_account(screen, body_rect, bg_active)
-        else:
+        elif self.tab == 5:
             self._render_skins_tab(screen, body_rect, bg_active)
+        elif self.tab == 6:
+            self._render_worlds_tab(screen, body_rect, bg_active)
+        elif self.tab == 7:
+            self._render_servers_tab(screen, body_rect, bg_active)
+        else:
+            self._render_logs_tab(screen, body_rect, bg_active)
 
         # 4. Interactive Dev Console Drawer
         if self.log_open and drawer_h > 0:
@@ -14818,7 +16040,7 @@ class LauncherPygameGUI:
                 screen.blit(real_icon, (emblem.x, emblem.y))
                 self._draw_rect(screen, self.C_BORDER_HI, emblem, radius=8, border=1)
             else:
-                mono_code = {"modrinth": "M", "curseforge": "CF", "hangar": "H", "spiget": "SP", "github": "GH"}.get(src, "?")
+                mono_code = {"modrinth": "M", "curseforge": "CF", "hangar": "H", "spiget": "SP", "github": "GH", "ftb": "FTB", "smithed": "SM", "codeberg": "CB", "polymart": "PM", "ore": "ORE"}.get(src, "?")
                 self._draw_rect(screen, (scol[0] // 6, scol[1] // 6, scol[2] // 6), emblem, radius=8)
                 self._draw_rect(screen, scol, emblem, radius=8, border=1)
                 e_img = self.f_title.render(mono_code, True, scol)
@@ -15012,61 +16234,115 @@ class LauncherPygameGUI:
         pg = self.pg
         x, y, w, h = area.x + 16, area.y + 12, area.w - 32, area.h - 20
 
+        # Compact toolbar that fits comfortably on any window width
+        bx = x
         self._button(
             screen,
-            pg.Rect(x, y, 154, 32),
-            "+ Install by Spec",
+            pg.Rect(bx, y, 134, 30),
+            "+ Install Spec",
             self._open_install_spec_modal,
             bg=self.C_ACCENT,
             hover_bg=self.C_ACCENT_HOVER,
             fg=(10, 20, 14),
             border_color=None,
+            font=self.f_small_b,
             enabled=not self.runner.busy,
             register=active,
         )
+        bx += 142
         self._button(
             screen,
-            pg.Rect(x + 164, y, 92, 32),
-            "Refresh",
-            self._refresh_installed,
+            pg.Rect(bx, y, 108, 30),
+            "Update All",
+            self._pg_check_mod_updates,
+            bg=self.C_BLUE,
+            hover_bg=self.C_BLUE_HOVER,
+            border_color=None,
+            font=self.f_small_b,
+            enabled=not self.runner.busy,
             register=active,
         )
+        bx += 116
         self._button(
             screen,
-            pg.Rect(x + 266, y, 118, 32),
+            pg.Rect(bx, y, 104, 30),
             "Open Folder",
             self._open_active_folder,
             icon="folder",
+            font=self.f_small_b,
             register=active,
         )
+        bx += 112
+        self._button(
+            screen,
+            pg.Rect(bx, y, 78, 30),
+            "Refresh",
+            self._refresh_installed,
+            font=self.f_small_b,
+            register=active,
+        )
+        bx += 86
         self._draw_text(
             screen,
             self.f_mono_sm,
-            f"{len(self.installed_items)} item(s) in {self._active_instance_dir()}",
-            x + 398,
-            y + 9,
+            f"Click ON/OFF on any mod/plugin row to enable/disable (.disabled)",
+            bx + 4,
+            y + 8,
             self.C_DIM,
-            max_px=max(60, w - 404),
+            max_px=max(40, x + w - bx - 8),
         )
 
-        list_rect = pg.Rect(x, y + 44, w, max(80, h - 44))
+        # Build unified view: live mods/plugins JARs (with inline ON/OFF toggle) + tracked non-JAR packs
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        ld = prof.get("loader") if prof else None
+        inst_dir = self._active_instance_dir()
+        jars = list_toggleable_jars(inst_dir, is_server=is_srv, loader=ld)
+
+        rows_data: list[dict] = []
+        seen_names: set[str] = set()
+        for j in jars:
+            seen_names.add(j["name"].lower())
+            rows_data.append({
+                "kind": "jar",
+                "folder": j["folder"],
+                "title": j["name"],
+                "rel_path": j["rel_path"],
+                "enabled": j["enabled"],
+                "sub": f"{j['folder']}/{j['filename']}  ({j['size_str']})",
+            })
+        for e in self.installed_items:
+            files = e.get("files") or []
+            if any(Path(f).name.lower() in seen_names or Path(f).name.lower().removesuffix(".disabled") in seen_names for f in files):
+                continue
+            rows_data.append({
+                "kind": "tracked",
+                "folder": e.get("content_type", "?"),
+                "title": f"{e.get('title', '?')} ({e.get('version', '?')})",
+                "key": e.get("key") or e.get("title"),
+                "entry": e,
+                "sub": f"{e.get('key', '?')}  ->  {', '.join(files)}",
+            })
+
+        list_rect = pg.Rect(x, y + 40, w, max(80, h - 40))
         self._draw_rect(screen, self.C_SURFACE, list_rect, radius=9)
         self._draw_rect(screen, self.C_BORDER, list_rect, radius=9, border=1)
 
-        if not self.installed_items:
+        if not rows_data:
             self._draw_text(
                 screen,
                 self.f_body,
-                "No tracked content installed in this profile yet. Open Discover (2) or click '+ Install by Spec'.",
+                "No mods, plugins, or packs found in this profile yet. Open Discover (2) or click '+ Install Spec'.",
                 list_rect.x + 18,
                 list_rect.y + 22,
                 self.C_MUTED,
+                max_px=list_rect.w - 36,
             )
             return
 
-        row_h = 58
-        visible = max(1, (list_rect.h - 14) // row_h)
-        max_scroll = max(0, len(self.installed_items) - visible)
+        row_h = 56
+        vis = max(1, (list_rect.h - 14) // row_h)
+        max_scroll = max(0, len(rows_data) - vis)
         self.installed_scroll = max(0, min(self.installed_scroll, max_scroll))
         if active:
             self._scroll_zones.append(
@@ -15080,55 +16356,100 @@ class LauncherPygameGUI:
 
         old_clip = screen.get_clip()
         screen.set_clip(pg.Rect(list_rect.x + 2, list_rect.y + 2, list_rect.w - 4, list_rect.h - 4))
-        for i in range(self.installed_scroll, min(len(self.installed_items), self.installed_scroll + visible + 1)):
-            e = self.installed_items[i]
+        for i in range(self.installed_scroll, min(len(rows_data), self.installed_scroll + vis + 1)):
+            row = rows_data[i]
             ry = list_rect.y + 8 + (i - self.installed_scroll) * row_h
             card = pg.Rect(list_rect.x + 10, ry, list_rect.w - 24, row_h - 6)
             if card.y > list_rect.bottom:
                 break
             is_sel = i == self.installed_idx
-            self._draw_rect(screen, self.C_CARD_ACTIVE if is_sel else self.C_CARD, card, radius=7)
+            is_jar = row["kind"] == "jar"
+            is_on = row.get("enabled", True)
+            bg_c = self.C_CARD_ACTIVE if is_sel else (self.C_CARD if is_on else (24, 26, 33))
+            self._draw_rect(screen, bg_c, card, radius=7)
             self._draw_rect(screen, self.C_ACCENT if is_sel else self.C_BORDER, card, radius=7, border=1)
-
             if active:
                 self._hitboxes.append((card, lambda idx=i: setattr(self, "installed_idx", idx)))
 
-            scol = self.SOURCE_COLORS.get(str(e.get("source") or ""), self.C_CYAN)
-            pw = self._draw_pill(screen, card.x + 12, card.y + 8, e.get("content_type", "?"), (24, 28, 36), scol)
+            pw = self._draw_pill(screen, card.x + 10, card.y + 8, row["folder"], (24, 28, 36), self.C_ACCENT if is_on else self.C_DIM)
             self._draw_text(
                 screen,
-                self.f_bold,
-                f"{e.get('title', '?')}  ({e.get('version', '?')})",
-                card.x + 18 + pw,
+                self.f_bold if is_on else self.f_body,
+                row["title"],
+                card.x + 16 + pw,
                 card.y + 8,
-                self.C_TEXT,
-                max_px=card.w - 150 - pw,
+                self.C_TEXT if is_on else self.C_DIM,
+                max_px=max(60, card.w - 220 - pw),
             )
-            files_str = ", ".join(e.get("files") or [])
             self._draw_text(
                 screen,
                 self.f_mono_sm,
-                f"{e.get('key', '?')}  ->  {files_str}",
-                card.x + 12,
-                card.y + 31,
+                row["sub"],
+                card.x + 10,
+                card.y + 30,
                 self.C_DIM,
-                max_px=card.w - 130,
+                max_px=max(60, card.w - 210),
             )
-            self._button(
-                screen,
-                pg.Rect(card.right - 96, card.y + 11, 84, 30),
-                "Remove",
-                lambda entry=e: self._confirm_uninstall(entry),
-                bg=(52, 24, 28),
-                hover_bg=self.C_DANGER,
-                fg=self.C_DANGER_HOVER,
-                border_color=(110, 42, 46),
-                font=self.f_small_b,
-                enabled=not self.runner.busy,
-                register=active,
-            )
+
+            if is_jar:
+                self._button(
+                    screen,
+                    pg.Rect(card.right - 188, card.y + 10, 92, 30),
+                    "ENABLED" if is_on else "DISABLED",
+                    lambda rp=row["rel_path"]: self._pg_inline_toggle_jar(rp),
+                    bg=self.C_CARD_ACTIVE if is_on else (52, 24, 28),
+                    fg=self.C_ACCENT if is_on else self.C_DANGER_HOVER,
+                    border_color=self.C_ACCENT if is_on else (110, 42, 46),
+                    font=self.f_mono_sm,
+                    register=active,
+                )
+                self._button(
+                    screen,
+                    pg.Rect(card.right - 90, card.y + 10, 80, 30),
+                    "Delete",
+                    lambda rp=row["rel_path"], nm=row["title"]: self._pg_confirm_delete_jar(rp, nm),
+                    bg=(52, 24, 28),
+                    hover_bg=self.C_DANGER,
+                    fg=self.C_DANGER_HOVER,
+                    border_color=(110, 42, 46),
+                    font=self.f_small_b,
+                    register=active,
+                )
+            else:
+                self._button(
+                    screen,
+                    pg.Rect(card.right - 96, card.y + 10, 86, 30),
+                    "Remove",
+                    lambda entry=row["entry"]: self._confirm_uninstall(entry),
+                    bg=(52, 24, 28),
+                    hover_bg=self.C_DANGER,
+                    fg=self.C_DANGER_HOVER,
+                    border_color=(110, 42, 46),
+                    font=self.f_small_b,
+                    enabled=not self.runner.busy,
+                    register=active,
+                )
         screen.set_clip(old_clip)
-        self._draw_scrollbar(screen, list_rect, len(self.installed_items), visible, self.installed_scroll)
+        self._draw_scrollbar(screen, list_rect, len(rows_data), vis, self.installed_scroll)
+
+    def _pg_inline_toggle_jar(self, rel_path: str) -> None:
+        try:
+            res = toggle_jar_enabled(self._active_instance_dir(), rel_path)
+            self.status_msg = f"{'Enabled' if res['enabled'] else 'Disabled'} {res['filename']}."
+        except Exception as exc:
+            self.status_msg = f"Toggle error: {exc}"
+
+    def _pg_confirm_delete_jar(self, rel_path: str, name: str) -> None:
+        def _do() -> None:
+            try:
+                p = safe_join(self._active_instance_dir(), rel_path)
+                if p.is_file():
+                    p.unlink()
+                self._refresh_installed()
+                self.status_msg = f"Deleted {name}."
+            except Exception as exc:
+                self.status_msg = f"Delete error: {exc}"
+        self._open_confirm_modal("Delete File", f"Permanently delete '{name}'?", _do)
 
     def _confirm_uninstall(self, entry: dict) -> None:
         title = entry.get("title") or entry.get("key") or "item"
@@ -15253,6 +16574,1109 @@ class LauncherPygameGUI:
             self.status_msg = "Paste or type a .mrpack/.zip path (file dialog cancelled or unavailable)."
 
     # ---- Tab 4: System, Account & Diagnostics ----
+
+
+    # ---- Tab 6: Top-Level Worlds (My Worlds | Browse Online Worlds) ----
+
+    def _open_worlds_tab(self, subtab: str = "local") -> None:
+        self.tab = 6
+        self.worlds_subtab = subtab
+        self.focused_input = "world_browse_query" if subtab == "browse" else None
+        self._refresh_local_worlds()
+        if subtab == "browse" and not self.world_browse_results and not self.runner.busy:
+            self._pg_world_browse_search()
+
+    def _refresh_local_worlds(self) -> None:
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        try:
+            self.local_worlds = list_local_worlds(self._active_instance_dir(), is_server=is_srv)
+        except Exception:
+            self.local_worlds = []
+        self.world_idx = min(self.world_idx, max(0, len(self.local_worlds) - 1)) if self.local_worlds else 0
+
+    def _pg_world_browse_search(self) -> None:
+        q = self.world_browse_query
+        src = self.world_browse_source
+        cat = self.world_browse_category
+        pg_num = self.world_browse_page
+        prof = self._active_profile()
+        mc_v = prof.get("mc_version") if prof else None
+
+        def _task():
+            return search_online_worlds(
+                query=q,
+                source=src,
+                category=cat,
+                mc_version=mc_v,
+                sort_by="downloads",
+                limit=24,
+                page=pg_num,
+                cf_api_key=self.cf_api_key,
+            )
+
+        def _done(res, err) -> None:
+            if err:
+                self.status_msg = f"World search error: {err}"
+                return
+            items, warns = res
+            self.world_browse_results = items
+            self.world_browse_warnings = warns
+            self.world_browse_idx = 0
+            self.world_browse_scroll = 0
+            self.status_msg = f"Found {len(items)} online world(s) (Page {pg_num})."
+
+        if self.runner.start("Browse Online Worlds", _task, _done):
+            self.status_msg = f'Browsing online worlds ({src}/{cat}) for "{q or "popular"}"...'
+
+    def _pg_world_install_spec(self, spec: str, world_name: str | None = None) -> None:
+        prof = self._active_profile()
+        inst_dir = self._active_instance_dir()
+        is_srv = bool(prof.get("server")) if prof else False
+        mc_v = prof.get("mc_version") if prof else None
+
+        def _task():
+            return install_world_spec(
+                raw_spec=spec,
+                instance_dir=inst_dir,
+                is_server=is_srv,
+                mc_version=mc_v,
+                world_name=world_name,
+                activate_server_world=False,
+                mods_cache_dir=self.mods_cache_dir,
+                cf_api_key=self.cf_api_key,
+            )
+
+        def _done(meta, err) -> None:
+            self._refresh_local_worlds()
+            if err:
+                self.status_msg = f"World install failed: {err}"
+            else:
+                self.status_msg = f"Installed world '{meta.get('level_name', '?')}'!"
+
+        if self.runner.start(f"Install World", _task, _done):
+            self.log_open = True
+            self.status_msg = f"Installing world ({spec})..."
+
+    def _pg_world_import_zip(self) -> None:
+        chosen = _browse_world_zip_dialog()
+        if not chosen:
+            self.status_msg = "World .zip selection cancelled."
+            return
+        self._pg_world_install_spec(chosen)
+
+    def _pg_world_install_url_modal(self) -> None:
+        self._open_text_input_modal(
+            "Install World from Spec or URL (curseforge:ID, mcmaps:..., github:owner/repo, or .zip URL)",
+            "",
+            lambda spec: self._pg_world_install_spec(spec) if spec else None,
+        )
+
+    def _pg_world_play_or_activate(self, w: dict) -> None:
+        prof = self._active_profile()
+        if not prof:
+            self.status_msg = "Select or create a profile first."
+            return
+        inst_dir = self._active_instance_dir()
+        folder = w["folder"]
+        if prof.get("server"):
+            try:
+                set_active_server_world(inst_dir, folder)
+                self._refresh_local_worlds()
+                self.status_msg = f"Set active server world to '{folder}' (level-name)."
+            except Exception as exc:
+                self.status_msg = f"Activate world failed: {exc}"
+            return
+
+        # Client Quick Play (MC 1.20+)
+        pname = self.active_profile_name or "profile"
+
+        def _task() -> int:
+            if prof.get("offline"):
+                off = str(prof["offline"])
+                auth = {
+                    "username": off,
+                    "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{off}").hex,
+                    "access_token": "0",
+                    "user_type": "legacy",
+                }
+            else:
+                auth = authenticate(self.meta_dir, client_id=DEFAULT_MS_CLIENT_ID)
+            return build_and_launch_client(
+                meta_dir=self.meta_dir,
+                profile_dir=inst_dir,
+                loader=prof.get("loader") or DEFAULT_CLIENT_LOADER,
+                mc_version=prof.get("mc_version") or DEFAULT_MC_VERSION,
+                loader_version=prof.get("loader_version"),
+                custom_path=prof.get("custom_path"),
+                custom_main_class=None,
+                java_path=prof.get("java_path"),
+                username=auth["username"],
+                player_uuid=auth["uuid"],
+                access_token=auth["access_token"],
+                user_type=auth.get("user_type", "msa"),
+                min_memory=prof.get("min_mem") or MIN_MEMORY,
+                max_memory=prof.get("max_mem") or MAX_MEMORY,
+                extra_jvm_args=[],
+                extra_game_args=["--quickPlaySingleplayer", folder],
+                process_callback=self.runner.register_process,
+                cancel_event=self.runner.cancel_event,
+                stream_output=True,
+            )
+
+        def _done(code, err) -> None:
+            self._refresh_local_worlds()
+            self.status_msg = f"World launch failed: {err}" if err else f"'{pname}' exited ({code})."
+
+        if self.runner.start(f"Play World {folder}", _task, _done):
+            self.log_open = True
+            self.status_msg = f"Launching '{pname}' directly into world '{folder}'..."
+
+    def _pg_world_backup(self, w: dict) -> None:
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        inst_dir = self._active_instance_dir()
+        folder = w["folder"]
+
+        def _task():
+            return backup_local_world(inst_dir, folder, is_server=is_srv)
+
+        def _done(dest, err) -> None:
+            self.status_msg = f"Backup failed: {err}" if err else f"Backed up '{folder}' -> {Path(dest).name}"
+
+        if self.runner.start(f"Backup {folder}", _task, _done):
+            self.log_open = True
+            self.status_msg = f"Backing up '{folder}'..."
+
+    def _pg_world_confirm_delete(self, w: dict) -> None:
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        inst_dir = self._active_instance_dir()
+        folder = w["folder"]
+
+        def _do() -> None:
+            try:
+                delete_local_world(inst_dir, folder, is_server=is_srv)
+                self._refresh_local_worlds()
+                self.status_msg = f"Deleted world '{folder}'."
+            except Exception as exc:
+                self.status_msg = f"Delete failed: {exc}"
+
+        self._open_confirm_modal(
+            "Delete World",
+            f"Permanently delete world '{w.get('level_name', folder)}' ({w.get('size_str', '')})?",
+            _do,
+        )
+
+    def _render_worlds_tab(self, screen, area, active: bool) -> None:
+        pg = self.pg
+        x, y, w, h = area.x + 16, area.y + 12, area.w - 32, area.h - 20
+        sub = self.worlds_subtab
+
+        # Sub-tab bar: My Worlds | Browse Online Worlds
+        self._button(
+            screen,
+            pg.Rect(x, y, 150, 32),
+            f"My Worlds ({len(self.local_worlds)})",
+            lambda: self._open_worlds_tab("local"),
+            bg=self.C_CARD_ACTIVE if sub == "local" else self.C_CARD,
+            fg=self.C_ACCENT if sub == "local" else self.C_MUTED,
+            border_color=self.C_ACCENT if sub == "local" else self.C_BORDER,
+            font=self.f_small_b,
+            register=active,
+        )
+        self._button(
+            screen,
+            pg.Rect(x + 158, y, 174, 32),
+            "Browse Online Worlds",
+            lambda: self._open_worlds_tab("browse"),
+            bg=self.C_CARD_ACTIVE if sub == "browse" else self.C_CARD,
+            fg=self.C_ACCENT if sub == "browse" else self.C_MUTED,
+            border_color=self.C_ACCENT if sub == "browse" else self.C_BORDER,
+            font=self.f_small_b,
+            register=active,
+        )
+
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        root_dir = _worlds_root_for(self._active_instance_dir(), is_server=is_srv)
+        self._draw_text(
+            screen,
+            self.f_mono_sm,
+            f"Target: {root_dir}",
+            x + 344,
+            y + 9,
+            self.C_DIM,
+            max_px=max(60, w - 348),
+        )
+
+        body = pg.Rect(x, y + 42, w, max(120, h - 42))
+        if sub == "local":
+            self._render_worlds_local_subtab(screen, body, active, is_srv, root_dir)
+        else:
+            self._render_worlds_browse_subtab(screen, body, active)
+
+    def _render_worlds_local_subtab(self, screen, rect, active: bool, is_srv: bool, root_dir: Path) -> None:
+        pg = self.pg
+        x, y, w, h = rect.x, rect.y, rect.w, rect.h
+        bx = x
+        self._button(
+            screen,
+            pg.Rect(bx, y, 128, 30),
+            "+ Import .zip",
+            self._pg_world_import_zip,
+            bg=self.C_ACCENT,
+            hover_bg=self.C_ACCENT_HOVER,
+            fg=(10, 20, 14),
+            border_color=None,
+            font=self.f_small_b,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+        bx += 136
+        self._button(
+            screen,
+            pg.Rect(bx, y, 132, 30),
+            "+ Install URL",
+            self._pg_world_install_url_modal,
+            bg=self.C_BLUE,
+            hover_bg=self.C_BLUE_HOVER,
+            border_color=None,
+            font=self.f_small_b,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+        bx += 140
+        self._button(
+            screen,
+            pg.Rect(bx, y, 118, 30),
+            "Open Folder",
+            lambda: _open_folder_in_os(root_dir),
+            icon="folder",
+            font=self.f_small_b,
+            register=active,
+        )
+        bx += 126
+        self._button(
+            screen,
+            pg.Rect(bx, y, 86, 30),
+            "Refresh",
+            self._refresh_local_worlds,
+            font=self.f_small_b,
+            register=active,
+        )
+
+        list_rect = pg.Rect(x, y + 40, w, max(80, h - 40))
+        self._draw_rect(screen, self.C_SURFACE, list_rect, radius=9)
+        self._draw_rect(screen, self.C_BORDER, list_rect, radius=9, border=1)
+
+        if not self.local_worlds:
+            self._draw_text(
+                screen,
+                self.f_body,
+                "No local worlds found in this profile yet. Import a .zip or switch to 'Browse Online Worlds'!",
+                list_rect.x + 18,
+                list_rect.y + 22,
+                self.C_MUTED,
+                max_px=list_rect.w - 36,
+            )
+            return
+
+        row_h = 74
+        vis = max(1, (list_rect.h - 14) // row_h)
+        max_sc = max(0, len(self.local_worlds) - vis)
+        self.world_scroll = max(0, min(self.world_scroll, max_sc))
+        if active:
+            self._scroll_zones.append((
+                list_rect,
+                lambda d, ms=max_sc: setattr(self, "world_scroll", max(0, min(ms, self.world_scroll - d))),
+            ))
+
+        old_clip = screen.get_clip()
+        screen.set_clip(pg.Rect(list_rect.x + 2, list_rect.y + 2, list_rect.w - 4, list_rect.h - 4))
+        for i in range(self.world_scroll, min(len(self.local_worlds), self.world_scroll + vis + 1)):
+            wd = self.local_worlds[i]
+            ry = list_rect.y + 8 + (i - self.world_scroll) * row_h
+            card = pg.Rect(list_rect.x + 10, ry, list_rect.w - 24, row_h - 8)
+            if card.y > list_rect.bottom:
+                break
+            is_sel = i == self.world_idx
+            self._draw_rect(screen, self.C_CARD_ACTIVE if is_sel else self.C_CARD, card, radius=8)
+            self._draw_rect(screen, self.C_ACCENT if is_sel else self.C_BORDER, card, radius=8, border=1)
+            if active:
+                self._hitboxes.append((card, lambda idx=i: setattr(self, "world_idx", idx)))
+
+            # World icon.png thumbnail or procedural tile
+            ic_rect = pg.Rect(card.x + 10, card.y + 10, 46, 46)
+            w_icon = (
+                self.icon_mgr.get_pygame_surface(pg, wd.get("icon_path") or "", 46, radius=7)
+                if (self.show_real_icons and wd.get("icon_path"))
+                else None
+            )
+            if w_icon is not None:
+                screen.blit(w_icon, (ic_rect.x, ic_rect.y))
+                self._draw_rect(screen, self.C_BORDER_HI, ic_rect, radius=7, border=1)
+            else:
+                tile = self._get_profile_icon(wd["folder"], "vanilla", 46)
+                screen.blit(tile, (ic_rect.x, ic_rect.y))
+
+            tx = card.x + 66
+            act_tag = "  [ACTIVE]" if wd.get("active") else ""
+            self._draw_text(
+                screen,
+                self.f_heading,
+                f"{wd.get('level_name', wd['folder'])}{act_tag}",
+                tx,
+                card.y + 8,
+                self.C_ACCENT if wd.get("active") else self.C_TEXT,
+                max_px=max(80, card.w - 375),
+            )
+            meta_line = (
+                f"MC {wd.get('mc_version', '?')}  |  {wd.get('game_mode', '?')}  |  "
+                f"{wd.get('size_str', '0 B')}  |  last {wd.get('last_played_str', '-')}"
+            )
+            self._draw_text(screen, self.f_mono_sm, meta_line, tx, card.y + 29, self.C_MUTED, max_px=max(80, card.w - 375))
+            seed_txt = f"folder: {wd['folder']}" + (f"  |  seed: {wd['seed']}" if wd.get("seed") else "")
+            self._draw_text(screen, self.f_mono_sm, seed_txt, tx, card.y + 46, self.C_DIM, max_px=max(80, card.w - 375))
+
+            # Right buttons: Play/Set Active, Backup, Copy Seed, Delete
+            self._button(
+                screen,
+                pg.Rect(card.right - 304, card.y + 18, 86, 30),
+                "Set Active" if is_srv else "Play",
+                lambda item=wd: self._pg_world_play_or_activate(item),
+                bg=self.C_ACCENT,
+                hover_bg=self.C_ACCENT_HOVER,
+                fg=(10, 20, 14),
+                border_color=None,
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+                register=active,
+            )
+            self._button(
+                screen,
+                pg.Rect(card.right - 212, card.y + 18, 68, 30),
+                "Backup",
+                lambda item=wd: self._pg_world_backup(item),
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+                register=active,
+            )
+            self._button(
+                screen,
+                pg.Rect(card.right - 138, card.y + 18, 62, 30),
+                "Seed",
+                lambda s=wd.get("seed", ""): (
+                    _set_clipboard_text(s, pg),
+                    setattr(self, "status_msg", f"Copied seed: {s}" if s else "No seed in level.dat"),
+                ),
+                font=self.f_small_b,
+                enabled=bool(wd.get("seed")),
+                register=active,
+            )
+            self._button(
+                screen,
+                pg.Rect(card.right - 70, card.y + 18, 60, 30),
+                "Del",
+                lambda item=wd: self._pg_world_confirm_delete(item),
+                bg=(52, 24, 28),
+                hover_bg=self.C_DANGER,
+                fg=self.C_DANGER_HOVER,
+                border_color=(110, 42, 46),
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+                register=active,
+            )
+        screen.set_clip(old_clip)
+        self._draw_scrollbar(screen, list_rect, len(self.local_worlds), vis, self.world_scroll)
+
+    def _render_worlds_browse_subtab(self, screen, rect, active: bool) -> None:
+        pg = self.pg
+        x, y, w, h = rect.x, rect.y, rect.w, rect.h
+        q_w = max(140, w - 418)
+        self._input_box(
+            screen,
+            pg.Rect(x, y, q_w, 32),
+            "world_browse_query",
+            self.world_browse_query,
+            "Search worlds (parkour, skyblock, horror, survival, city)...",
+            register=active,
+            prefix="/",
+        )
+        self._button(
+            screen,
+            pg.Rect(x + q_w + 8, y, 118, 32),
+            f"Src: {self.world_browse_source}",
+            lambda: (
+                setattr(
+                    self,
+                    "world_browse_source",
+                    WORLD_SOURCES[(WORLD_SOURCES.index(self.world_browse_source) + 1) % len(WORLD_SOURCES)],
+                ),
+                setattr(self, "world_browse_page", 1),
+                self._pg_world_browse_search(),
+            ),
+            font=self.f_mono_sm,
+            register=active,
+        )
+        self._button(
+            screen,
+            pg.Rect(x + q_w + 134, y, 118, 32),
+            f"Cat: {self.world_browse_category}",
+            lambda: (
+                setattr(
+                    self,
+                    "world_browse_category",
+                    WORLD_CATEGORIES[(WORLD_CATEGORIES.index(self.world_browse_category) + 1) % len(WORLD_CATEGORIES)],
+                ),
+                setattr(self, "world_browse_page", 1),
+                self._pg_world_browse_search(),
+            ),
+            font=self.f_mono_sm,
+            register=active,
+        )
+        self._button(
+            screen,
+            pg.Rect(x + q_w + 260, y, 76, 32),
+            "Search",
+            lambda: (setattr(self, "world_browse_page", 1), self._pg_world_browse_search()),
+            bg=self.C_ACCENT,
+            hover_bg=self.C_ACCENT_HOVER,
+            fg=(10, 20, 14),
+            border_color=None,
+            font=self.f_small_b,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+        self._button(
+            screen,
+            pg.Rect(x + q_w + 344, y, 30, 32),
+            "<",
+            lambda: (setattr(self, "world_browse_page", max(1, self.world_browse_page - 1)), self._pg_world_browse_search()),
+            font=self.f_mono_b,
+            enabled=(self.world_browse_page > 1 and not self.runner.busy),
+            register=active,
+        )
+        self._button(
+            screen,
+            pg.Rect(x + q_w + 380, y, 30, 32),
+            ">",
+            lambda: (setattr(self, "world_browse_page", self.world_browse_page + 1), self._pg_world_browse_search()),
+            font=self.f_mono_b,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+
+        list_rect = pg.Rect(x, y + 42, w, max(80, h - 42))
+        self._draw_rect(screen, self.C_SURFACE, list_rect, radius=9)
+        self._draw_rect(screen, self.C_BORDER, list_rect, radius=9, border=1)
+
+        if not self.world_browse_results:
+            msg = (
+                self.world_browse_warnings[0]
+                if self.world_browse_warnings
+                else "Click Search (or leave blank for popular worlds from CurseForge, MinecraftMaps, PlanetMC, GitHub & Codeberg)."
+            )
+            self._draw_text(
+                screen,
+                self.f_body,
+                msg,
+                list_rect.x + 18,
+                list_rect.y + 22,
+                self.C_AMBER if self.world_browse_warnings else self.C_MUTED,
+                max_px=list_rect.w - 36,
+            )
+            return
+
+        row_h = 80
+        vis = max(1, (list_rect.h - 14) // row_h)
+        max_sc = max(0, len(self.world_browse_results) - vis)
+        self.world_browse_scroll = max(0, min(self.world_browse_scroll, max_sc))
+        if active:
+            self._scroll_zones.append((
+                list_rect,
+                lambda d, ms=max_sc: setattr(self, "world_browse_scroll", max(0, min(ms, self.world_browse_scroll - d))),
+            ))
+
+        old_clip = screen.get_clip()
+        screen.set_clip(pg.Rect(list_rect.x + 2, list_rect.y + 2, list_rect.w - 4, list_rect.h - 4))
+        for i in range(self.world_browse_scroll, min(len(self.world_browse_results), self.world_browse_scroll + vis + 1)):
+            it = self.world_browse_results[i]
+            ry = list_rect.y + 8 + (i - self.world_browse_scroll) * row_h
+            card = pg.Rect(list_rect.x + 10, ry, list_rect.w - 24, row_h - 8)
+            if card.y > list_rect.bottom:
+                break
+            is_sel = i == self.world_browse_idx
+            self._draw_rect(screen, self.C_CARD_ACTIVE if is_sel else self.C_CARD, card, radius=8)
+            self._draw_rect(screen, self.C_ACCENT if is_sel else self.C_BORDER, card, radius=8, border=1)
+            if active:
+                self._hitboxes.append((card, lambda idx=i: setattr(self, "world_browse_idx", idx)))
+
+            src = it["source"]
+            scol = self.SOURCE_COLORS.get(src, self.C_CYAN)
+            emblem = pg.Rect(card.x + 10, card.y + 12, 48, 48)
+            real_ic = (
+                self.icon_mgr.get_pygame_surface(pg, it.get("icon_url") or "", 48, radius=7)
+                if (self.show_real_icons and it.get("icon_url"))
+                else None
+            )
+            if real_ic is not None:
+                screen.blit(real_ic, (emblem.x, emblem.y))
+                self._draw_rect(screen, self.C_BORDER_HI, emblem, radius=7, border=1)
+            else:
+                code = {"curseforge": "CF", "mcmaps": "MM", "planetmc": "PMC", "github": "GH", "codeberg": "CB"}.get(src, "W")
+                self._draw_rect(screen, (scol[0] // 6, scol[1] // 6, scol[2] // 6), emblem, radius=7)
+                self._draw_rect(screen, scol, emblem, radius=7, border=1)
+                e_img = self.f_heading.render(code, True, scol)
+                screen.blit(e_img, (emblem.centerx - e_img.get_width() // 2, emblem.centery - e_img.get_height() // 2))
+
+            tx = card.x + 68
+            tmax = max(80, card.w - 256)
+            self._draw_text(screen, self.f_heading, it.get("title", "?"), tx, card.y + 8, self.C_TEXT, max_px=tmax)
+            self._draw_text(screen, self.f_small, it.get("description", ""), tx, card.y + 29, self.C_MUTED, max_px=tmax)
+
+            bx = tx
+            bx += self._draw_pill(screen, bx, card.bottom - 24, src, (24, 28, 36), scol) + 6
+            bx += self._draw_pill(screen, bx, card.bottom - 24, it.get("category", "World"), (24, 28, 36), self.C_TEXT) + 6
+            if it.get("downloads"):
+                dl_lbl = f"{format_compact_count(it['downloads'])} DL" if src == "curseforge" else f"*{format_compact_count(it['downloads'])}"
+                self._draw_text(screen, self.f_mono_sm, dl_lbl, bx + 2, card.bottom - 21, self.C_DIM)
+
+            self._button(
+                screen,
+                pg.Rect(card.right - 166, card.y + 20, 72, 32),
+                "Page",
+                lambda u=it.get("page_url", ""): webbrowser.open(u) if u else None,
+                font=self.f_small_b,
+                register=active,
+            )
+            self._button(
+                screen,
+                pg.Rect(card.right - 88, card.y + 20, 78, 32),
+                "Install",
+                lambda item=it: self._pg_world_install_spec(item["install_spec"], item.get("title")),
+                bg=self.C_ACCENT,
+                hover_bg=self.C_ACCENT_HOVER,
+                fg=(10, 20, 14),
+                border_color=None,
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+                register=active,
+            )
+        screen.set_clip(old_clip)
+        self._draw_scrollbar(screen, list_rect, len(self.world_browse_results), vis, self.world_browse_scroll)
+
+
+    # ---- Phase 3 Tools: Bulk Updater, .disabled Toggles, Live Ping, Crash Analyzer ----
+
+    def _pg_check_mod_updates(self) -> None:
+        prof = self._active_profile()
+        inst_dir = self._active_instance_dir()
+        is_srv = bool(prof.get("server")) if prof else False
+        mc_v = prof.get("mc_version") if prof else None
+        ld = prof.get("loader") if prof else None
+
+        def _task():
+            return check_mod_updates(inst_dir, mc_version=mc_v, loader=ld, is_server=is_srv)
+
+        def _done(res, err) -> None:
+            if err or not res:
+                self.status_msg = f"Update check failed: {err}"
+                return
+            self.modal = {
+                "kind": "mod_updates",
+                "data": res,
+                "scroll": 0,
+            }
+            self.focused_input = None
+            n = len(res.get("updates") or [])
+            self.status_msg = f"Checked {res['checked']} JAR(s): {n} update(s) available."
+
+        if self.runner.start("Check Mod Updates", _task, _done):
+            self.status_msg = "Hashing mods/plugins & checking Modrinth for updates..."
+
+    def _pg_apply_all_updates(self) -> None:
+        if not self.modal or self.modal.get("kind") != "mod_updates":
+            return
+        updates = list((self.modal.get("data") or {}).get("updates") or [])
+        if not updates:
+            return
+        self._close_modal()
+
+        def _task():
+            return apply_mod_updates(updates, mods_cache_dir=self.mods_cache_dir)
+
+        def _done(res, err) -> None:
+            self._refresh_installed()
+            if err:
+                self.status_msg = f"Update failed: {err}"
+            else:
+                cnt, errs = res
+                self.status_msg = f"Updated {cnt} mod/plugin(s)!" + (f" ({len(errs)} error(s))" if errs else "")
+
+        if self.runner.start(f"Update {len(updates)} JAR(s)", _task, _done):
+            self.log_open = True
+            self.status_msg = f"Downloading {len(updates)} update(s)..."
+
+    def _pg_open_toggle_modal(self) -> None:
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        ld = prof.get("loader") if prof else None
+        items = list_toggleable_jars(self._active_instance_dir(), is_server=is_srv, loader=ld)
+        self.modal = {
+            "kind": "jar_toggles",
+            "items": items,
+            "scroll": 0,
+        }
+        self.focused_input = None
+
+    def _pg_flip_jar_toggle(self, rel_path: str) -> None:
+        try:
+            res = toggle_jar_enabled(self._active_instance_dir(), rel_path)
+            self.status_msg = f"{'Enabled' if res['enabled'] else 'Disabled'} {res['filename']}."
+            self._pg_open_toggle_modal()
+        except Exception as exc:
+            self.status_msg = f"Toggle error: {exc}"
+
+    def _pg_open_crash_analyzer(self) -> None:
+        try:
+            analysis = analyze_latest_crash(self._active_instance_dir())
+            self.modal = {
+                "kind": "crash_analyzer",
+                "analysis": analysis,
+                "mclogs_url": "",
+                "scroll": 0,
+            }
+            self.focused_input = None
+            self.status_msg = f"Analyzed {analysis['filename']}."
+        except Exception as exc:
+            self.status_msg = f"Crash analyzer: {exc}"
+
+    def _pg_upload_crash_mclogs(self) -> None:
+        if not self.modal or self.modal.get("kind") != "crash_analyzer":
+            return
+        raw = self.modal["analysis"]["raw_text"]
+
+        def _done(url, err) -> None:
+            if err:
+                self.status_msg = f"mclo.gs upload failed: {err}"
+                return
+            if self.modal and self.modal.get("kind") == "crash_analyzer":
+                self.modal["mclogs_url"] = url
+            _set_clipboard_text(url, self.pg)
+            self.status_msg = f"Uploaded to {url} (copied to clipboard!)"
+
+        if self.runner.start("Upload to mclo.gs", lambda: upload_log_to_mclogs(raw), _done):
+            self.status_msg = "Uploading log to mclo.gs..."
+
+    def _pg_ping_server_modal(self, default_addr: str = "127.0.0.1:25565") -> None:
+        def _run_ping(addr: str) -> None:
+            if not addr:
+                return
+            def _done(res, err) -> None:
+                if err:
+                    self.status_msg = f"Ping error: {err}"
+                    return
+                self.modal = {"kind": "ping_result", "res": res}
+                self.focused_input = None
+                self.status_msg = (
+                    f"{res['host']}:{res['port']} ONLINE ({res['players_online']}/{res['players_max']}, {res['latency_ms']}ms)"
+                    if res.get("online")
+                    else f"{res['host']}:{res['port']} OFFLINE ({res.get('error', '')})"
+                )
+            if self.runner.start(f"Ping {addr}", lambda: ping_minecraft_server(addr), _done):
+                self.status_msg = f"Pinging {addr}..."
+
+        self._open_text_input_modal("Ping Minecraft Server (host or host:port)", default_addr, _run_ping)
+
+
+    # ---- Tab 7: Servers Library, Online Server Browser & RCON Console ----
+
+    def _open_servers_tab(self, subtab: str = "favorites") -> None:
+        self.tab = 7
+        self.servers_subtab = subtab
+        if subtab == "favorites":
+            self.favorite_servers = load_favorite_servers(self.meta_dir)
+            self.focused_input = None
+        elif subtab == "browse":
+            self.focused_input = "srv_browse_query"
+            if not self.server_browse_results and not self.runner.busy:
+                self._pg_browse_servers()
+        elif subtab == "rcon":
+            self.focused_input = "rcon_cmd"
+
+    def _pg_ping_favorite(self, addr: str) -> None:
+        def _done(res, err) -> None:
+            if not err and res:
+                self.server_ping_cache[addr.lower()] = res
+                self.status_msg = (
+                    f"{addr}: ONLINE ({res['players_online']}/{res['players_max']}, {res['latency_ms']}ms)"
+                    if res.get("online")
+                    else f"{addr}: OFFLINE"
+                )
+        self.runner.start(f"Ping {addr}", lambda: ping_minecraft_server(addr), _done)
+
+    def _pg_ping_all_favorites(self) -> None:
+        addrs = [s["address"] for s in self.favorite_servers]
+        if not addrs:
+            return
+
+        def _task():
+            out = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(addrs))) as pool:
+                futs = {pool.submit(ping_minecraft_server, a, 3.0): a for a in addrs}
+                for fut in concurrent.futures.as_completed(futs):
+                    a = futs[fut]
+                    try:
+                        out[a.lower()] = fut.result()
+                    except Exception:
+                        pass
+            return out
+
+        def _done(res, err) -> None:
+            if not err and isinstance(res, dict):
+                self.server_ping_cache.update(res)
+                online = sum(1 for v in res.values() if v.get("online"))
+                self.status_msg = f"Pinged {len(res)} server(s): {online} online."
+
+        if self.runner.start("Ping All Servers", _task, _done):
+            self.status_msg = f"Pinging {len(addrs)} favorite server(s)..."
+
+    def _pg_browse_servers(self) -> None:
+        q = self.srv_browse_query
+        cat = self.srv_browse_cat
+
+        def _done(res, err) -> None:
+            if err:
+                self.status_msg = f"Server browser error: {err}"
+                return
+            items, _warns = res
+            self.server_browse_results = items
+            self.server_browse_scroll = 0
+            self.status_msg = f"Found {len(items)} public server(s)."
+
+        if self.runner.start("Browse Servers", lambda: browse_online_servers(q, cat, limit=24), _done):
+            self.status_msg = "Loading public Minecraft servers..."
+
+    def _pg_join_server_address(self, addr: str) -> None:
+        prof = self._active_profile()
+        if not prof or prof.get("server"):
+            self.status_msg = "Select a CLIENT profile first to join a multiplayer server."
+            return
+        inst_dir = self._active_instance_dir()
+        pname = self.active_profile_name or "client"
+
+        def _task() -> int:
+            if prof.get("offline"):
+                off = str(prof["offline"])
+                auth = {"username": off, "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{off}").hex, "access_token": "0", "user_type": "legacy"}
+            else:
+                auth = authenticate(self.meta_dir, client_id=DEFAULT_MS_CLIENT_ID)
+            return build_and_launch_client(
+                meta_dir=self.meta_dir,
+                profile_dir=inst_dir,
+                loader=prof.get("loader") or DEFAULT_CLIENT_LOADER,
+                mc_version=prof.get("mc_version") or DEFAULT_MC_VERSION,
+                loader_version=prof.get("loader_version"),
+                custom_path=prof.get("custom_path"),
+                custom_main_class=None,
+                java_path=prof.get("java_path"),
+                username=auth["username"],
+                player_uuid=auth["uuid"],
+                access_token=auth["access_token"],
+                user_type=auth.get("user_type", "msa"),
+                min_memory=prof.get("min_mem") or MIN_MEMORY,
+                max_memory=prof.get("max_mem") or MAX_MEMORY,
+                extra_jvm_args=[],
+                extra_game_args=["--quickPlayMultiplayer", addr],
+                process_callback=self.runner.register_process,
+                cancel_event=self.runner.cancel_event,
+                stream_output=True,
+            )
+
+        if self.runner.start(f"Join {addr}", _task, lambda c, e: setattr(self, "status_msg", f"Join failed: {e}" if e else f"Exited ({c}).")):
+            self.log_open = True
+            self.status_msg = f"Launching '{pname}' directly into {addr}..."
+
+    def _pg_add_server_prompt(self) -> None:
+        def _got_addr(addr: str) -> None:
+            if not addr:
+                return
+            self._open_text_input_modal(
+                "Favorite Server Display Name",
+                addr,
+                lambda nm: (
+                    add_favorite_server(self.meta_dir, nm or addr, addr),
+                    setattr(self, "favorite_servers", load_favorite_servers(self.meta_dir)),
+                    setattr(self, "status_msg", f"Saved server '{nm or addr}'."),
+                ),
+            )
+        self._open_text_input_modal("Add Favorite Server IP (e.g. mc.hypixel.net or 127.0.0.1:25565)", "", _got_addr)
+
+    def _pg_open_rcon_for(self, srv: dict) -> None:
+        host = str(srv.get("address") or "127.0.0.1").split(":", 1)[0]
+        rport = int(srv.get("rcon_port") or 25575)
+        self.rcon_host = f"{host}:{rport}"
+        if srv.get("rcon_password"):
+            self.rcon_pass = str(srv["rcon_password"])
+        self._open_servers_tab("rcon")
+        self.status_msg = f"RCON targeted at {self.rcon_host}."
+
+    def _pg_send_rcon(self, cmd_override: str | None = None) -> None:
+        cmd = (cmd_override if cmd_override is not None else self.rcon_cmd).strip()
+        if not cmd:
+            return
+        host_raw = self.rcon_host.strip() or "127.0.0.1:25575"
+        pwd = self.rcon_pass
+        if cmd_override is None:
+            self.rcon_cmd = ""
+        self.rcon_output.append(f"rcon> {cmd}")
+
+        def _done(reply, err) -> None:
+            if err:
+                self.rcon_output.append(f"[ERROR] {err}")
+                self.status_msg = f"RCON error: {err}"
+            else:
+                for ln in str(reply).splitlines() or ["(ok)"]:
+                    self.rcon_output.append(ln)
+                self.status_msg = f"RCON ok: {cmd}"
+            if len(self.rcon_output) > 300:
+                self.rcon_output = self.rcon_output[-300:]
+
+        self.runner.start(f"RCON {cmd}", lambda: send_rcon_command(host_raw, 25575, pwd, cmd), _done)
+
+    def _render_servers_tab(self, screen, area, active: bool) -> None:
+        pg = self.pg
+        x, y, w, h = area.x + 16, area.y + 12, area.w - 32, area.h - 20
+        sub = self.servers_subtab
+
+        bx = x
+        for key, lbl, bw_b in (
+            ("favorites", f"My Servers ({len(self.favorite_servers)})", 142),
+            ("browse", "Browse Online", 132),
+            ("rcon", "RCON Console", 126),
+        ):
+            self._button(
+                screen,
+                pg.Rect(bx, y, bw_b, 32),
+                lbl,
+                lambda k=key: self._open_servers_tab(k),
+                bg=self.C_CARD_ACTIVE if sub == key else self.C_CARD,
+                fg=self.C_ACCENT if sub == key else self.C_MUTED,
+                border_color=self.C_ACCENT if sub == key else self.C_BORDER,
+                font=self.f_small_b,
+                register=active,
+            )
+            bx += bw_b + 8
+
+        body = pg.Rect(x, y + 42, w, max(120, h - 42))
+        if sub == "favorites":
+            self._button(screen, pg.Rect(body.x, body.y, 128, 30), "+ Add Server", self._pg_add_server_prompt, bg=self.C_ACCENT, hover_bg=self.C_ACCENT_HOVER, fg=(10, 20, 14), border_color=None, font=self.f_small_b, register=active)
+            self._button(screen, pg.Rect(body.x + 136, body.y, 96, 30), "Ping All", self._pg_ping_all_favorites, bg=self.C_BLUE, hover_bg=self.C_BLUE_HOVER, border_color=None, font=self.f_small_b, enabled=not self.runner.busy, register=active)
+
+            lr = pg.Rect(body.x, body.y + 40, body.w, max(80, body.h - 40))
+            self._draw_rect(screen, self.C_SURFACE, lr, radius=9)
+            self._draw_rect(screen, self.C_BORDER, lr, radius=9, border=1)
+            if not self.favorite_servers:
+                self._draw_text(screen, self.f_body, "No favorite servers saved yet. Click '+ Add Server' or switch to 'Browse Online'!", lr.x + 18, lr.y + 22, self.C_MUTED, max_px=lr.w - 36)
+                return
+
+            row_h = 70
+            vis = max(1, (lr.h - 14) // row_h)
+            max_sc = max(0, len(self.favorite_servers) - vis)
+            self.server_scroll = max(0, min(self.server_scroll, max_sc))
+            if active:
+                self._scroll_zones.append((lr, lambda d, ms=max_sc: setattr(self, "server_scroll", max(0, min(ms, self.server_scroll - d)))))
+            old_clip = screen.get_clip()
+            screen.set_clip(pg.Rect(lr.x + 2, lr.y + 2, lr.w - 4, lr.h - 4))
+            for i in range(self.server_scroll, min(len(self.favorite_servers), self.server_scroll + vis + 1)):
+                srv = self.favorite_servers[i]
+                ry = lr.y + 8 + (i - self.server_scroll) * row_h
+                card = pg.Rect(lr.x + 10, ry, lr.w - 24, row_h - 6)
+                if card.y > lr.bottom:
+                    break
+                self._draw_rect(screen, self.C_CARD, card, radius=8)
+                self._draw_rect(screen, self.C_BORDER, card, radius=8, border=1)
+                ping = self.server_ping_cache.get(srv["address"].lower())
+                dot_c = self.C_ACCENT if (ping and ping.get("online")) else (self.C_DANGER if ping else self.C_DIM)
+                pg.draw.circle(screen, dot_c, (card.x + 18, card.y + 20), 5)
+                self._draw_text(screen, self.f_heading, srv["name"], card.x + 32, card.y + 8, self.C_TEXT, max_px=max(80, card.w - 330))
+                sub_txt = (
+                    f"{srv['address']}  |  {ping['players_online']}/{ping['players_max']}  |  {ping['latency_ms']}ms  |  {ping['version']}"
+                    if (ping and ping.get("online"))
+                    else (f"{srv['address']}  |  OFFLINE" if ping else f"{srv['address']}  |  (click Ping)")
+                )
+                self._draw_text(screen, self.f_mono_sm, sub_txt, card.x + 32, card.y + 30, self.C_CYAN if (ping and ping.get("online")) else self.C_MUTED, max_px=max(80, card.w - 330))
+                if ping and ping.get("motd"):
+                    self._draw_text(screen, self.f_small, ping["motd"], card.x + 32, card.y + 46, self.C_DIM, max_px=max(80, card.w - 330))
+
+                self._button(screen, pg.Rect(card.right - 284, card.y + 17, 68, 30), "Join", lambda a=srv["address"]: self._pg_join_server_address(a), bg=self.C_ACCENT, hover_bg=self.C_ACCENT_HOVER, fg=(10, 20, 14), border_color=None, font=self.f_small_b, enabled=not self.runner.busy, register=active)
+                self._button(screen, pg.Rect(card.right - 210, card.y + 17, 60, 30), "Ping", lambda a=srv["address"]: self._pg_ping_favorite(a), font=self.f_small_b, enabled=not self.runner.busy, register=active)
+                self._button(screen, pg.Rect(card.right - 144, card.y + 17, 64, 30), "RCON", lambda s=srv: self._pg_open_rcon_for(s), font=self.f_small_b, register=active)
+                self._button(screen, pg.Rect(card.right - 74, card.y + 17, 64, 30), "Del", lambda sid=srv["id"]: (delete_favorite_server(self.meta_dir, sid), setattr(self, "favorite_servers", load_favorite_servers(self.meta_dir))), bg=(52, 24, 28), hover_bg=self.C_DANGER, fg=self.C_DANGER_HOVER, border_color=(110, 42, 46), font=self.f_small_b, register=active)
+            screen.set_clip(old_clip)
+            self._draw_scrollbar(screen, lr, len(self.favorite_servers), vis, self.server_scroll)
+            return
+
+        if sub == "browse":
+            q_w = max(140, body.w - 224)
+            self._input_box(screen, pg.Rect(body.x, body.y, q_w, 32), "srv_browse_query", self.srv_browse_query, "Search public servers (hypixel, skyblock, pvp, survival)...", register=active, prefix="/")
+            self._button(
+                screen,
+                pg.Rect(body.x + q_w + 8, body.y, 124, 32),
+                f"Cat: {self.srv_browse_cat}",
+                lambda: (
+                    setattr(self, "srv_browse_cat", SERVER_BROWSER_CATEGORIES[(SERVER_BROWSER_CATEGORIES.index(self.srv_browse_cat) + 1) % len(SERVER_BROWSER_CATEGORIES)]),
+                    self._pg_browse_servers(),
+                ),
+                font=self.f_mono_sm,
+                register=active,
+            )
+            self._button(screen, pg.Rect(body.x + q_w + 140, body.y, 84, 32), "Search", self._pg_browse_servers, bg=self.C_ACCENT, hover_bg=self.C_ACCENT_HOVER, fg=(10, 20, 14), border_color=None, font=self.f_small_b, enabled=not self.runner.busy, register=active)
+
+            lr = pg.Rect(body.x, body.y + 42, body.w, max(80, body.h - 42))
+            self._draw_rect(screen, self.C_SURFACE, lr, radius=9)
+            self._draw_rect(screen, self.C_BORDER, lr, radius=9, border=1)
+            row_h = 66
+            vis = max(1, (lr.h - 14) // row_h)
+            max_sc = max(0, len(self.server_browse_results) - vis)
+            self.server_browse_scroll = max(0, min(self.server_browse_scroll, max_sc))
+            if active:
+                self._scroll_zones.append((lr, lambda d, ms=max_sc: setattr(self, "server_browse_scroll", max(0, min(ms, self.server_browse_scroll - d)))))
+            old_clip = screen.get_clip()
+            screen.set_clip(pg.Rect(lr.x + 2, lr.y + 2, lr.w - 4, lr.h - 4))
+            for i in range(self.server_browse_scroll, min(len(self.server_browse_results), self.server_browse_scroll + vis + 1)):
+                srv = self.server_browse_results[i]
+                ry = lr.y + 8 + (i - self.server_browse_scroll) * row_h
+                card = pg.Rect(lr.x + 10, ry, lr.w - 24, row_h - 6)
+                if card.y > lr.bottom:
+                    break
+                self._draw_rect(screen, self.C_CARD, card, radius=8)
+                self._draw_rect(screen, self.C_BORDER, card, radius=8, border=1)
+                ping = self.server_ping_cache.get(srv["address"].lower())
+                self._draw_text(screen, self.f_heading, f"{srv['name']}  ({srv['address']})", card.x + 12, card.y + 7, self.C_TEXT, max_px=max(80, card.w - 250))
+                info_ln = (
+                    f"[{srv['category']}]  ONLINE {ping['players_online']}/{ping['players_max']} ({ping['latency_ms']}ms)"
+                    if (ping and ping.get("online"))
+                    else f"[{srv['category']}]  {srv.get('description', '')}"
+                )
+                self._draw_text(screen, self.f_small, info_ln, card.x + 12, card.y + 30, self.C_ACCENT if (ping and ping.get("online")) else self.C_MUTED, max_px=max(80, card.w - 250))
+                self._button(screen, pg.Rect(card.right - 226, card.y + 15, 64, 30), "Ping", lambda a=srv["address"]: self._pg_ping_favorite(a), font=self.f_small_b, enabled=not self.runner.busy, register=active)
+                self._button(screen, pg.Rect(card.right - 156, card.y + 15, 70, 30), "+ Save", lambda s=srv: (add_favorite_server(self.meta_dir, s["name"], s["address"]), setattr(self, "favorite_servers", load_favorite_servers(self.meta_dir)), setattr(self, "status_msg", f"Saved {s['name']} to My Servers.")), font=self.f_small_b, register=active)
+                self._button(screen, pg.Rect(card.right - 80, card.y + 15, 70, 30), "Join", lambda a=srv["address"]: self._pg_join_server_address(a), bg=self.C_ACCENT, hover_bg=self.C_ACCENT_HOVER, fg=(10, 20, 14), border_color=None, font=self.f_small_b, enabled=not self.runner.busy, register=active)
+            screen.set_clip(old_clip)
+            self._draw_scrollbar(screen, lr, len(self.server_browse_results), vis, self.server_browse_scroll)
+            return
+
+        # Sub-tab: RCON Console
+        self._draw_text(screen, self.f_mono_sm, "RCON Host:Port", body.x, body.y + 8, self.C_MUTED)
+        self._input_box(screen, pg.Rect(body.x + 114, body.y, 190, 30), "rcon_host", self.rcon_host, "127.0.0.1:25575", register=active, mono=True)
+        self._draw_text(screen, self.f_mono_sm, "Password", body.x + 314, body.y + 8, self.C_MUTED)
+        self._input_box(screen, pg.Rect(body.x + 382, body.y, 180, 30), "rcon_pass", "*" * len(self.rcon_pass), "rcon.password", register=active, mono=True)
+        qbx = body.x + 572
+        for qcmd in ("list", "save-all", "tps"):
+            if qbx + 68 <= body.right:
+                self._button(screen, pg.Rect(qbx, body.y, 64, 30), qcmd, lambda c=qcmd: self._pg_send_rcon(c), font=self.f_mono_sm, enabled=not self.runner.busy, register=active)
+                qbx += 70
+
+        out_r = pg.Rect(body.x, body.y + 40, body.w, max(80, body.h - 82))
+        self._draw_rect(screen, self.C_LOG_BG, out_r, radius=8)
+        self._draw_rect(screen, self.C_BORDER, out_r, radius=8, border=1)
+        vis_l = max(1, (out_r.h - 16) // 17)
+        ly = out_r.y + 8
+        for ln in self.rcon_output[-vis_l:]:
+            col = self.C_ACCENT if ln.startswith("rcon> ") else (self.C_DANGER if "[ERROR]" in ln else self.C_TEXT)
+            self._draw_text(screen, self.f_mono, ln, out_r.x + 12, ly, col, max_px=out_r.w - 24)
+            ly += 17
+
+        self._input_box(screen, pg.Rect(body.x, body.bottom - 32, body.w - 92, 32), "rcon_cmd", self.rcon_cmd, "Type RCON command (e.g. list, say hello, op Steve, whitelist list) + Enter...", register=active, mono=True, prefix="rcon>")
+        self._button(screen, pg.Rect(body.right - 84, body.bottom - 32, 84, 32), "Send", self._pg_send_rcon, bg=self.C_ACCENT, hover_bg=self.C_ACCENT_HOVER, fg=(10, 20, 14), border_color=None, font=self.f_small_b, enabled=not self.runner.busy, register=active)
+
+    # ---- Tab 8: Dedicated Logs & Crash Analyzer ----
+
+    def _refresh_logs_tab(self) -> None:
+        self.log_files = list_instance_log_files(self._active_instance_dir())
+        if self.log_files:
+            self.log_file_idx = min(self.log_file_idx, len(self.log_files) - 1)
+            self.log_file_lines = read_log_file_tail(self.log_files[self.log_file_idx]["path"], max_lines=500)
+            self.log_file_scroll = max(0, len(self.log_file_lines) - 20)
+        else:
+            self.log_file_idx = 0
+            self.log_file_lines = ["(No logs/latest.log or crash-reports/*.txt found in this profile yet.)"]
+            self.log_file_scroll = 0
+
+    def _pg_upload_selected_log_mclogs(self) -> None:
+        if not self.log_files or not (0 <= self.log_file_idx < len(self.log_files)):
+            self.status_msg = "No log file selected."
+            return
+        fp = Path(self.log_files[self.log_file_idx]["path"])
+        raw = fp.read_text(encoding="utf-8", errors="replace")
+
+        def _done(url, err) -> None:
+            if err:
+                self.status_msg = f"mclo.gs upload failed: {err}"
+            else:
+                _set_clipboard_text(url, self.pg)
+                self.status_msg = f"Uploaded to {url} (copied to clipboard!)"
+                webbrowser.open(url)
+
+        if self.runner.start("Upload Log to mclo.gs", lambda: upload_log_to_mclogs(raw), _done):
+            self.status_msg = f"Uploading {fp.name} to mclo.gs..."
+
+    def _render_logs_tab(self, screen, area, active: bool) -> None:
+        pg = self.pg
+        x, y, w, h = area.x + 16, area.y + 12, area.w - 32, area.h - 20
+
+        bx = x
+        self._button(screen, pg.Rect(bx, y, 86, 30), "Refresh", self._refresh_logs_tab, font=self.f_small_b, register=active)
+        bx += 94
+        self._button(screen, pg.Rect(bx, y, 134, 30), "Diagnose Crash", self._pg_open_crash_analyzer, bg=self.C_BLUE, hover_bg=self.C_BLUE_HOVER, border_color=None, font=self.f_small_b, register=active)
+        bx += 142
+        self._button(screen, pg.Rect(bx, y, 152, 30), "Upload to mclo.gs", self._pg_upload_selected_log_mclogs, bg=self.C_ACCENT, hover_bg=self.C_ACCENT_HOVER, fg=(10, 20, 14), border_color=None, font=self.f_small_b, enabled=(bool(self.log_files) and not self.runner.busy), register=active)
+        bx += 160
+        self._input_box(screen, pg.Rect(bx, y, max(120, x + w - bx), 30), "log_filter", self.log_filter, "Filter log lines (ERROR, WARN, Mixin)...", register=active, mono=True)
+
+        left_w = 225
+        lpanel = pg.Rect(x, y + 40, left_w, max(80, h - 40))
+        rpanel = pg.Rect(x + left_w + 12, y + 40, max(180, w - left_w - 12), max(80, h - 40))
+        self._draw_rect(screen, self.C_SURFACE, lpanel, radius=9)
+        self._draw_rect(screen, self.C_BORDER, lpanel, radius=9, border=1)
+        self._draw_rect(screen, self.C_LOG_BG, rpanel, radius=9)
+        self._draw_rect(screen, self.C_BORDER, rpanel, radius=9, border=1)
+
+        # Left file list
+        fy = lpanel.y + 8
+        for idx, fobj in enumerate(self.log_files[:14]):
+            fr = pg.Rect(lpanel.x + 8, fy, lpanel.w - 16, 36)
+            if fr.bottom > lpanel.bottom - 6:
+                break
+            is_s = idx == self.log_file_idx
+            self._draw_rect(screen, self.C_CARD_ACTIVE if is_s else self.C_CARD, fr, radius=6)
+            self._draw_rect(screen, self.C_ACCENT if is_s else self.C_BORDER, fr, radius=6, border=1)
+            col = self.C_DANGER_HOVER if fobj["kind"] == "crash" else self.C_TEXT
+            self._draw_text(screen, self.f_mono_sm, fobj["name"], fr.x + 8, fr.y + 5, col, max_px=fr.w - 16)
+            self._draw_text(screen, self.f_mono_sm, f"{fobj['size_str']}  {fobj['modified']}", fr.x + 8, fr.y + 20, self.C_DIM, max_px=fr.w - 16)
+            if active:
+                self._hitboxes.append((fr, lambda i=idx: (setattr(self, "log_file_idx", i), setattr(self, "log_file_lines", read_log_file_tail(self.log_files[i]["path"], 500)), setattr(self, "log_file_scroll", 0))))
+            fy += 42
+
+        # Right log viewer
+        flt = self.log_filter.strip().lower()
+        shown_lines = [ln for ln in self.log_file_lines if flt in ln.lower()] if flt else self.log_file_lines
+        vis = max(1, (rpanel.h - 16) // 16)
+        max_sc = max(0, len(shown_lines) - vis)
+        self.log_file_scroll = max(0, min(self.log_file_scroll, max_sc))
+        if active:
+            self._scroll_zones.append((rpanel, lambda d, ms=max_sc: setattr(self, "log_file_scroll", max(0, min(ms, self.log_file_scroll - d * 3)))))
+        old_clip = screen.get_clip()
+        screen.set_clip(pg.Rect(rpanel.x + 2, rpanel.y + 2, rpanel.w - 4, rpanel.h - 4))
+        ly = rpanel.y + 8
+        for ln in shown_lines[self.log_file_scroll : self.log_file_scroll + vis]:
+            c = self.C_DANGER if ("ERROR" in ln or "Exception" in ln) else (self.C_AMBER if "WARN" in ln else self.C_MUTED)
+            self._draw_text(screen, self.f_mono_sm, ln, rpanel.x + 10, ly, c, max_px=rpanel.w - 24)
+            ly += 16
+        screen.set_clip(old_clip)
+        self._draw_scrollbar(screen, rpanel, len(shown_lines), vis, self.log_file_scroll)
 
     def _render_account(self, screen, area, active: bool) -> None:
         pg = self.pg
@@ -15648,20 +18072,396 @@ class LauncherPygameGUI:
             _part(56, 8, 8, 8, 4, 0)
             _part(32, 36, 8, 12, 4, 8)
 
+    def _skin_3d_rot_pt(self, px: float, py: float, pz: float) -> tuple[float, float, float]:
+        import math
+        cy_a, sy_a = math.cos(self.skin_3d_yaw), math.sin(self.skin_3d_yaw)
+        cx_a, sx_a = math.cos(self.skin_3d_pitch), math.sin(self.skin_3d_pitch)
+        xr = px * cy_a - pz * sy_a
+        zr = px * sy_a + pz * cy_a
+        yr = py * cx_a + zr * sx_a
+        zf = -py * sx_a + zr * cx_a
+        return xr, yr, zf
+
+    def _skin_3d_box_faces(
+        self,
+        part: str,
+        x0: float,
+        y0: float,
+        z0: float,
+        x1: float,
+        y1: float,
+        z1: float,
+        uvx: int,
+        uvy: int,
+        w: int,
+        h: int,
+        d: int,
+        inf: float = 0.0,
+    ) -> list[dict]:
+        x0 -= inf; y0 -= inf; z0 -= inf
+        x1 += inf; y1 += inf; z1 += inf
+        raw_faces = (
+            ("Front", [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)], uvx + d, uvy + d, uvx + d + w, uvy + d + h, 1.00),
+            ("Back",  [(x1, y0, z0), (x0, y0, z0), (x0, y1, z0), (x1, y1, z0)], uvx + 2 * d + w, uvy + d, uvx + 2 * d + 2 * w, uvy + d + h, 0.84),
+            ("Left",  [(x1, y0, z1), (x1, y0, z0), (x1, y1, z0), (x1, y1, z1)], uvx + d + w, uvy + d, uvx + 2 * d + w, uvy + d + h, 0.90),
+            ("Right", [(x0, y0, z0), (x0, y0, z1), (x0, y1, z1), (x0, y1, z0)], uvx, uvy + d, uvx + d, uvy + d + h, 0.90),
+            ("Top",   [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)], uvx + d, uvy, uvx + d + w, uvy + d, 1.05),
+            ("Bottom", [(x0, y1, z1), (x1, y1, z1), (x1, y1, z0), (x0, y1, z0)], uvx + d + w, uvy, uvx + d + 2 * w, uvy + d, 0.72),
+        )
+        out: list[dict] = []
+        for fname, pts, u0, v0, u1, v1, shade in raw_faces:
+            rot = [self._skin_3d_rot_pt(*p) for p in pts]
+            cz = (rot[1][0] - rot[0][0]) * (rot[2][1] - rot[0][1]) - (rot[1][1] - rot[0][1]) * (rot[2][0] - rot[0][0])
+            if cz <= 0:
+                continue
+            avg_z = sum(p[2] for p in rot) * 0.25
+            out.append({
+                "part": part,
+                "face": fname,
+                "pts3": rot,
+                "u0": u0,
+                "v0": v0,
+                "u1": u1,
+                "v1": v1,
+                "shade": shade,
+                "depth": avg_z,
+            })
+        return out
+
+    def _skin_3d_all_faces(self) -> list[dict]:
+        arm_w = 3 if self.skin_ed_variant == "slim" else 4
+        faces: list[dict] = []
+        faces.extend(self._skin_3d_box_faces("Head", -4, -16, -4, 4, -8, 4, 0, 0, 8, 8, 8, 0.0))
+        faces.extend(self._skin_3d_box_faces("Torso", -4, -8, -2, 4, 4, 2, 16, 16, 8, 12, 4, 0.0))
+        faces.extend(self._skin_3d_box_faces("R.Arm", -4 - arm_w, -8, -2, -4, 4, 2, 40, 16, arm_w, 12, 4, 0.0))
+        faces.extend(self._skin_3d_box_faces("L.Arm", 4, -8, -2, 4 + arm_w, 4, 2, 32, 48, arm_w, 12, 4, 0.0))
+        faces.extend(self._skin_3d_box_faces("R.Leg", -4, 4, -2, 0, 16, 2, 0, 16, 4, 12, 4, 0.0))
+        faces.extend(self._skin_3d_box_faces("L.Leg", 0, 4, -2, 4, 16, 2, 16, 48, 4, 12, 4, 0.0))
+        if self.skin_3d_overlay:
+            faces.extend(self._skin_3d_box_faces("Hat", -4, -16, -4, 4, -8, 4, 32, 0, 8, 8, 8, 0.5))
+            faces.extend(self._skin_3d_box_faces("Jacket", -4, -8, -2, 4, 4, 2, 16, 32, 8, 12, 4, 0.35))
+            faces.extend(self._skin_3d_box_faces("R.Sleeve", -4 - arm_w, -8, -2, -4, 4, 2, 40, 32, arm_w, 12, 4, 0.35))
+            faces.extend(self._skin_3d_box_faces("L.Sleeve", 4, -8, -2, 4 + arm_w, 4, 2, 48, 48, arm_w, 12, 4, 0.35))
+            faces.extend(self._skin_3d_box_faces("R.Pants", -4, 4, -2, 0, 16, 2, 0, 32, 4, 12, 4, 0.35))
+            faces.extend(self._skin_3d_box_faces("L.Pants", 0, 4, -2, 4, 16, 2, 0, 48, 4, 12, 4, 0.35))
+        faces.sort(key=lambda f: f["depth"])
+        return faces
+
+    def _skin_3d_hit_test(self, pos: tuple[int, int]) -> tuple[int, int, str, str] | None:
+        r = self._skin_3d_rect
+        if r is None or not r.collidepoint(pos):
+            return None
+        cx, cy = r.centerx, r.centery + 6
+        sc = 11.5 * self.skin_3d_zoom
+        faces = self._skin_3d_all_faces()
+        mx, my = float(pos[0]), float(pos[1])
+        for f in reversed(faces):
+            poly = [(cx + p[0] * sc, cy + p[1] * sc) for p in f["pts3"]]
+            sign = 0
+            inside = True
+            for i in range(4):
+                ax, ay = poly[i]
+                bx, by = poly[(i + 1) % 4]
+                cr = (bx - ax) * (my - ay) - (by - ay) * (mx - ax)
+                if abs(cr) > 1e-3:
+                    s = 1 if cr > 0 else -1
+                    if sign == 0:
+                        sign = s
+                    elif sign != s:
+                        inside = False
+                        break
+            if not inside:
+                continue
+            p00, p10, p11, p01 = f["pts3"]
+            best_uv = None
+            best_d2 = 1e18
+            for iy in range(13):
+                by = iy / 12.0
+                v_c = f["v0"] + (f["v1"] - f["v0"]) * by
+                for ix in range(13):
+                    bx = ix / 12.0
+                    u_c = f["u0"] + (f["u1"] - f["u0"]) * bx
+                    x_t = p00[0] + (p10[0] - p00[0]) * bx
+                    y_t = p00[1] + (p10[1] - p00[1]) * bx
+                    x_b = p01[0] + (p11[0] - p01[0]) * bx
+                    y_b = p01[1] + (p11[1] - p01[1]) * bx
+                    sx = cx + (x_t + (x_b - x_t) * by) * sc
+                    sy = cy + (y_t + (y_b - y_t) * by) * sc
+                    d2 = (sx - mx) ** 2 + (sy - my) ** 2
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_uv = (max(0, min(63, int(u_c))), max(0, min(63, int(v_c))), f["part"], f["face"])
+            if best_uv:
+                return best_uv
+        return None
+
+    def _skin_3d_paint_at(self, pos: tuple[int, int], button: int = 1, is_press: bool = False) -> bool:
+        hit = self._skin_3d_hit_test(pos)
+        if not hit:
+            return False
+        px, py, part, face = hit
+        self.skin_3d_hover_label = f"{part} ({face}) [{px},{py}]"
+        if button == 3 or self.skin_ed_tool == "eyedrop":
+            i = (py * 64 + px) * 4
+            if self.skin_ed_rgba[i + 3] > 0:
+                self.skin_ed_color = (self.skin_ed_rgba[i], self.skin_ed_rgba[i + 1], self.skin_ed_rgba[i + 2], 255)
+                self.skin_ed_hex = f"#{self.skin_ed_color[0]:02X}{self.skin_ed_color[1]:02X}{self.skin_ed_color[2]:02X}"
+                self.status_msg = f"Picked color {self.skin_ed_hex}"
+                if self.skin_ed_tool == "eyedrop":
+                    self.skin_ed_tool = "brush"
+            return True
+        if is_press:
+            self._skin_ed_push_undo()
+        col = (0, 0, 0, 0) if self.skin_ed_tool == "eraser" else self.skin_ed_color
+        if self.skin_ed_tool == "fill":
+            if is_press and flood_fill_rgba64(self.skin_ed_rgba, px, py, col):
+                self.skin_ed_dirty = True
+            return True
+        idx = (py * 64 + px) * 4
+        self.skin_ed_rgba[idx : idx + 4] = bytes(col)
+        self.skin_ed_dirty = True
+        return True
+
+    def _render_skins_3d_editor_subtab(self, screen, rect, active: bool) -> None:
+        pg = self.pg
+        x, y, w, h = rect.x, rect.y, rect.w, rect.h
+        left_w = 204
+        right_w = 224 if w >= 760 else 0
+        mid_x = x + left_w + 12
+        mid_w = max(200, w - left_w - (right_w + 24 if right_w else 12))
+
+        lpanel = pg.Rect(x, y, left_w, h)
+        self._draw_rect(screen, self.C_SURFACE, lpanel, radius=9)
+        self._draw_rect(screen, self.C_BORDER, lpanel, radius=9, border=1)
+
+        ty = lpanel.y + 12
+        lx = lpanel.x + 12
+        lbw = left_w - 24
+        self._draw_text(screen, self.f_mono_sm, "3D PAINT TOOLS", lx, ty, self.C_DIM)
+        ty += 20
+        half = (lbw - 6) // 2
+        for idx, (tk_id, tk_lbl) in enumerate((("brush", "Brush"), ("eraser", "Eraser"), ("fill", "Fill"), ("eyedrop", "Picker"))):
+            tx = lx + (idx % 2) * (half + 6)
+            is_on = self.skin_ed_tool == tk_id
+            self._button(
+                screen,
+                pg.Rect(tx, ty, half, 26),
+                tk_lbl,
+                lambda t=tk_id: setattr(self, "skin_ed_tool", t),
+                bg=self.C_CARD_ACTIVE if is_on else self.C_CARD,
+                fg=self.C_ACCENT if is_on else self.C_TEXT,
+                border_color=self.C_ACCENT if is_on else self.C_BORDER,
+                font=self.f_small_b,
+                register=active,
+            )
+            if idx % 2 == 1:
+                ty += 31
+
+        self._button(
+            screen,
+            pg.Rect(lx, ty, lbw, 24),
+            f"Overlay Layers: {'ON' if self.skin_3d_overlay else 'OFF'}",
+            lambda: setattr(self, "skin_3d_overlay", not self.skin_3d_overlay),
+            bg=self.C_CARD_ACTIVE if self.skin_3d_overlay else self.C_CARD,
+            fg=self.C_ACCENT if self.skin_3d_overlay else self.C_MUTED,
+            font=self.f_mono_sm,
+            register=active,
+        )
+        ty += 28
+        self._button(
+            screen,
+            pg.Rect(lx, ty, lbw, 24),
+            f"Wireframe: {'ON' if self.skin_3d_wire else 'OFF'}",
+            lambda: setattr(self, "skin_3d_wire", not self.skin_3d_wire),
+            bg=self.C_CARD_ACTIVE if self.skin_3d_wire else self.C_CARD,
+            fg=self.C_CYAN if self.skin_3d_wire else self.C_MUTED,
+            font=self.f_mono_sm,
+            register=active,
+        )
+        ty += 28
+        self._button(screen, pg.Rect(lx, ty, half, 24), "Undo ^Z", self._skin_ed_undo_action, font=self.f_mono_sm, enabled=bool(self.skin_ed_undo), register=active)
+        self._button(screen, pg.Rect(lx + half + 6, ty, half, 24), "Redo ^Y", self._skin_ed_redo_action, font=self.f_mono_sm, enabled=bool(self.skin_ed_redo), register=active)
+        ty += 32
+
+        self._draw_text(screen, self.f_mono_sm, "CAMERA PRESETS", lx, ty, self.C_DIM)
+        ty += 18
+        third = (lbw - 12) // 3
+        self._button(screen, pg.Rect(lx, ty, third, 24), "Front", lambda: (setattr(self, "skin_3d_yaw", -0.42), setattr(self, "skin_3d_pitch", 0.16)), font=self.f_mono_sm, register=active)
+        self._button(screen, pg.Rect(lx + third + 6, ty, third, 24), "Back", lambda: (setattr(self, "skin_3d_yaw", 2.72), setattr(self, "skin_3d_pitch", 0.16)), font=self.f_mono_sm, register=active)
+        self._button(screen, pg.Rect(lx + (third + 6) * 2, ty, third, 24), "Reset", lambda: (setattr(self, "skin_3d_yaw", -0.42), setattr(self, "skin_3d_pitch", 0.16), setattr(self, "skin_3d_zoom", 1.0)), font=self.f_mono_sm, register=active)
+        ty += 32
+
+        self._draw_text(screen, self.f_mono_sm, "COLOR PALETTE", lx, ty, self.C_DIM)
+        ty += 18
+        sw_sz = (lbw - 18) // 4
+        for idx, col in enumerate(SKIN_EDITOR_PALETTE):
+            if ty + sw_sz > lpanel.bottom - 10:
+                break
+            sx = lx + (idx % 4) * (sw_sz + 6)
+            sy = ty + (idx // 4) * (sw_sz + 6)
+            sr = pg.Rect(sx, sy, sw_sz, sw_sz)
+            pg.draw.rect(screen, col[:3], sr, border_radius=4)
+            is_c = self.skin_ed_color[:3] == col[:3]
+            self._draw_rect(screen, self.C_TEXT if is_c else self.C_BORDER, sr, radius=4, border=2 if is_c else 1)
+            if active:
+                self._hitboxes.append((
+                    sr,
+                    lambda c=col: (
+                        setattr(self, "skin_ed_color", c),
+                        setattr(self, "skin_ed_hex", f"#{c[0]:02X}{c[1]:02X}{c[2]:02X}"),
+                        setattr(self, "skin_ed_tool", "brush") if self.skin_ed_tool == "eraser" else None,
+                    ),
+                ))
+
+        # Center 3D Viewport
+        mpanel = pg.Rect(mid_x, y, mid_w, h)
+        self._draw_rect(screen, self.C_SURFACE, mpanel, radius=9)
+        self._draw_rect(screen, self.C_BORDER, mpanel, radius=9, border=1)
+        vp = pg.Rect(mpanel.x + 10, mpanel.y + 28, mpanel.w - 20, max(80, mpanel.h - 38))
+        self._skin_3d_rect = vp
+        self._draw_rect(screen, (20, 23, 31), vp, radius=7)
+        self._draw_text(
+            screen,
+            self.f_mono_sm,
+            f"3D MODEL — Left-drag: Paint | Right-drag: Orbit | Wheel: Zoom  |  {self.skin_3d_hover_label}",
+            mpanel.x + 12,
+            mpanel.y + 8,
+            self.C_CYAN,
+            max_px=mpanel.w - 24,
+        )
+        if active:
+            self._scroll_zones.append((
+                vp,
+                lambda d: setattr(self, "skin_3d_zoom", max(0.55, min(2.1, self.skin_3d_zoom + d * 0.1))),
+            ))
+
+        old_clip = screen.get_clip()
+        screen.set_clip(vp)
+        cx, cy = vp.centerx, vp.centery + 6
+        sc = 11.5 * self.skin_3d_zoom
+
+        def _proj(px: float, py: float, pz: float) -> tuple[int, int]:
+            rx, ry, _rz = self._skin_3d_rot_pt(px, py, pz)
+            return int(cx + rx * sc), int(cy + ry * sc)
+
+        for g in range(-12, 13, 4):
+            pg.draw.line(screen, (34, 39, 52), _proj(g, 16.5, -12), _proj(g, 16.5, 12), 1)
+            pg.draw.line(screen, (34, 39, 52), _proj(-12, 16.5, g), _proj(12, 16.5, g), 1)
+
+        rgba = self.skin_ed_rgba
+        for f in self._skin_3d_all_faces():
+            u_span = max(1, int(abs(f["u1"] - f["u0"])))
+            v_span = max(1, int(abs(f["v1"] - f["v0"])))
+            p00, p10, p11, p01 = f["pts3"]
+            sh = f["shade"]
+            for vy in range(v_span):
+                by0, by1 = vy / v_span, (vy + 1) / v_span
+                ty_i = max(0, min(63, int(f["v0"] + (f["v1"] - f["v0"]) * ((vy + 0.5) / v_span))))
+                for ux in range(u_span):
+                    bx0, bx1 = ux / u_span, (ux + 1) / u_span
+                    tx_i = max(0, min(63, int(f["u0"] + (f["u1"] - f["u0"]) * ((ux + 0.5) / u_span))))
+                    idx = (ty_i * 64 + tx_i) * 4
+                    if rgba[idx + 3] == 0:
+                        continue
+                    col = (
+                        min(255, int(rgba[idx] * sh)),
+                        min(255, int(rgba[idx + 1] * sh)),
+                        min(255, int(rgba[idx + 2] * sh)),
+                    )
+                    q_pts = []
+                    for bx, by in ((bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)):
+                        xt = p00[0] + (p10[0] - p00[0]) * bx
+                        yt = p00[1] + (p10[1] - p00[1]) * bx
+                        xb = p01[0] + (p11[0] - p01[0]) * bx
+                        yb = p01[1] + (p11[1] - p01[1]) * bx
+                        q_pts.append((int(cx + (xt + (xb - xt) * by) * sc), int(cy + (yt + (yb - yt) * by) * sc)))
+                    pg.draw.polygon(screen, col, q_pts)
+            if self.skin_3d_wire:
+                w_pts = [(int(cx + p[0] * sc), int(cy + p[1] * sc)) for p in f["pts3"]]
+                pg.draw.polygon(screen, self.C_CYAN, w_pts, 1)
+        screen.set_clip(old_clip)
+
+        # Right panel: Model settings & Save
+        if right_w > 0:
+            rpanel = pg.Rect(mpanel.right + 12, y, right_w, h)
+            self._draw_rect(screen, self.C_SURFACE, rpanel, radius=9)
+            self._draw_rect(screen, self.C_BORDER, rpanel, radius=9, border=1)
+            rx = rpanel.x + 12
+            ry = rpanel.y + 14
+            rbw = right_w - 24
+            self._draw_text(screen, self.f_mono_sm, "SKIN NAME", rx, ry, self.C_DIM)
+            ry += 18
+            self._input_box(screen, pg.Rect(rx, ry, rbw, 30), "skin_ed_name", self.skin_ed_name, "Custom 3D Skin", register=active)
+            ry += 40
+            self._button(
+                screen,
+                pg.Rect(rx, ry, rbw, 28),
+                f"Model: {self.skin_ed_variant}",
+                lambda: setattr(self, "skin_ed_variant", "slim" if self.skin_ed_variant == "classic" else "classic"),
+                font=self.f_mono_sm,
+                register=active,
+            )
+            ry += 38
+            half_r = (rbw - 6) // 2
+            self._button(
+                screen,
+                pg.Rect(rx, ry, half_r, 28),
+                "Starter",
+                lambda: self._skin_ed_load_rgba(create_starter_skin_rgba64(), "Starter Skin", self.skin_ed_variant),
+                font=self.f_small_b,
+                register=active,
+            )
+            self._button(
+                screen,
+                pg.Rect(rx + half_r + 6, ry, half_r, 28),
+                "Blank",
+                lambda: self._skin_ed_load_rgba(bytearray(64 * 64 * 4), "Blank Skin", self.skin_ed_variant),
+                font=self.f_small_b,
+                register=active,
+            )
+            ry += 38
+            self._button(
+                screen,
+                pg.Rect(rx, ry, rbw, 32),
+                "Save to Library",
+                lambda: self._skin_ed_save(apply_now=False),
+                bg=self.C_BLUE,
+                hover_bg=self.C_BLUE_HOVER,
+                border_color=None,
+                font=self.f_small_b,
+                register=active,
+            )
+            ry += 40
+            self._button(
+                screen,
+                pg.Rect(rx, ry, rbw, 34),
+                "Save & Apply Mojang",
+                lambda: self._skin_ed_save(apply_now=True),
+                bg=self.C_ACCENT,
+                hover_bg=self.C_ACCENT_HOVER,
+                fg=(10, 20, 14),
+                border_color=None,
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+                register=active,
+            )
+
     def _render_skins_tab(self, screen, area, active: bool) -> None:
         pg = self.pg
         self._skin_canvas_rect = None
+        self._skin_3d_rect = None
         x, y, w, h = area.x + 16, area.y + 12, area.w - 32, area.h - 20
 
-        # Top sub-tab bar: My Library | Browse Online | Skin Editor
+        # Top sub-tab bar: My Library | Browse Online | Skin Editor | 3D Editor
         sub = self.skins_subtab
         bx = x
         for key, lbl in (
             ("library", f"My Library ({len(self.skin_list)})"),
             ("browse", "Browse Online"),
             ("editor", "Skin Editor"),
+            ("editor3d", "3D Editor"),
         ):
-            bw_btn = 138 if key != "editor" else 118
+            bw_btn = 136 if key == "library" else (122 if key == "browse" else 108)
             self._button(
                 screen,
                 pg.Rect(bx, y, bw_btn, 32),
@@ -15688,6 +18488,8 @@ class LauncherPygameGUI:
             self._render_skins_library_subtab(screen, body, active)
         elif sub == "browse":
             self._render_skins_browse_subtab(screen, body, active)
+        elif sub == "editor3d":
+            self._render_skins_3d_editor_subtab(screen, body, active)
         else:
             self._render_skins_editor_subtab(screen, body, active)
 
@@ -16723,6 +19525,186 @@ class LauncherPygameGUI:
             return
 
 
+        if kind == "mod_updates":
+            data = self.modal["data"]
+            updates = data.get("updates") or []
+            bw = min(760, self.width - 60)
+            bh = min(520, self.height - 60)
+            box = self._draw_modal_frame(screen, bw, bh, self.C_ACCENT)
+            self._draw_text(screen, self.f_title, "Mod / Plugin Bulk Updater (Modrinth SHA-1)", box.x + 20, box.y + 14, self.C_TEXT)
+            self._draw_text(
+                screen,
+                self.f_mono_sm,
+                f"Checked: {data['checked']} JAR(s)  |  Updates: {len(updates)}  |  Up-to-date: {data['up_to_date']}  |  Unmatched: {data['unmatched']}",
+                box.x + 20,
+                box.y + 42,
+                self.C_CYAN,
+                max_px=bw - 40,
+            )
+            vr = pg.Rect(box.x + 20, box.y + 72, bw - 40, bh - 134)
+            self._draw_rect(screen, self.C_INPUT_BG, vr, radius=7)
+            self._draw_rect(screen, self.C_BORDER, vr, radius=7, border=1)
+            if not updates:
+                self._draw_text(screen, self.f_body, "All matched mods/plugins are already up to date!", vr.x + 16, vr.y + 18, self.C_ACCENT)
+            else:
+                row_h = 46
+                vis = max(1, (vr.h - 12) // row_h)
+                max_sc = max(0, len(updates) - vis)
+                self.modal["scroll"] = max(0, min(self.modal["scroll"], max_sc))
+                self._scroll_zones.append((vr, lambda d, ms=max_sc: self.modal.__setitem__("scroll", max(0, min(ms, self.modal["scroll"] - d)))))
+                for i in range(self.modal["scroll"], min(len(updates), self.modal["scroll"] + vis)):
+                    u = updates[i]
+                    ry = vr.y + 6 + (i - self.modal["scroll"]) * row_h
+                    rr = pg.Rect(vr.x + 8, ry, vr.w - 16, row_h - 4)
+                    self._draw_rect(screen, self.C_CARD, rr, radius=6)
+                    self._draw_text(screen, self.f_mono_b, f"{u['old_name']}  ->  {u['new_name']}", rr.x + 10, rr.y + 6, self.C_TEXT, max_px=rr.w - 20)
+                    self._draw_text(screen, self.f_mono_sm, f"New version: {u.get('version_number', '?')}  ({u.get('folder', 'mods')}/)", rr.x + 10, rr.y + 24, self.C_ACCENT, max_px=rr.w - 20)
+            if updates:
+                self._button(
+                    screen,
+                    pg.Rect(box.right - 266, box.bottom - 48, 154, 34),
+                    f"Update All ({len(updates)})",
+                    self._pg_apply_all_updates,
+                    bg=self.C_ACCENT,
+                    hover_bg=self.C_ACCENT_HOVER,
+                    fg=(10, 20, 14),
+                    border_color=None,
+                    font=self.f_small_b,
+                    enabled=not self.runner.busy,
+                )
+            self._button(screen, pg.Rect(box.right - 102, box.bottom - 48, 82, 34), "Close", self._close_modal)
+            return
+
+        if kind == "jar_toggles":
+            items = self.modal["items"]
+            bw = min(740, self.width - 60)
+            bh = min(540, self.height - 60)
+            box = self._draw_modal_frame(screen, bw, bh, self.C_CYAN)
+            self._draw_text(screen, self.f_title, "Enable / Disable Mods & Plugins (.disabled)", box.x + 20, box.y + 14, self.C_TEXT)
+            vr = pg.Rect(box.x + 20, box.y + 52, bw - 40, bh - 114)
+            self._draw_rect(screen, self.C_INPUT_BG, vr, radius=7)
+            self._draw_rect(screen, self.C_BORDER, vr, radius=7, border=1)
+            if not items:
+                self._draw_text(screen, self.f_body, "No .jar files found in mods/ or plugins/.", vr.x + 16, vr.y + 18, self.C_MUTED)
+            else:
+                row_h = 44
+                vis = max(1, (vr.h - 12) // row_h)
+                max_sc = max(0, len(items) - vis)
+                self.modal["scroll"] = max(0, min(self.modal["scroll"], max_sc))
+                self._scroll_zones.append((vr, lambda d, ms=max_sc: self.modal.__setitem__("scroll", max(0, min(ms, self.modal["scroll"] - d)))))
+                for i in range(self.modal["scroll"], min(len(items), self.modal["scroll"] + vis)):
+                    it = items[i]
+                    ry = vr.y + 6 + (i - self.modal["scroll"]) * row_h
+                    rr = pg.Rect(vr.x + 8, ry, vr.w - 16, row_h - 4)
+                    self._draw_rect(screen, self.C_CARD if it["enabled"] else (24, 26, 32), rr, radius=6)
+                    self._draw_text(
+                        screen,
+                        self.f_mono_b if it["enabled"] else self.f_mono,
+                        f"[{it['folder']}] {it['name']}",
+                        rr.x + 10,
+                        rr.y + 12,
+                        self.C_TEXT if it["enabled"] else self.C_DIM,
+                        max_px=rr.w - 125,
+                    )
+                    self._button(
+                        screen,
+                        pg.Rect(rr.right - 98, rr.y + 6, 88, 28),
+                        "ENABLED" if it["enabled"] else "DISABLED",
+                        lambda rp=it["rel_path"]: self._pg_flip_jar_toggle(rp),
+                        bg=self.C_CARD_ACTIVE if it["enabled"] else (52, 24, 28),
+                        fg=self.C_ACCENT if it["enabled"] else self.C_DANGER_HOVER,
+                        border_color=self.C_ACCENT if it["enabled"] else (110, 42, 46),
+                        font=self.f_mono_sm,
+                    )
+            self._button(screen, pg.Rect(box.right - 102, box.bottom - 48, 82, 34), "Close", self._close_modal)
+            return
+
+        if kind == "crash_analyzer":
+            an = self.modal["analysis"]
+            bw = min(840, self.width - 50)
+            bh = min(580, self.height - 50)
+            box = self._draw_modal_frame(screen, bw, bh, self.C_AMBER)
+            self._draw_text(screen, self.f_title, f"Crash Log Analyzer — {an['filename']}", box.x + 20, box.y + 14, self.C_TEXT, max_px=bw - 40)
+            self._draw_text(screen, self.f_mono_sm, f"Summary: {an['summary']}", box.x + 20, box.y + 42, self.C_DANGER_HOVER, max_px=bw - 40)
+            y_cur = box.y + 64
+            for diag in an.get("diagnoses") or []:
+                self._draw_text(screen, self.f_body, f"* {diag}", box.x + 20, y_cur, self.C_AMBER, max_px=bw - 40)
+                y_cur += 20
+            if an.get("suspects"):
+                self._draw_text(screen, self.f_mono_sm, "Suspected mods/plugins: " + ", ".join(an["suspects"]), box.x + 20, y_cur + 2, self.C_CYAN, max_px=bw - 40)
+                y_cur += 22
+            if self.modal.get("mclogs_url"):
+                self._draw_text(screen, self.f_mono_b, f"mclo.gs URL (copied): {self.modal['mclogs_url']}", box.x + 20, y_cur + 2, self.C_ACCENT, max_px=bw - 40)
+                y_cur += 22
+
+            vr = pg.Rect(box.x + 20, y_cur + 6, bw - 40, max(120, box.bottom - 64 - (y_cur + 6)))
+            self._draw_rect(screen, self.C_LOG_BG, vr, radius=7)
+            self._draw_rect(screen, self.C_BORDER, vr, radius=7, border=1)
+            ex_lines = an.get("excerpt", "").splitlines()
+            vis = max(1, (vr.h - 14) // 16)
+            max_sc = max(0, len(ex_lines) - vis)
+            self.modal["scroll"] = max(0, min(self.modal["scroll"], max_sc))
+            self._scroll_zones.append((vr, lambda d, ms=max_sc: self.modal.__setitem__("scroll", max(0, min(ms, self.modal["scroll"] - d)))))
+            ly = vr.y + 8
+            for ln in ex_lines[self.modal["scroll"] : self.modal["scroll"] + vis]:
+                self._draw_text(screen, self.f_mono_sm, ln, vr.x + 10, ly, self.C_MUTED, max_px=vr.w - 20)
+                ly += 16
+
+            self._button(
+                screen,
+                pg.Rect(box.x + 20, box.bottom - 48, 178, 34),
+                "Upload to mclo.gs",
+                self._pg_upload_crash_mclogs,
+                bg=self.C_ACCENT,
+                hover_bg=self.C_ACCENT_HOVER,
+                fg=(10, 20, 14),
+                border_color=None,
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+            )
+            if self.modal.get("mclogs_url"):
+                self._button(
+                    screen,
+                    pg.Rect(box.x + 206, box.bottom - 48, 134, 34),
+                    "Open mclo.gs",
+                    lambda u=self.modal["mclogs_url"]: webbrowser.open(u),
+                    font=self.f_small_b,
+                )
+            self._button(screen, pg.Rect(box.right - 102, box.bottom - 48, 82, 34), "Close", self._close_modal)
+            return
+
+        if kind == "ping_result":
+            res = self.modal["res"]
+            box = self._draw_modal_frame(screen, 540, 260, self.C_ACCENT if res["online"] else self.C_DANGER)
+            st_lbl = "ONLINE" if res["online"] else "OFFLINE"
+            self._draw_text(
+                screen,
+                self.f_title,
+                f"Server Ping: {res['host']}:{res['port']}  [{st_lbl}]",
+                box.x + 20,
+                box.y + 16,
+                self.C_ACCENT if res["online"] else self.C_DANGER_HOVER,
+                max_px=box.w - 40,
+            )
+            if res["online"]:
+                rows = [
+                    ("Version", res.get("version", "?")),
+                    ("Players", f"{res['players_online']} / {res['players_max']}"),
+                    ("Latency", f"{res['latency_ms']} ms"),
+                    ("MOTD", res.get("motd") or "(none)"),
+                ]
+                if res.get("sample_players"):
+                    rows.append(("Online", ", ".join(res["sample_players"][:8])))
+                ry = box.y + 58
+                for k, v in rows:
+                    self._draw_text(screen, self.f_mono_b, f"{k:<10}", box.x + 20, ry, self.C_CYAN)
+                    self._draw_text(screen, self.f_body, v, box.x + 115, ry, self.C_TEXT, max_px=box.w - 135)
+                    ry += 28
+            else:
+                self._draw_text(screen, self.f_body, f"Error: {res.get('error', 'No response')}", box.x + 20, box.y + 72, self.C_MUTED, max_px=box.w - 40)
+            self._button(screen, pg.Rect(box.right - 102, box.bottom - 48, 82, 34), "Close", self._close_modal)
+            return
+
         if kind == "help":
             box = self._draw_modal_frame(screen, 580, 410, self.C_CYAN)
             self._draw_text(screen, self.f_title, "Keyboard & TUI Shortcuts", box.x + 20, box.y + 16, self.C_TEXT)
@@ -17117,6 +20099,18 @@ class LauncherPygameGUI:
     # ---- Keyboard & TUI Navigation Routing ----
 
     def _get_focused_value(self) -> str:
+        if self.focused_input == "world_browse_query":
+            return self.world_browse_query
+        if self.focused_input == "srv_browse_query":
+            return self.srv_browse_query
+        if self.focused_input == "rcon_host":
+            return self.rcon_host
+        if self.focused_input == "rcon_pass":
+            return self.rcon_pass
+        if self.focused_input == "rcon_cmd":
+            return self.rcon_cmd
+        if self.focused_input == "log_filter":
+            return self.log_filter
         if self.focused_input == "search_query":
             return self.search_query
         if self.focused_input == "modpack_input":
@@ -17142,7 +20136,20 @@ class LauncherPygameGUI:
         return ""
 
     def _set_focused_value(self, new_val: str) -> None:
-        if self.focused_input == "search_query":
+        if self.focused_input == "world_browse_query":
+            self.world_browse_query = new_val
+        elif self.focused_input == "srv_browse_query":
+            self.srv_browse_query = new_val
+        elif self.focused_input == "rcon_host":
+            self.rcon_host = new_val
+        elif self.focused_input == "rcon_pass":
+            self.rcon_pass = new_val
+        elif self.focused_input == "rcon_cmd":
+            self.rcon_cmd = new_val
+        elif self.focused_input == "log_filter":
+            self.log_filter = new_val
+            self.log_file_scroll = 0
+        elif self.focused_input == "search_query":
             self.search_query = new_val
         elif self.focused_input == "modpack_input":
             self.modpack_input = new_val
@@ -17215,6 +20222,16 @@ class LauncherPygameGUI:
                 elif self.modal["kind"] == "skin_picker" and self.modal.get("mode") == "browse":
                     self.modal["browse_page"] = 1
                     self._pg_skin_browse_search()
+                return
+            if self.focused_input == "world_browse_query":
+                self.world_browse_page = 1
+                self._pg_world_browse_search()
+                return
+            if self.focused_input == "srv_browse_query":
+                self._pg_browse_servers()
+                return
+            if self.focused_input == "rcon_cmd":
+                self._pg_send_rcon()
                 return
             if self.focused_input == "search_query":
                 self.search_page = 1
@@ -17305,7 +20322,7 @@ class LauncherPygameGUI:
                         self.modal["scroll"] = max(0, self.modal["scroll"] - 2)
             return
 
-        if ctrl and self.tab == 5 and self.skins_subtab == "editor":
+        if ctrl and self.tab == 5 and self.skins_subtab in ("editor", "editor3d"):
             if event.key == pg.K_z:
                 self._skin_ed_undo_action()
                 return
@@ -17314,7 +20331,7 @@ class LauncherPygameGUI:
                 return
 
         ch = event.unicode or ""
-        if ch in ("1", "2", "3", "4", "5", "6"):
+        if ch in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
             self._switch_tab(int(ch) - 1)
             return
         if ch == ":":
@@ -17412,13 +20429,40 @@ class LauncherPygameGUI:
                     elif event.type == pg.MOUSEMOTION:
                         if self._active_drag is not None:
                             self._apply_panel_drag(event.pos)
+                        elif self._skin_3d_drag_mode == "orbit" and self.modal is None and self.tab == 5 and self.skins_subtab == "editor3d":
+                            dx = event.pos[0] - self._skin_3d_last_pos[0]
+                            dy = event.pos[1] - self._skin_3d_last_pos[1]
+                            self._skin_3d_last_pos = event.pos
+                            self.skin_3d_yaw += dx * 0.012
+                            self.skin_3d_pitch = max(-1.35, min(1.35, self.skin_3d_pitch + dy * 0.012))
+                        elif self._skin_3d_drag_mode == "paint" and self.modal is None and self.tab == 5 and self.skins_subtab == "editor3d":
+                            self._skin_3d_paint_at(event.pos, button=1, is_press=False)
                         elif self._skin_painting and self.modal is None and self.tab == 5 and self.skins_subtab == "editor":
                             self._skin_ed_paint_at(event.pos, button=1, is_press=False)
+                        elif self.modal is None and self.tab == 5 and self.skins_subtab == "editor3d":
+                            hit = self._skin_3d_hit_test(event.pos)
+                            self.skin_3d_hover_label = f"{hit[2]} ({hit[3]}) [{hit[0]},{hit[1]}]" if hit else "3D Model Ready"
                     elif event.type == pg.MOUSEBUTTONUP:
-                        if event.button == 1:
+                        if event.button in (1, 3):
                             self._active_drag = None
                             self._skin_painting = False
+                            self._skin_3d_drag_mode = None
                     elif event.type == pg.MOUSEBUTTONDOWN:
+                        if event.button == 3 and self.modal is None and self.tab == 5 and self.skins_subtab == "editor3d":
+                            if self._skin_3d_rect and self._skin_3d_rect.collidepoint(event.pos):
+                                self._skin_3d_drag_mode = "orbit"
+                                self._skin_3d_last_pos = event.pos
+                                continue
+                        if event.button == 1 and self.modal is None and self.tab == 5 and self.skins_subtab == "editor3d":
+                            if self._skin_3d_rect and self._skin_3d_rect.collidepoint(event.pos):
+                                if pg.key.get_mods() & pg.KMOD_SHIFT:
+                                    self._skin_3d_drag_mode = "orbit"
+                                    self._skin_3d_last_pos = event.pos
+                                else:
+                                    self._skin_3d_paint_at(event.pos, button=1, is_press=True)
+                                    self._skin_3d_drag_mode = "paint"
+                                self.focused_input = None
+                                continue
                         if event.button == 3 and self.modal is None and self.tab == 5 and self.skins_subtab == "editor":
                             if self._skin_ed_paint_at(event.pos, button=3, is_press=True):
                                 continue
@@ -17752,6 +20796,9 @@ class LauncherTkGUI:
         self._build_modpacks_tab()
         self._build_account_tab()
         self._build_skins_tab()
+        self._build_worlds_tab()
+        self._build_servers_tab()
+        self._build_logs_tab()
 
         # Resizable Activity Log + Interactive Server Console (bottom pane)
         self.log_frame = ttk.LabelFrame(self.paned, text="Activity Log & Server Console", padding=4)
@@ -17885,6 +20932,10 @@ class LauncherTkGUI:
         ttk.Button(bar, text="+ Install Spec", command=self._prompt_install_spec).pack(side="left", padx=2)
         ttk.Button(bar, text="Uninstall Selected", command=self._uninstall_selected).pack(side="left", padx=2)
         ttk.Button(bar, text="Refresh", command=self._refresh_installed_tree).pack(side="left", padx=2)
+        ttk.Button(bar, text="Check Updates", command=self._tk_check_updates).pack(side="left", padx=6)
+        ttk.Button(bar, text="Toggle .jar", command=self._tk_open_toggles).pack(side="left", padx=2)
+        ttk.Button(bar, text="Crash Log", command=self._tk_crash_analyzer).pack(side="left", padx=2)
+        ttk.Button(bar, text="Ping Server", command=self._tk_ping_server).pack(side="right", padx=2)
 
         cols = ("type", "title", "key", "ver", "files")
         self.inst_tree = ttk.Treeview(tab, columns=cols, show="headings")
@@ -17973,6 +21024,7 @@ class LauncherTkGUI:
             self.active_profile_name = sel[0]
             self._update_active_header()
             self._refresh_installed_tree()
+            self._refresh_worlds_tree()
 
     def _profile_dialog(self, edit: bool) -> None:
         tk, ttk = self.tk, self.ttk
@@ -18460,6 +21512,647 @@ class LauncherTkGUI:
             self._refresh_diag_box()
             self._set_status("Cleared ~/.mcmodscache.")
 
+
+    def _build_worlds_tab(self) -> None:
+        tk, ttk = self.tk, self.ttk
+        tab = ttk.Frame(self.notebook, padding=6)
+        self.notebook.add(tab, text="7. Worlds")
+
+        sub_nb = ttk.Notebook(tab)
+        sub_nb.pack(fill="both", expand=True)
+
+        # Sub-tab A: My Worlds
+        loc_tab = ttk.Frame(sub_nb, padding=8)
+        sub_nb.add(loc_tab, text="My Worlds")
+
+        b1 = ttk.Frame(loc_tab)
+        b1.pack(fill="x", pady=(0, 6))
+        ttk.Button(b1, text="+ Import .zip", command=self._tk_world_import_zip).pack(side="left", padx=2)
+        ttk.Button(b1, text="+ Install URL/Spec", command=self._tk_world_install_url).pack(side="left", padx=2)
+        ttk.Button(b1, text="Play / Set Active", command=self._tk_world_play_or_activate).pack(side="left", padx=6)
+        ttk.Button(b1, text="Backup", command=self._tk_world_backup).pack(side="left", padx=2)
+        ttk.Button(b1, text="Duplicate", command=self._tk_world_duplicate).pack(side="left", padx=2)
+        ttk.Button(b1, text="Delete", command=self._tk_world_delete).pack(side="left", padx=2)
+        ttk.Button(b1, text="Open Folder", command=self._tk_world_open_folder).pack(side="right", padx=2)
+        ttk.Button(b1, text="Refresh", command=self._refresh_worlds_tree).pack(side="right", padx=2)
+
+        cols = ("folder", "name", "mc", "mode", "size", "seed", "last", "active")
+        self.world_tree = ttk.Treeview(loc_tab, columns=cols, show="headings")
+        for c, txt, w in (
+            ("folder", "Folder", 150),
+            ("name", "Level Name", 170),
+            ("mc", "MC Ver", 75),
+            ("mode", "Mode", 85),
+            ("size", "Size", 75),
+            ("seed", "Seed", 145),
+            ("last", "Last Played", 95),
+            ("active", "Status", 70),
+        ):
+            self.world_tree.heading(c, text=txt)
+            self.world_tree.column(c, width=w)
+        self.world_tree.pack(fill="both", expand=True)
+        self.world_tree.bind("<Double-1>", lambda _e: self._tk_world_play_or_activate())
+        self.tk_local_worlds: list[dict] = []
+        self._refresh_worlds_tree()
+
+        # Sub-tab B: Browse Online Worlds
+        br_tab = ttk.Frame(sub_nb, padding=8)
+        sub_nb.add(br_tab, text="Browse Online Worlds")
+
+        r1 = ttk.Frame(br_tab)
+        r1.pack(fill="x", pady=(0, 6))
+        self.tk_wq = tk.StringVar()
+        self.tk_wsrc = tk.StringVar(value="all")
+        self.tk_wcat = tk.StringVar(value="all")
+        self.tk_wpage = 1
+        self.tk_world_browse_items: list[dict] = []
+
+        qe = ttk.Entry(r1, textvariable=self.tk_wq)
+        qe.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        qe.bind("<Return>", lambda _e: self._tk_world_browse(1))
+        ttk.Label(r1, text="Src:").pack(side="left")
+        ttk.Combobox(r1, textvariable=self.tk_wsrc, values=WORLD_SOURCES, width=11, state="readonly").pack(side="left", padx=(2, 6))
+        ttk.Label(r1, text="Cat:").pack(side="left")
+        ttk.Combobox(r1, textvariable=self.tk_wcat, values=WORLD_CATEGORIES, width=10, state="readonly").pack(side="left", padx=(2, 6))
+        ttk.Button(r1, text="Search", command=lambda: self._tk_world_browse(1)).pack(side="left", padx=2)
+        ttk.Button(r1, text="<", width=3, command=lambda: self._tk_world_browse(max(1, self.tk_wpage - 1))).pack(side="left", padx=2)
+        ttk.Button(r1, text=">", width=3, command=lambda: self._tk_world_browse(self.tk_wpage + 1)).pack(side="left", padx=2)
+
+        r2 = ttk.Frame(br_tab)
+        r2.pack(fill="x", pady=(0, 6))
+        ttk.Button(r2, text="Install Selected World", command=self._tk_world_install_selected).pack(side="left", padx=2)
+        ttk.Button(r2, text="Open Map Page", command=self._tk_world_open_page).pack(side="left", padx=4)
+
+        bcols = ("src", "cat", "title", "author", "dl", "spec")
+        self.world_browse_tree = ttk.Treeview(br_tab, columns=bcols, show="headings")
+        for c, txt, w in (
+            ("src", "Source", 95),
+            ("cat", "Category", 95),
+            ("title", "World Title", 270),
+            ("author", "Author", 120),
+            ("dl", "DL/★", 75),
+            ("spec", "Spec", 200),
+        ):
+            self.world_browse_tree.heading(c, text=txt)
+            self.world_browse_tree.column(c, width=w)
+        self.world_browse_tree.pack(fill="both", expand=True)
+
+    def _refresh_worlds_tree(self) -> None:
+        if not hasattr(self, "world_tree"):
+            return
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        try:
+            self.tk_local_worlds = list_local_worlds(self._active_instance_dir(), is_server=is_srv)
+        except Exception:
+            self.tk_local_worlds = []
+        for row in self.world_tree.get_children():
+            self.world_tree.delete(row)
+        for idx, w in enumerate(self.tk_local_worlds):
+            self.world_tree.insert(
+                "",
+                "end",
+                iid=str(idx),
+                values=(
+                    w["folder"],
+                    w["level_name"],
+                    w["mc_version"],
+                    w["game_mode"],
+                    w["size_str"],
+                    w["seed"],
+                    w["last_played_str"],
+                    "ACTIVE" if w.get("active") else "",
+                ),
+            )
+
+    def _tk_selected_world(self) -> dict | None:
+        sel = self.world_tree.selection()
+        if not sel:
+            return None
+        return self.tk_local_worlds[int(sel[0])]
+
+    def _tk_world_install_spec(self, spec: str, world_name: str | None = None) -> None:
+        prof = self._active_profile()
+        inst_dir = self._active_instance_dir()
+        is_srv = bool(prof.get("server")) if prof else False
+        mc_v = prof.get("mc_version") if prof else None
+        self.runner.start(
+            "Install World",
+            lambda: install_world_spec(
+                spec,
+                inst_dir,
+                is_server=is_srv,
+                mc_version=mc_v,
+                world_name=world_name,
+                mods_cache_dir=self.mods_cache_dir,
+                cf_api_key=self.cf_api_key,
+            ),
+            lambda m, e: (
+                self._refresh_worlds_tree(),
+                self._set_status(f"World install failed: {e}" if e else f"Installed world '{m.get('level_name', '?')}'!"),
+            ),
+        )
+
+    def _tk_world_import_zip(self) -> None:
+        f = self.filedialog.askopenfilename(title="Select World ZIP", filetypes=[("ZIP Archives", "*.zip"), ("All Files", "*.*")])
+        if f:
+            self._tk_world_install_spec(f)
+
+    def _tk_world_install_url(self) -> None:
+        spec = self.simpledialog.askstring("Install World", "Enter world spec (curseforge:ID, mcmaps:..., github:owner/repo) or .zip URL:")
+        if spec:
+            self._tk_world_install_spec(spec)
+
+    def _tk_world_play_or_activate(self) -> None:
+        w = self._tk_selected_world()
+        prof = self._active_profile()
+        if not w or not prof:
+            return
+        inst_dir = self._active_instance_dir()
+        if prof.get("server"):
+            try:
+                set_active_server_world(inst_dir, w["folder"])
+                self._refresh_worlds_tree()
+                self._set_status(f"Set active server world to '{w['folder']}'.")
+            except Exception as exc:
+                self._set_status(f"Error: {exc}")
+            return
+
+        folder = w["folder"]
+        def _task():
+            if prof.get("offline"):
+                off = str(prof["offline"])
+                auth = {"username": off, "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{off}").hex, "access_token": "0", "user_type": "legacy"}
+            else:
+                auth = authenticate(self.meta_dir, client_id=DEFAULT_MS_CLIENT_ID)
+            return build_and_launch_client(
+                meta_dir=self.meta_dir,
+                profile_dir=inst_dir,
+                loader=prof.get("loader") or DEFAULT_CLIENT_LOADER,
+                mc_version=prof.get("mc_version") or DEFAULT_MC_VERSION,
+                loader_version=prof.get("loader_version"),
+                custom_path=prof.get("custom_path"),
+                custom_main_class=None,
+                java_path=prof.get("java_path"),
+                username=auth["username"],
+                player_uuid=auth["uuid"],
+                access_token=auth["access_token"],
+                user_type=auth.get("user_type", "msa"),
+                min_memory=prof.get("min_mem") or MIN_MEMORY,
+                max_memory=prof.get("max_mem") or MAX_MEMORY,
+                extra_jvm_args=[],
+                extra_game_args=["--quickPlaySingleplayer", folder],
+                process_callback=self.runner.register_process,
+                cancel_event=self.runner.cancel_event,
+                stream_output=True,
+            )
+
+        self.runner.start(f"Play World {folder}", _task, lambda c, e: self._set_status(f"Launch failed: {e}" if e else f"Exited ({c})."))
+
+    def _tk_world_backup(self) -> None:
+        w = self._tk_selected_world()
+        if not w:
+            return
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        self.runner.start(
+            f"Backup {w['folder']}",
+            lambda: backup_local_world(self._active_instance_dir(), w["folder"], is_server=is_srv),
+            lambda p, e: self._set_status(f"Backup failed: {e}" if e else f"Backed up -> {Path(p).name}"),
+        )
+
+    def _tk_world_duplicate(self) -> None:
+        w = self._tk_selected_world()
+        if not w:
+            return
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        try:
+            dest = duplicate_local_world(self._active_instance_dir(), w["folder"], is_server=is_srv)
+            self._refresh_worlds_tree()
+            self._set_status(f"Duplicated -> '{dest.name}'.")
+        except Exception as exc:
+            self._set_status(f"Duplicate failed: {exc}")
+
+    def _tk_world_delete(self) -> None:
+        w = self._tk_selected_world()
+        if not w:
+            return
+        if not self.messagebox.askyesno("Delete World", f"Permanently delete world '{w['level_name']}' ({w['size_str']})?"):
+            return
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        try:
+            delete_local_world(self._active_instance_dir(), w["folder"], is_server=is_srv)
+            self._refresh_worlds_tree()
+            self._set_status(f"Deleted '{w['folder']}'.")
+        except Exception as exc:
+            self._set_status(f"Delete failed: {exc}")
+
+    def _tk_world_open_folder(self) -> None:
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        _open_folder_in_os(_worlds_root_for(self._active_instance_dir(), is_server=is_srv))
+
+    def _tk_world_browse(self, page: int = 1) -> None:
+        self.tk_wpage = max(1, int(page))
+        q, src, cat = self.tk_wq.get().strip(), self.tk_wsrc.get(), self.tk_wcat.get()
+        prof = self._active_profile()
+        mc_v = prof.get("mc_version") if prof else None
+
+        def _done(res, err) -> None:
+            if err:
+                self._set_status(f"World search error: {err}")
+                return
+            items, warns = res
+            self.tk_world_browse_items = items
+            for row in self.world_browse_tree.get_children():
+                self.world_browse_tree.delete(row)
+            for idx, it in enumerate(items):
+                dl = format_compact_count(it.get("downloads")) if it.get("downloads") else "-"
+                self.world_browse_tree.insert("", "end", iid=str(idx), values=(it["source"], it["category"], it["title"], it["author"], dl, it["install_spec"]))
+            for w in warns:
+                self._append_log(f"[WORLD-BROWSE WARN] {w}")
+            self._set_status(f"Found {len(items)} online world(s) (Page {self.tk_wpage}).")
+
+        self.runner.start(
+            "Browse Worlds",
+            lambda: search_online_worlds(query=q, source=src, category=cat, mc_version=mc_v, page=self.tk_wpage, limit=25, cf_api_key=self.cf_api_key),
+            _done,
+        )
+
+    def _tk_world_install_selected(self) -> None:
+        sel = self.world_browse_tree.selection()
+        if not sel:
+            return
+        it = self.tk_world_browse_items[int(sel[0])]
+        self._tk_world_install_spec(it["install_spec"], it.get("title"))
+
+    def _tk_world_open_page(self) -> None:
+        sel = self.world_browse_tree.selection()
+        if not sel:
+            return
+        it = self.tk_world_browse_items[int(sel[0])]
+        if it.get("page_url"):
+            webbrowser.open(it["page_url"])
+
+
+    def _tk_check_updates(self) -> None:
+        prof = self._active_profile()
+        inst_dir = self._active_instance_dir()
+        is_srv = bool(prof.get("server")) if prof else False
+        mc_v = prof.get("mc_version") if prof else None
+        ld = prof.get("loader") if prof else None
+
+        def _done(res, err) -> None:
+            if err or not res:
+                self._set_status(f"Update check failed: {err}")
+                return
+            updates = res.get("updates") or []
+            if not updates:
+                self.messagebox.showinfo(
+                    "Mod/Plugin Updater",
+                    f"Checked {res['checked']} JAR(s).\nAll matched mods/plugins are up to date!",
+                )
+                return
+            preview = "\n".join(f"- {u['old_name']} -> {u['new_name']}" for u in updates[:12])
+            if len(updates) > 12:
+                preview += f"\n... and {len(updates) - 12} more."
+            if self.messagebox.askyesno(
+                "Mod/Plugin Updates Available",
+                f"Found {len(updates)} update(s) (out of {res['checked']} JARs):\n\n{preview}\n\nApply all updates now?",
+            ):
+                self.runner.start(
+                    f"Update {len(updates)} JAR(s)",
+                    lambda: apply_mod_updates(updates, mods_cache_dir=self.mods_cache_dir),
+                    lambda r, e: (
+                        self._refresh_installed_tree(),
+                        self._set_status(f"Update failed: {e}" if e else f"Updated {r[0]} mod/plugin(s)!"),
+                    ),
+                )
+
+        if self.runner.start("Check Updates", lambda: check_mod_updates(inst_dir, mc_v, ld, is_srv), _done):
+            self._set_status("Checking Modrinth for mod/plugin updates...")
+
+    def _tk_open_toggles(self) -> None:
+        tk, ttk = self.tk, self.ttk
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        ld = prof.get("loader") if prof else None
+        inst_dir = self._active_instance_dir()
+
+        win = tk.Toplevel(self.root)
+        win.title("Enable / Disable Mods & Plugins (.disabled)")
+        win.geometry("620x420")
+        tree = ttk.Treeview(win, columns=("folder", "name", "status", "size"), show="headings")
+        for c, t, w in (("folder", "Folder", 80), ("name", "File", 320), ("status", "Status", 90), ("size", "Size", 80)):
+            tree.heading(c, text=t)
+            tree.column(c, width=w)
+        tree.pack(fill="both", expand=True, padx=8, pady=8)
+
+        def _reload() -> None:
+            for r in tree.get_children():
+                tree.delete(r)
+            for it in list_toggleable_jars(inst_dir, is_server=is_srv, loader=ld):
+                tree.insert("", "end", iid=it["rel_path"], values=(it["folder"], it["name"], "ENABLED" if it["enabled"] else "DISABLED", it["size_str"]))
+
+        def _flip(_e=None) -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            toggle_jar_enabled(inst_dir, sel[0])
+            _reload()
+
+        tree.bind("<Double-1>", _flip)
+        bar = ttk.Frame(win, padding=(8, 0, 8, 8))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Toggle Selected (Double-Click)", command=_flip).pack(side="left")
+        ttk.Button(bar, text="Close", command=win.destroy).pack(side="right")
+        _reload()
+
+    def _tk_crash_analyzer(self) -> None:
+        try:
+            an = analyze_latest_crash(self._active_instance_dir())
+        except Exception as exc:
+            self.messagebox.showinfo("Crash Log Analyzer", str(exc))
+            return
+        tk, ttk = self.tk, self.ttk
+        win = tk.Toplevel(self.root)
+        win.title(f"Crash Log Analyzer — {an['filename']}")
+        win.geometry("760x520")
+        top = ttk.Frame(win, padding=8)
+        top.pack(fill="x")
+        ttk.Label(top, text=f"Summary: {an['summary']}", font=("", 10, "bold"), wraplength=720).pack(anchor="w")
+        for d in an["diagnoses"]:
+            ttk.Label(top, text=f"• {d}", wraplength=720).pack(anchor="w")
+        if an["suspects"]:
+            ttk.Label(top, text="Suspected: " + ", ".join(an["suspects"])).pack(anchor="w")
+
+        txt = tk.Text(win, wrap="word")
+        txt.pack(fill="both", expand=True, padx=8, pady=4)
+        txt.insert("1.0", an["excerpt"])
+        txt.configure(state="disabled")
+
+        bar = ttk.Frame(win, padding=8)
+        bar.pack(fill="x")
+
+        def _up() -> None:
+            def _done(url, err) -> None:
+                if err:
+                    self.messagebox.showerror("mclo.gs Error", str(err), parent=win)
+                else:
+                    _set_clipboard_text(url)
+                    if self.messagebox.askyesno("Uploaded to mclo.gs", f"Uploaded & copied to clipboard:\n{url}\n\nOpen in browser?", parent=win):
+                        webbrowser.open(url)
+            self.runner.start("Upload mclo.gs", lambda: upload_log_to_mclogs(an["raw_text"]), _done)
+
+        ttk.Button(bar, text="Upload to mclo.gs", command=_up).pack(side="left")
+        ttk.Button(bar, text="Close", command=win.destroy).pack(side="right")
+
+    def _tk_ping_server(self) -> None:
+        addr = self.simpledialog.askstring("Ping Minecraft Server", "Enter server address (host or host:port):", initialvalue="127.0.0.1:25565")
+        if not addr:
+            return
+        def _done(res, err) -> None:
+            if err:
+                self.messagebox.showerror("Ping Error", str(err))
+                return
+            if res["online"]:
+                msg = (
+                    f"Status  : ONLINE\n"
+                    f"Address : {res['host']}:{res['port']}\n"
+                    f"Version : {res['version']}\n"
+                    f"Players : {res['players_online']} / {res['players_max']}\n"
+                    f"Latency : {res['latency_ms']} ms\n"
+                    f"MOTD    : {res['motd']}"
+                )
+            else:
+                msg = f"Status  : OFFLINE\nAddress : {res['host']}:{res['port']}\nError   : {res['error']}"
+            self.messagebox.showinfo("Server Ping Result", msg)
+        self.runner.start(f"Ping {addr}", lambda: ping_minecraft_server(addr), _done)
+
+
+    def _build_servers_tab(self) -> None:
+        tk, ttk = self.tk, self.ttk
+        tab = ttk.Frame(self.notebook, padding=6)
+        self.notebook.add(tab, text="8. Servers & RCON")
+        sub_nb = ttk.Notebook(tab)
+        sub_nb.pack(fill="both", expand=True)
+
+        # My Servers
+        fav = ttk.Frame(sub_nb, padding=8)
+        sub_nb.add(fav, text="My Servers")
+        b1 = ttk.Frame(fav)
+        b1.pack(fill="x", pady=(0, 6))
+        ttk.Button(b1, text="+ Add Server", command=self._tk_srv_add).pack(side="left", padx=2)
+        ttk.Button(b1, text="Ping Selected", command=self._tk_srv_ping_sel).pack(side="left", padx=2)
+        ttk.Button(b1, text="Join Selected", command=self._tk_srv_join_sel).pack(side="left", padx=4)
+        ttk.Button(b1, text="Delete", command=self._tk_srv_del).pack(side="right", padx=2)
+        self.tk_srv_tree = ttk.Treeview(fav, columns=("name", "addr", "status", "players", "ping", "ver"), show="headings")
+        for c, t, w in (("name", "Name", 180), ("addr", "Address", 180), ("status", "Status", 80), ("players", "Players", 90), ("ping", "Ping", 70), ("ver", "Version", 130)):
+            self.tk_srv_tree.heading(c, text=t)
+            self.tk_srv_tree.column(c, width=w)
+        self.tk_srv_tree.pack(fill="both", expand=True)
+        self._tk_refresh_servers()
+
+        # Browse Online Servers
+        br = ttk.Frame(sub_nb, padding=8)
+        sub_nb.add(br, text="Browse Online")
+        r1 = ttk.Frame(br)
+        r1.pack(fill="x", pady=(0, 6))
+        self.tk_srv_q = tk.StringVar()
+        self.tk_srv_cat = tk.StringVar(value="all")
+        ttk.Entry(r1, textvariable=self.tk_srv_q).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Combobox(r1, textvariable=self.tk_srv_cat, values=SERVER_BROWSER_CATEGORIES, width=12, state="readonly").pack(side="left", padx=(0, 6))
+        ttk.Button(r1, text="Search", command=self._tk_srv_browse).pack(side="left", padx=2)
+        ttk.Button(r1, text="+ Save Favorite", command=self._tk_srv_save_browsed).pack(side="left", padx=4)
+        self.tk_srv_br_tree = ttk.Treeview(br, columns=("name", "addr", "cat", "desc"), show="headings")
+        for c, t, w in (("name", "Name", 180), ("addr", "Address", 180), ("cat", "Category", 95), ("desc", "Description", 320)):
+            self.tk_srv_br_tree.heading(c, text=t)
+            self.tk_srv_br_tree.column(c, width=w)
+        self.tk_srv_br_tree.pack(fill="both", expand=True)
+        self.tk_srv_br_items: list[dict] = []
+
+        # RCON Console
+        rc = ttk.Frame(sub_nb, padding=8)
+        sub_nb.add(rc, text="RCON Console")
+        rt = ttk.Frame(rc)
+        rt.pack(fill="x", pady=(0, 6))
+        self.tk_rcon_host = tk.StringVar(value="127.0.0.1:25575")
+        self.tk_rcon_pass = tk.StringVar()
+        self.tk_rcon_cmd = tk.StringVar()
+        ttk.Label(rt, text="Host:Port:").pack(side="left")
+        ttk.Entry(rt, textvariable=self.tk_rcon_host, width=20).pack(side="left", padx=(4, 8))
+        ttk.Label(rt, text="Password:").pack(side="left")
+        ttk.Entry(rt, textvariable=self.tk_rcon_pass, show="*", width=18).pack(side="left", padx=(4, 8))
+        self.tk_rcon_out = tk.Text(rc, height=12, bg="#101218", fg="#e2e8f0", state="disabled", wrap="word")
+        self.tk_rcon_out.pack(fill="both", expand=True, pady=(0, 6))
+        rb = ttk.Frame(rc)
+        rb.pack(fill="x")
+        ent = ttk.Entry(rb, textvariable=self.tk_rcon_cmd)
+        ent.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ent.bind("<Return>", lambda _e: self._tk_rcon_send())
+        ttk.Button(rb, text="Send RCON", command=self._tk_rcon_send).pack(side="left")
+
+    def _tk_refresh_servers(self) -> None:
+        if not hasattr(self, "tk_srv_tree"):
+            return
+        for r in self.tk_srv_tree.get_children():
+            self.tk_srv_tree.delete(r)
+        for s in load_favorite_servers(self.meta_dir):
+            self.tk_srv_tree.insert("", "end", iid=s["id"], values=(s["name"], s["address"], "-", "-", "-", "-"))
+
+    def _tk_srv_add(self) -> None:
+        addr = self.simpledialog.askstring("Add Favorite Server", "Server address (e.g. mc.hypixel.net):")
+        if not addr:
+            return
+        nm = self.simpledialog.askstring("Server Name", "Display name:", initialvalue=addr) or addr
+        add_favorite_server(self.meta_dir, nm, addr)
+        self._tk_refresh_servers()
+
+    def _tk_srv_del(self) -> None:
+        sel = self.tk_srv_tree.selection()
+        if sel:
+            delete_favorite_server(self.meta_dir, sel[0])
+            self._tk_refresh_servers()
+
+    def _tk_srv_ping_sel(self) -> None:
+        sel = self.tk_srv_tree.selection()
+        if not sel:
+            return
+        vals = self.tk_srv_tree.item(sel[0], "values")
+        addr = vals[1]
+        def _done(r, e):
+            if not e and r:
+                self.tk_srv_tree.item(
+                    sel[0],
+                    values=(
+                        vals[0],
+                        addr,
+                        "ONLINE" if r["online"] else "OFFLINE",
+                        f"{r['players_online']}/{r['players_max']}" if r["online"] else "-",
+                        f"{r['latency_ms']}ms" if r["online"] else "-",
+                        r.get("version") or "-",
+                    ),
+                )
+        self.runner.start(f"Ping {addr}", lambda: ping_minecraft_server(addr), _done)
+
+    def _tk_srv_join_sel(self) -> None:
+        sel = self.tk_srv_tree.selection()
+        prof = self._active_profile()
+        if not sel or not prof or prof.get("server"):
+            self._set_status("Select a client profile and a server first.")
+            return
+        addr = self.tk_srv_tree.item(sel[0], "values")[1]
+        inst_dir = self._active_instance_dir()
+        def _task():
+            auth = (
+                {"username": str(prof["offline"]), "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{prof['offline']}").hex, "access_token": "0", "user_type": "legacy"}
+                if prof.get("offline")
+                else authenticate(self.meta_dir, client_id=DEFAULT_MS_CLIENT_ID)
+            )
+            return build_and_launch_client(
+                meta_dir=self.meta_dir, profile_dir=inst_dir,
+                loader=prof.get("loader") or DEFAULT_CLIENT_LOADER,
+                mc_version=prof.get("mc_version") or DEFAULT_MC_VERSION,
+                loader_version=prof.get("loader_version"), custom_path=prof.get("custom_path"),
+                custom_main_class=None, java_path=prof.get("java_path"),
+                username=auth["username"], player_uuid=auth["uuid"],
+                access_token=auth["access_token"], user_type=auth.get("user_type", "msa"),
+                min_memory=prof.get("min_mem") or MIN_MEMORY, max_memory=prof.get("max_mem") or MAX_MEMORY,
+                extra_jvm_args=[], extra_game_args=["--quickPlayMultiplayer", addr],
+                process_callback=self.runner.register_process, cancel_event=self.runner.cancel_event, stream_output=True,
+            )
+        self.runner.start(f"Join {addr}", _task)
+
+    def _tk_srv_browse(self) -> None:
+        q, cat = self.tk_srv_q.get().strip(), self.tk_srv_cat.get()
+        def _done(res, e):
+            if e:
+                return
+            items, _w = res
+            self.tk_srv_br_items = items
+            for r in self.tk_srv_br_tree.get_children():
+                self.tk_srv_br_tree.delete(r)
+            for i, it in enumerate(items):
+                self.tk_srv_br_tree.insert("", "end", iid=str(i), values=(it["name"], it["address"], it["category"], it["description"]))
+        self.runner.start("Browse Servers", lambda: browse_online_servers(q, cat), _done)
+
+    def _tk_srv_save_browsed(self) -> None:
+        sel = self.tk_srv_br_tree.selection()
+        if sel:
+            it = self.tk_srv_br_items[int(sel[0])]
+            add_favorite_server(self.meta_dir, it["name"], it["address"])
+            self._tk_refresh_servers()
+            self._set_status(f"Saved {it['name']} to My Servers.")
+
+    def _tk_rcon_send(self) -> None:
+        cmd = self.tk_rcon_cmd.get().strip()
+        if not cmd:
+            return
+        self.tk_rcon_cmd.set("")
+        def _append(txt: str) -> None:
+            self.tk_rcon_out.configure(state="normal")
+            self.tk_rcon_out.insert("end", txt + "\n")
+            self.tk_rcon_out.see("end")
+            self.tk_rcon_out.configure(state="disabled")
+        _append(f"rcon> {cmd}")
+        self.runner.start(
+            f"RCON {cmd}",
+            lambda: send_rcon_command(self.tk_rcon_host.get(), 25575, self.tk_rcon_pass.get(), cmd),
+            lambda r, e: _append(f"[ERROR] {e}" if e else str(r)),
+        )
+
+    def _build_logs_tab(self) -> None:
+        tk, ttk = self.tk, self.ttk
+        tab = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(tab, text="9. Logs")
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", pady=(0, 6))
+        ttk.Button(bar, text="Refresh", command=self._tk_refresh_logs).pack(side="left", padx=2)
+        ttk.Button(bar, text="Diagnose Crash", command=self._tk_crash_analyzer).pack(side="left", padx=4)
+        ttk.Button(bar, text="Upload Selected to mclo.gs", command=self._tk_upload_sel_log).pack(side="left", padx=4)
+
+        pw = ttk.PanedWindow(tab, orient="horizontal")
+        pw.pack(fill="both", expand=True)
+        self.tk_logs_list = tk.Listbox(pw, width=28)
+        self.tk_logs_text = tk.Text(pw, bg="#101218", fg="#d8e0ec", state="disabled", wrap="word")
+        pw.add(self.tk_logs_list, weight=1)
+        pw.add(self.tk_logs_text, weight=3)
+        self.tk_logs_list.bind("<<ListboxSelect>>", self._tk_on_log_select)
+        self.tk_log_files: list[dict] = []
+        self._tk_refresh_logs()
+
+    def _tk_refresh_logs(self) -> None:
+        if not hasattr(self, "tk_logs_list"):
+            return
+        self.tk_log_files = list_instance_log_files(self._active_instance_dir())
+        self.tk_logs_list.delete(0, "end")
+        for f in self.tk_log_files:
+            self.tk_logs_list.insert("end", f"{f['name']} ({f['size_str']})")
+
+    def _tk_on_log_select(self, _ev=None) -> None:
+        sel = self.tk_logs_list.curselection()
+        if not sel:
+            return
+        lines = read_log_file_tail(self.tk_log_files[sel[0]]["path"], 500)
+        self.tk_logs_text.configure(state="normal")
+        self.tk_logs_text.delete("1.0", "end")
+        self.tk_logs_text.insert("1.0", "\n".join(lines))
+        self.tk_logs_text.see("end")
+        self.tk_logs_text.configure(state="disabled")
+
+    def _tk_upload_sel_log(self) -> None:
+        sel = self.tk_logs_list.curselection()
+        if not sel:
+            return
+        raw = Path(self.tk_log_files[sel[0]]["path"]).read_text(encoding="utf-8", errors="replace")
+        self.runner.start(
+            "Upload mclo.gs",
+            lambda: upload_log_to_mclogs(raw),
+            lambda u, e: self._set_status(f"Upload failed: {e}" if e else f"Uploaded: {u}") if e else (_set_clipboard_text(u), webbrowser.open(u), self._set_status(f"Uploaded & opened {u}")),
+        )
+
     def _refresh_diag_box(self) -> None:
         rows = _build_diagnostics_list(self.meta_dir, self.mods_cache_dir)
         self.diag_text.configure(state="normal")
@@ -18559,6 +22252,11 @@ class LauncherTkGUI:
         ed_tab = ttk.Frame(sub_nb, padding=8)
         sub_nb.add(ed_tab, text="Skin Editor")
         self._build_tk_skin_editor(ed_tab)
+
+        # Sub-tab D: 3D Model Editor
+        ed3d_tab = ttk.Frame(sub_nb, padding=8)
+        sub_nb.add(ed3d_tab, text="3D Editor")
+        self._build_tk_3d_skin_editor(ed3d_tab)
 
 
     def _tk_skin_browse(self, page: int = 1) -> None:
@@ -18811,6 +22509,225 @@ class LauncherTkGUI:
             )
         except Exception as exc:
             self.messagebox.showerror("Skin Editor Error", str(exc))
+    def _build_tk_3d_skin_editor(self, parent) -> None:
+        tk, ttk = self.tk, self.ttk
+        self.tk_3d_yaw = -0.42
+        self.tk_3d_pitch = 0.16
+        self.tk_3d_zoom = 1.0
+        self.tk_3d_overlay = tk.BooleanVar(value=True)
+        self.tk_3d_last = (0, 0)
+        self.tk_3d_drag = None
+
+        top = ttk.Frame(parent)
+        top.pack(fill="x", pady=(0, 6))
+        ttk.Button(top, text="Front", command=lambda: (setattr(self, "tk_3d_yaw", -0.42), setattr(self, "tk_3d_pitch", 0.16), self._tk_3d_redraw())).pack(side="left", padx=2)
+        ttk.Button(top, text="Back", command=lambda: (setattr(self, "tk_3d_yaw", 2.72), setattr(self, "tk_3d_pitch", 0.16), self._tk_3d_redraw())).pack(side="left", padx=2)
+        ttk.Button(top, text="Reset", command=lambda: (setattr(self, "tk_3d_yaw", -0.42), setattr(self, "tk_3d_pitch", 0.16), setattr(self, "tk_3d_zoom", 1.0), self._tk_3d_redraw())).pack(side="left", padx=2)
+        ttk.Checkbutton(top, text="Overlays", variable=self.tk_3d_overlay, command=self._tk_3d_redraw).pack(side="left", padx=8)
+        self.tk_3d_status = tk.StringVar(value="Left-drag: Paint 3D | Right-drag: Orbit")
+        ttk.Label(top, textvariable=self.tk_3d_status).pack(side="left", padx=8)
+        ttk.Button(top, text="Save & Apply Mojang", command=lambda: self._tk_ed_save(True)).pack(side="right", padx=2)
+        ttk.Button(top, text="Save to Library", command=lambda: self._tk_ed_save(False)).pack(side="right", padx=2)
+
+        self.tk_3d_canvas = tk.Canvas(parent, width=460, height=340, bg="#14171f", highlightthickness=1, highlightbackground="#464e60")
+        self.tk_3d_canvas.pack(fill="both", expand=True)
+        self.tk_3d_canvas.bind("<Button-1>", self._tk_3d_press)
+        self.tk_3d_canvas.bind("<B1-Motion>", self._tk_3d_motion)
+        self.tk_3d_canvas.bind("<Button-3>", self._tk_3d_rpress)
+        self.tk_3d_canvas.bind("<B3-Motion>", self._tk_3d_rmotion)
+        self.tk_3d_canvas.bind("<ButtonRelease-1>", lambda _e: setattr(self, "tk_3d_drag", None))
+        self.tk_3d_canvas.bind("<ButtonRelease-3>", lambda _e: setattr(self, "tk_3d_drag", None))
+        self.tk_3d_canvas.bind("<Configure>", lambda _e: self._tk_3d_redraw())
+        self.root.after(120, self._tk_3d_redraw)
+
+    def _tk_3d_rot(self, px: float, py: float, pz: float) -> tuple[float, float, float]:
+        import math
+        cy, sy = math.cos(self.tk_3d_yaw), math.sin(self.tk_3d_yaw)
+        cx, sx = math.cos(self.tk_3d_pitch), math.sin(self.tk_3d_pitch)
+        xr = px * cy - pz * sy
+        zr = px * sy + pz * cy
+        yr = py * cx + zr * sx
+        zf = -py * sx + zr * cx
+        return xr, yr, zf
+
+    def _tk_3d_boxes(self) -> list[dict]:
+        arm_w = 3 if self.tk_ed_variant.get() == "slim" else 4
+        specs = [
+            ("Head", -4, -16, -4, 4, -8, 4, 0, 0, 8, 8, 8, 0.0),
+            ("Torso", -4, -8, -2, 4, 4, 2, 16, 16, 8, 12, 4, 0.0),
+            ("R.Arm", -4 - arm_w, -8, -2, -4, 4, 2, 40, 16, arm_w, 12, 4, 0.0),
+            ("L.Arm", 4, -8, -2, 4 + arm_w, 4, 2, 32, 48, arm_w, 12, 4, 0.0),
+            ("R.Leg", -4, 4, -2, 0, 16, 2, 0, 16, 4, 12, 4, 0.0),
+            ("L.Leg", 0, 4, -2, 4, 16, 2, 16, 48, 4, 12, 4, 0.0),
+        ]
+        if self.tk_3d_overlay.get():
+            specs.extend([
+                ("Hat", -4, -16, -4, 4, -8, 4, 32, 0, 8, 8, 8, 0.5),
+                ("Jacket", -4, -8, -2, 4, 4, 2, 16, 32, 8, 12, 4, 0.35),
+                ("R.Sleeve", -4 - arm_w, -8, -2, -4, 4, 2, 40, 32, arm_w, 12, 4, 0.35),
+                ("L.Sleeve", 4, -8, -2, 4 + arm_w, 4, 2, 48, 48, arm_w, 12, 4, 0.35),
+                ("R.Pants", -4, 4, -2, 0, 16, 2, 0, 32, 4, 12, 4, 0.35),
+                ("L.Pants", 0, 4, -2, 4, 16, 2, 0, 48, 4, 12, 4, 0.35),
+            ])
+        faces: list[dict] = []
+        for part, x0, y0, z0, x1, y1, z1, uvx, uvy, w, h, d, inf in specs:
+            x0 -= inf; y0 -= inf; z0 -= inf; x1 += inf; y1 += inf; z1 += inf
+            fdefs = (
+                ("Front", [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)], uvx + d, uvy + d, uvx + d + w, uvy + d + h, 1.00),
+                ("Back",  [(x1, y0, z0), (x0, y0, z0), (x0, y1, z0), (x1, y1, z0)], uvx + 2 * d + w, uvy + d, uvx + 2 * d + 2 * w, uvy + d + h, 0.84),
+                ("Left",  [(x1, y0, z1), (x1, y0, z0), (x1, y1, z0), (x1, y1, z1)], uvx + d + w, uvy + d, uvx + 2 * d + w, uvy + d + h, 0.90),
+                ("Right", [(x0, y0, z0), (x0, y0, z1), (x0, y1, z1), (x0, y1, z0)], uvx, uvy + d, uvx + d, uvy + d + h, 0.90),
+                ("Top",   [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)], uvx + d, uvy, uvx + d + w, uvy + d, 1.05),
+                ("Bottom", [(x0, y1, z1), (x1, y1, z1), (x1, y1, z0), (x0, y1, z0)], uvx + d + w, uvy, uvx + d + 2 * w, uvy + d, 0.72),
+            )
+            for fname, pts, u0, v0, u1, v1, sh in fdefs:
+                rot = [self._tk_3d_rot(*p) for p in pts]
+                cz = (rot[1][0] - rot[0][0]) * (rot[2][1] - rot[0][1]) - (rot[1][1] - rot[0][1]) * (rot[2][0] - rot[0][0])
+                if cz <= 0:
+                    continue
+                faces.append({"part": part, "face": fname, "pts3": rot, "u0": u0, "v0": v0, "u1": u1, "v1": v1, "shade": sh, "depth": sum(p[2] for p in rot) * 0.25})
+        faces.sort(key=lambda f: f["depth"])
+        return faces
+
+    def _tk_3d_hit(self, ev) -> tuple[int, int, str, str] | None:
+        cw = max(120, self.tk_3d_canvas.winfo_width())
+        ch = max(120, self.tk_3d_canvas.winfo_height())
+        cx, cy = cw * 0.5, ch * 0.52
+        sc = 9.5 * self.tk_3d_zoom
+        mx, my = float(ev.x), float(ev.y)
+        for f in reversed(self._tk_3d_boxes()):
+            poly = [(cx + p[0] * sc, cy + p[1] * sc) for p in f["pts3"]]
+            sign = 0
+            ok = True
+            for i in range(4):
+                ax, ay = poly[i]
+                bx, by = poly[(i + 1) % 4]
+                cr = (bx - ax) * (my - ay) - (by - ay) * (mx - ax)
+                if abs(cr) > 1e-3:
+                    s = 1 if cr > 0 else -1
+                    if sign == 0:
+                        sign = s
+                    elif sign != s:
+                        ok = False
+                        break
+            if not ok:
+                continue
+            p00, p10, p11, p01 = f["pts3"]
+            best = None
+            best_d2 = 1e18
+            for iy in range(11):
+                by = iy / 10.0
+                vc = f["v0"] + (f["v1"] - f["v0"]) * by
+                for ix in range(11):
+                    bx = ix / 10.0
+                    uc = f["u0"] + (f["u1"] - f["u0"]) * bx
+                    xt = p00[0] + (p10[0] - p00[0]) * bx
+                    yt = p00[1] + (p10[1] - p00[1]) * bx
+                    xb = p01[0] + (p11[0] - p01[0]) * bx
+                    yb = p01[1] + (p11[1] - p01[1]) * bx
+                    sx = cx + (xt + (xb - xt) * by) * sc
+                    sy = cy + (yt + (yb - yt) * by) * sc
+                    d2 = (sx - mx) ** 2 + (sy - my) ** 2
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best = (max(0, min(63, int(uc))), max(0, min(63, int(vc))), f["part"], f["face"])
+            if best:
+                return best
+        return None
+
+    def _tk_3d_rpress(self, ev) -> None:
+        self.tk_3d_drag = "orbit"
+        self.tk_3d_last = (ev.x, ev.y)
+
+    def _tk_3d_rmotion(self, ev) -> None:
+        if self.tk_3d_drag != "orbit":
+            return
+        dx = ev.x - self.tk_3d_last[0]
+        dy = ev.y - self.tk_3d_last[1]
+        self.tk_3d_last = (ev.x, ev.y)
+        self.tk_3d_yaw += dx * 0.012
+        self.tk_3d_pitch = max(-1.35, min(1.35, self.tk_3d_pitch + dy * 0.012))
+        self._tk_3d_redraw()
+
+    def _tk_3d_press(self, ev) -> None:
+        hit = self._tk_3d_hit(ev)
+        if not hit:
+            self.tk_3d_drag = "orbit"
+            self.tk_3d_last = (ev.x, ev.y)
+            return
+        self.tk_3d_drag = "paint"
+        self.tk_ed_undo.append(bytes(self.tk_ed_rgba))
+        px, py, part, face = hit
+        self.tk_3d_status.set(f"{part} ({face}) [{px},{py}]")
+        tool = self.tk_ed_tool.get()
+        if tool == "eyedrop":
+            i = (py * 64 + px) * 4
+            if self.tk_ed_rgba[i + 3] > 0:
+                self.tk_ed_color = (self.tk_ed_rgba[i], self.tk_ed_rgba[i + 1], self.tk_ed_rgba[i + 2], 255)
+                self.tk_ed_tool.set("brush")
+            return
+        col = (0, 0, 0, 0) if tool == "eraser" else self.tk_ed_color
+        if tool == "fill":
+            flood_fill_rgba64(self.tk_ed_rgba, px, py, col)
+            self._tk_ed_refresh_all()
+        else:
+            idx = (py * 64 + px) * 4
+            self.tk_ed_rgba[idx : idx + 4] = bytes(col)
+            self._tk_ed_refresh_pixel(px, py)
+        self._tk_3d_redraw()
+
+    def _tk_3d_motion(self, ev) -> None:
+        if self.tk_3d_drag == "orbit":
+            self._tk_3d_rmotion(ev)
+            return
+        if self.tk_3d_drag != "paint":
+            return
+        hit = self._tk_3d_hit(ev)
+        if not hit:
+            return
+        px, py, part, face = hit
+        self.tk_3d_status.set(f"{part} ({face}) [{px},{py}]")
+        col = (0, 0, 0, 0) if self.tk_ed_tool.get() == "eraser" else self.tk_ed_color
+        idx = (py * 64 + px) * 4
+        self.tk_ed_rgba[idx : idx + 4] = bytes(col)
+        self._tk_ed_refresh_pixel(px, py)
+        self._tk_3d_redraw()
+
+    def _tk_3d_redraw(self) -> None:
+        if not hasattr(self, "tk_3d_canvas"):
+            return
+        c = self.tk_3d_canvas
+        c.delete("all")
+        cw = max(120, c.winfo_width())
+        ch = max(120, c.winfo_height())
+        cx, cy = cw * 0.5, ch * 0.52
+        sc = 9.5 * self.tk_3d_zoom
+        for f in self._tk_3d_boxes():
+            u_span = max(1, int(abs(f["u1"] - f["u0"])))
+            v_span = max(1, int(abs(f["v1"] - f["v0"])))
+            p00, p10, p11, p01 = f["pts3"]
+            sh = f["shade"]
+            for vy in range(v_span):
+                by0, by1 = vy / v_span, (vy + 1) / v_span
+                ty = max(0, min(63, int(f["v0"] + (f["v1"] - f["v0"]) * ((vy + 0.5) / v_span))))
+                for ux in range(u_span):
+                    bx0, bx1 = ux / u_span, (ux + 1) / u_span
+                    tx = max(0, min(63, int(f["u0"] + (f["u1"] - f["u0"]) * ((ux + 0.5) / u_span))))
+                    idx = (ty * 64 + tx) * 4
+                    if self.tk_ed_rgba[idx + 3] == 0:
+                        continue
+                    r = min(255, int(self.tk_ed_rgba[idx] * sh))
+                    g = min(255, int(self.tk_ed_rgba[idx + 1] * sh))
+                    b = min(255, int(self.tk_ed_rgba[idx + 2] * sh))
+                    pts = []
+                    for bx, by in ((bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)):
+                        xt = p00[0] + (p10[0] - p00[0]) * bx
+                        yt = p00[1] + (p10[1] - p00[1]) * bx
+                        xb = p01[0] + (p11[0] - p01[0]) * bx
+                        yb = p01[1] + (p11[1] - p01[1]) * bx
+                        pts.extend((cx + (xt + (xb - xt) * by) * sc, cy + (yt + (yb - yt) * by) * sc))
+                    c.create_polygon(*pts, fill=f"#{r:02x}{g:02x}{b:02x}", outline="")
+
 
 
 
@@ -19321,6 +23238,9 @@ WEBUI_HTML = """<!DOCTYPE html>
         <button class="nav-btn" data-tab="modpacks" onclick="switchTab('modpacks')"><span>Modpacks</span><span class="nav-key mono">4</span></button>
         <button class="nav-btn" data-tab="system" onclick="switchTab('system')"><span>System</span><span class="nav-key mono">5</span></button>
         <button class="nav-btn" data-tab="skins" onclick="switchTab('skins')"><span>Skins</span><span class="nav-key mono">6</span></button>
+        <button class="nav-btn" data-tab="worlds" onclick="switchTab('worlds')"><span>Worlds</span><span class="nav-key mono">7</span></button>
+        <button class="nav-btn" data-tab="servers" onclick="switchTab('servers')"><span>Servers</span><span class="nav-key mono">8</span></button>
+        <button class="nav-btn" data-tab="logs" onclick="switchTab('logs')"><span>Logs</span><span class="nav-key mono">9</span></button>
       </div>
 
       <div class="active-dock" id="activeDock">
@@ -19405,6 +23325,10 @@ WEBUI_HTML = """<!DOCTYPE html>
           <div class="toolbar">
             <button class="btn btn-primary" onclick="openInstallSpecModal()">+ Install by Spec</button>
             <button class="btn" onclick="loadInstalled()">Refresh</button>
+            <button class="btn btn-blue" onclick="checkModUpdatesWeb()">Check Updates</button>
+            <button class="btn" onclick="openToggleJarsWeb()">Toggle .jar</button>
+            <button class="btn" onclick="openCrashAnalyzerWeb()">Crash Log</button>
+            <button class="btn" onclick="openPingServerWeb()">Ping Server</button>
             <span class="mono" style="color:var(--dim);font-size:11px;" id="instDirLabel"></span>
           </div>
           <div class="panel results-list" id="installedList"></div>
@@ -19481,6 +23405,7 @@ WEBUI_HTML = """<!DOCTYPE html>
             <button class="btn btn-sm btn-on" id="skinSubLibBtn" onclick="switchSkinSubTab('library')">My Library</button>
             <button class="btn btn-sm" id="skinSubBrowseBtn" onclick="switchSkinSubTab('browse')">Browse Online Skins</button>
             <button class="btn btn-sm" id="skinSubEditorBtn" onclick="switchSkinSubTab('editor')">Skin Editor</button>
+            <button class="btn btn-sm" id="skinSub3dBtn" onclick="switchSkinSubTab('editor3d')">3D Editor</button>
             <span class="mono" style="margin-left:auto;font-size:11px;color:var(--dim);">
               External:
               <a href="https://namemc.com/minecraft-skins" target="_blank" style="color:var(--cyan);">NameMC</a> |
@@ -19504,6 +23429,8 @@ WEBUI_HTML = """<!DOCTYPE html>
                 <option value="skindex">The Skindex</option>
                 <option value="mcskinsnet">MinecraftSkins.net</option>
                 <option value="skinmc">SkinMC</option>
+                <option value="novaskin">NovaSkin Gallery</option>
+                <option value="planetmc">Planet Minecraft</option>
                 <option value="player">Player Lookup</option>
               </select>
               <button class="btn btn-primary btn-sm" onclick="browseOnlineSkins(1)">Search</button>
@@ -19572,7 +23499,186 @@ WEBUI_HTML = """<!DOCTYPE html>
               </div>
             </div>
           </div>
+          <div class="panel" id="skin3dEditorPanel" style="display:none;flex:1;min-height:0;gap:14px;overflow:auto;">
+            <div style="display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap;width:100%;">
+              <!-- 3D Editor Tools & Camera Controls -->
+              <div style="width:215px;display:flex;flex-direction:column;gap:8px;flex-shrink:0;">
+                <div class="mono" style="font-size:10px;color:var(--dim);">3D PAINT TOOLS</div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+                  <button class="btn btn-sm btn-on" id="ed3dTool_brush" onclick="setEd3dTool('brush')">Brush</button>
+                  <button class="btn btn-sm" id="ed3dTool_eraser" onclick="setEd3dTool('eraser')">Eraser</button>
+                  <button class="btn btn-sm" id="ed3dTool_fill" onclick="setEd3dTool('fill')">Fill</button>
+                  <button class="btn btn-sm" id="ed3dTool_eyedrop" onclick="setEd3dTool('eyedrop')">Picker</button>
+                </div>
+                <button class="btn btn-sm mono btn-on" id="ed3dOverlayBtn" onclick="ed3dShowOverlay=!ed3dShowOverlay;this.textContent='Overlay Layers: '+(ed3dShowOverlay?'ON':'OFF');this.classList.toggle('btn-on',ed3dShowOverlay);render3dModelCanvas();">Overlay Layers: ON</button>
+                <button class="btn btn-sm mono" id="ed3dWireBtn" onclick="ed3dWire=!ed3dWire;this.textContent='Wireframe: '+(ed3dWire?'ON':'OFF');this.classList.toggle('btn-on',ed3dWire);render3dModelCanvas();">Wireframe: OFF</button>
+                <div style="display:flex;gap:6px;">
+                  <button class="btn btn-sm mono" style="flex:1;" onclick="edUndo();render3dModelCanvas();">Undo ^Z</button>
+                  <button class="btn btn-sm mono" style="flex:1;" onclick="edRedo();render3dModelCanvas();">Redo ^Y</button>
+                </div>
+                <div class="mono" style="font-size:10px;color:var(--dim);margin-top:2px;">CAMERA PRESETS</div>
+                <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:5px;">
+                  <button class="btn btn-sm mono" onclick="ed3dYaw=-0.42;ed3dPitch=0.16;render3dModelCanvas()">Front</button>
+                  <button class="btn btn-sm mono" onclick="ed3dYaw=Math.PI-0.42;ed3dPitch=0.16;render3dModelCanvas()">Back</button>
+                  <button class="btn btn-sm mono" onclick="ed3dYaw=-0.42;ed3dPitch=0.16;ed3dZoom=1.0;render3dModelCanvas()">Reset</button>
+                </div>
+                <div class="mono" style="font-size:10px;color:var(--dim);margin-top:2px;">COLOR</div>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <input type="color" id="ed3dColorPicker" value="#1bd96a" style="width:42px;height:30px;padding:0;border:1px solid var(--border);background:none;cursor:pointer;" oninput="setEd3dColor(this.value)" />
+                  <input type="text" id="ed3dColorHex" class="mono" value="#1BD96A" style="flex:1;" onchange="setEd3dColor(this.value)" />
+                </div>
+                <div id="ed3dSwatches" style="display:grid;grid-template-columns:repeat(4,1fr);gap:5px;"></div>
+              </div>
 
+              <!-- Interactive 3D Character Viewport -->
+              <div style="display:flex;flex-direction:column;gap:6px;align-items:center;">
+                <div class="mono" style="font-size:10px;color:var(--dim);">3D VIEWPORT — Left-drag: Paint 3D | Right-drag / Shift-drag: Orbit | Scroll: Zoom</div>
+                <canvas id="skin3dCanvas" width="480" height="480" style="border:1px solid var(--border-hi);border-radius:8px;cursor:crosshair;background:#14171f;"></canvas>
+              </div>
+
+              <!-- 3D Model Settings & Save -->
+              <div style="width:220px;display:flex;flex-direction:column;gap:8px;flex-shrink:0;">
+                <div class="mono" style="font-size:10px;color:var(--dim);">MODEL &amp; SAVE</div>
+                <div class="pill mono" id="ed3dHoverPart" style="text-align:center;padding:6px;">Hover a body part</div>
+                <input type="text" id="ed3dSkinName" value="Custom 3D Skin" placeholder="Skin name" />
+                <select id="ed3dSkinVariant" class="mono" onchange="if(document.getElementById('edSkinVariant'))document.getElementById('edSkinVariant').value=this.value;render3dModelCanvas();">
+                  <option value="classic">Classic (Steve 4px arms)</option>
+                  <option value="slim">Slim (Alex 3px arms)</option>
+                </select>
+                <div style="display:flex;gap:6px;">
+                  <button class="btn btn-sm" style="flex:1;" onclick="edLoadStarter();render3dModelCanvas();">Starter</button>
+                  <button class="btn btn-sm" style="flex:1;" onclick="edClearCanvas();render3dModelCanvas();">Blank</button>
+                  <button class="btn btn-sm" style="flex:1;" onclick="edDownloadPng()">Export</button>
+                </div>
+                <button class="btn btn-blue btn-sm" onclick="edSave3dSkin(false)">Save to Library</button>
+                <button class="btn btn-primary btn-sm" onclick="edSave3dSkin(true)">Save &amp; Apply to Mojang</button>
+              </div>
+            </div>
+          </div>
+
+
+        </section>
+
+        <!-- View 7: Worlds Manager & Online World Browser -->
+        <section class="view" id="view-worlds">
+          <div class="toolbar">
+            <button class="btn btn-sm btn-on" id="worldSubLocalBtn" onclick="switchWorldSubTab('local')">My Worlds</button>
+            <button class="btn btn-sm" id="worldSubBrowseBtn" onclick="switchWorldSubTab('browse')">Browse Online Worlds</button>
+            <span class="mono" style="margin-left:auto;font-size:11px;color:var(--dim);" id="worldsRootLabel"></span>
+          </div>
+
+          <!-- Sub-tab A: My Local Worlds -->
+          <div class="panel" id="worldsLocalPanel" style="flex:1;min-height:0;display:flex;flex-direction:column;gap:10px;overflow:hidden;">
+            <div class="toolbar">
+              <input type="file" id="worldZipFileInput" accept=".zip,application/zip" style="display:none;" onchange="handleWorldZipUpload()" />
+              <button class="btn btn-primary btn-sm" onclick="document.getElementById('worldZipFileInput').click()">+ Upload World .zip</button>
+              <input type="text" id="worldUrlSpecInput" class="mono" style="flex:1;" placeholder="Install from URL or spec (curseforge:ID, mcmaps:..., github:owner/repo, .zip URL)..." onkeydown="if(event.key==='Enter')installWorldFromInput()" />
+              <button class="btn btn-blue btn-sm" onclick="installWorldFromInput()">Install</button>
+              <button class="btn btn-sm" onclick="loadWorlds()">Refresh</button>
+            </div>
+            <div style="flex:1;overflow:auto;">
+              <div class="profile-grid" id="localWorldsGrid"></div>
+            </div>
+          </div>
+
+          <!-- Sub-tab B: Browse Online Worlds -->
+          <div class="panel" id="worldsBrowsePanel" style="display:none;flex:1;min-height:0;flex-direction:column;gap:10px;overflow:hidden;">
+            <div class="toolbar">
+              <input type="text" id="worldBrowseQuery" style="flex:1;" placeholder="Search online worlds (parkour, skyblock, adventure, horror, city)..." onkeydown="if(event.key==='Enter')browseOnlineWorlds(1)" />
+              <select id="worldBrowseSource" class="mono" onchange="browseOnlineWorlds(1)">
+                <option value="all">All Sources</option>
+                <option value="curseforge">CurseForge</option>
+                <option value="mcmaps">MinecraftMaps</option>
+                <option value="planetmc">PlanetMC</option>
+                <option value="github">GitHub</option>
+                <option value="codeberg">Codeberg</option>
+              </select>
+              <select id="worldBrowseCat" class="mono" onchange="browseOnlineWorlds(1)">
+                <option value="all">All Categories</option>
+                <option value="adventure">Adventure</option>
+                <option value="survival">Survival</option>
+                <option value="parkour">Parkour</option>
+                <option value="puzzle">Puzzle</option>
+                <option value="horror">Horror</option>
+                <option value="creation">Creation</option>
+                <option value="ctm">CTM</option>
+                <option value="modded">Modded</option>
+              </select>
+              <button class="btn btn-primary btn-sm" onclick="browseOnlineWorlds(1)">Search</button>
+              <button class="btn btn-sm mono" onclick="browseOnlineWorlds(Math.max(1, worldBrowsePage - 1))">&lt;</button>
+              <span class="mono" id="worldBrowsePageLbl" style="color:var(--muted);">P1</span>
+              <button class="btn btn-sm mono" onclick="browseOnlineWorlds(worldBrowsePage + 1)">&gt;</button>
+            </div>
+            <div id="worldBrowseWarns" class="mono" style="font-size:11px;color:var(--amber);"></div>
+            <div style="flex:1;overflow:auto;display:flex;flex-direction:column;gap:8px;" id="worldBrowseList">
+              <div style="color:var(--muted);">Click <b>Search</b> to browse worlds from CurseForge, MinecraftMaps.com, Planet Minecraft, GitHub, and Codeberg.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 8: Servers Library, Browser & RCON -->
+        <section class="view" id="view-servers">
+          <div class="toolbar">
+            <button class="btn btn-sm btn-on" id="srvSubFavBtn" onclick="switchServerSubTab('favorites')">My Servers</button>
+            <button class="btn btn-sm" id="srvSubBrowseBtn" onclick="switchServerSubTab('browse')">Browse Online</button>
+            <button class="btn btn-sm" id="srvSubRconBtn" onclick="switchServerSubTab('rcon')">RCON Console</button>
+          </div>
+
+          <div class="panel" id="srvFavPanel" style="flex:1;min-height:0;display:flex;flex-direction:column;gap:10px;overflow:hidden;">
+            <div class="toolbar">
+              <button class="btn btn-primary btn-sm" onclick="openAddServerModal()">+ Add Favorite Server</button>
+              <button class="btn btn-blue btn-sm" onclick="pingAllFavServers()">Ping All</button>
+              <button class="btn btn-sm" onclick="loadFavServers()">Refresh</button>
+            </div>
+            <div id="favServersList" style="flex:1;overflow:auto;display:flex;flex-direction:column;gap:8px;"></div>
+          </div>
+
+          <div class="panel" id="srvBrowsePanel" style="display:none;flex:1;min-height:0;flex-direction:column;gap:10px;overflow:hidden;">
+            <div class="toolbar">
+              <input type="text" id="srvBrowseQuery" style="flex:1;" placeholder="Search public servers (hypixel, skyblock, pvp, survival)..." onkeydown="if(event.key==='Enter')browseServersWeb()" />
+              <select id="srvBrowseCat" class="mono" onchange="browseServersWeb()">
+                <option value="all">All Categories</option>
+                <option value="minigames">Minigames</option>
+                <option value="survival">Survival</option>
+                <option value="skyblock">Skyblock</option>
+                <option value="rpg">RPG</option>
+                <option value="pvp">PvP</option>
+                <option value="anarchy">Anarchy</option>
+                <option value="creative">Creative</option>
+              </select>
+              <button class="btn btn-primary btn-sm" onclick="browseServersWeb()">Search</button>
+            </div>
+            <div id="srvBrowseList" style="flex:1;overflow:auto;display:flex;flex-direction:column;gap:8px;"></div>
+          </div>
+
+          <div class="panel" id="srvRconPanel" style="display:none;flex:1;min-height:0;flex-direction:column;gap:10px;overflow:hidden;">
+            <div class="toolbar">
+              <input type="text" id="rconHostIn" class="mono" value="127.0.0.1:25575" placeholder="host:25575" style="width:190px;" />
+              <input type="password" id="rconPassIn" class="mono" placeholder="rcon.password" style="width:180px;" />
+              <button class="btn btn-sm mono" onclick="sendRconWeb('list')">list</button>
+              <button class="btn btn-sm mono" onclick="sendRconWeb('save-all')">save-all</button>
+              <button class="btn btn-sm mono" onclick="sendRconWeb('tps')">tps</button>
+            </div>
+            <pre id="rconOutPre" class="mono" style="flex:1;margin:0;background:var(--log-bg);border:1px solid var(--border);border-radius:7px;padding:10px;overflow:auto;font-size:12px;white-space:pre-wrap;"></pre>
+            <div class="toolbar">
+              <input type="text" id="rconCmdIn" class="mono" style="flex:1;" placeholder="Type RCON command + Enter..." onkeydown="if(event.key==='Enter')sendRconWeb()" />
+              <button class="btn btn-primary btn-sm" onclick="sendRconWeb()">Send RCON</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 9: Logs & Crash Analyzer -->
+        <section class="view" id="view-logs">
+          <div class="toolbar">
+            <button class="btn btn-sm" onclick="loadLogsView()">Refresh</button>
+            <button class="btn btn-blue btn-sm" onclick="openCrashAnalyzerWeb()">Diagnose Crash</button>
+            <button class="btn btn-primary btn-sm" onclick="uploadSelectedLogWeb()">Upload Selected to mclo.gs</button>
+            <input type="text" id="logFilterIn" class="mono" style="flex:1;" placeholder="Filter lines (ERROR, WARN, Mixin)..." oninput="renderSelectedLogLines()" />
+          </div>
+          <div style="display:flex;gap:12px;flex:1;min-height:0;overflow:hidden;">
+            <div class="panel" id="logsFileList" style="width:240px;flex-shrink:0;display:flex;flex-direction:column;gap:6px;overflow:auto;"></div>
+            <pre class="panel mono" id="logFileViewer" style="flex:1;margin:0;background:var(--log-bg);font-size:11px;line-height:1.45;overflow:auto;white-space:pre-wrap;"></pre>
+          </div>
         </section>
       </main>
 
@@ -19619,7 +23725,7 @@ WEBUI_HTML = """<!DOCTYPE html>
 
 <script>
 const CONTENT_TYPES = ["auto","mod","plugin","resourcepack","shaderpack","datapack","modpack","combo"];
-const SEARCH_SOURCES = ["auto","all","modrinth","curseforge","hangar","spiget","github"];
+const SEARCH_SOURCES = ["auto","all","modrinth","curseforge","ftb","smithed","hangar","spiget","polymart","ore","github","codeberg"];
 const SEARCH_SORTS = ["relevance","downloads","follows","updated","newest","name"];
 const CLIENT_LOADERS = ["vanilla","fabric","forge","neoforge","quilt","custom"];
 const SERVER_LOADERS = ["vanilla","fabric","forge","neoforge","spigot","paper","arclight","custom"];
@@ -19684,11 +23790,14 @@ function switchTab(tab) {
   curTab = tab;
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + tab));
-  const titles = { profiles: "Profiles", discover: "Discover", library: "Library", modpacks: "Modpacks", system: "System & Account", skins: "Skins & Library" };
+  const titles = { profiles: "Profiles", discover: "Discover", library: "Library", modpacks: "Modpacks", system: "System & Account", skins: "Skins & Library", worlds: "Worlds & Maps", servers: "Servers & RCON", logs: "Logs & Crashes" };
   document.getElementById("topTitle").textContent = titles[tab] || tab;
   if (tab === "library") loadInstalled();
   if (tab === "system") loadDiagnostics();
   if (tab === "skins") loadSkins();
+  if (tab === "worlds") loadWorlds();
+  if (tab === "servers") loadFavServers();
+  if (tab === "logs") loadLogsView();
 }
 
 function toggleRealIcons() {
@@ -19960,7 +24069,7 @@ function renderSearchResults(warnings = []) {
     box.innerHTML = html + `<div style="color:var(--muted);">No results found.</div>`;
     return;
   }
-  const srcCode = { modrinth: "M", curseforge: "CF", hangar: "H", spiget: "SP", github: "GH" };
+  const srcCode = { modrinth: "M", curseforge: "CF", hangar: "H", spiget: "SP", github: "GH", ftb: "FTB", smithed: "SM", codeberg: "CB", polymart: "PM", ore: "ORE" };
   html += searchState.results.map((it, idx) => {
     const dl = it.source === "github" ? (`★${fmtCount(it.follows)} stars`) : (`${fmtCount(it.downloads)} DL`);
     const iconHtml = (showRealIcons && it.icon_url)
@@ -20316,12 +24425,17 @@ function openPalette() {
     { label: "Create New Profile", tag: "PROFILE", fn: () => openProfileModal(false) },
     { label: "Toggle Real Icons", tag: "VIEW", fn: () => toggleRealIcons() },
     { label: "Toggle Dev Console", tag: "VIEW", fn: () => toggleConsole() },
+    { label: "Check & Update Mods/Plugins", tag: "TOOLS", fn: () => checkModUpdatesWeb() },
+    { label: "Enable / Disable Mods (.disabled)", tag: "TOOLS", fn: () => openToggleJarsWeb() },
+    { label: "Analyze Crash Log (+ mclo.gs)", tag: "TOOLS", fn: () => openCrashAnalyzerWeb() },
+    { label: "Ping Minecraft Server (SLP)", tag: "TOOLS", fn: () => openPingServerWeb() },
     { label: "Go to Profiles", tag: "NAV | 1", fn: () => switchTab("profiles") },
     { label: "Go to Discover (Search)", tag: "NAV | 2", fn: () => switchTab("discover") },
     { label: "Go to Library (Installed)", tag: "NAV | 3", fn: () => switchTab("library") },
     { label: "Go to Modpacks", tag: "NAV | 4", fn: () => switchTab("modpacks") },
     { label: "Go to System & Account", tag: "NAV | 5", fn: () => switchTab("system") },
     { label: "Go to Skins & Library", tag: "NAV | 6", fn: () => switchTab("skins") },
+    { label: "Go to Worlds & Maps", tag: "NAV | 7", fn: () => switchTab("worlds") },
   ];
   for (const nm of Object.keys(state.profiles).sort()) {
     cmds.push({ label: "Launch Profile: " + nm, tag: "PROFILE", fn: () => selectAndLaunch(nm) });
@@ -20393,7 +24507,7 @@ document.addEventListener("keydown", e => {
   const tag = (document.activeElement?.tagName || "").toLowerCase();
   if (tag === "input" || tag === "textarea" || tag === "select") return;
   if (e.key === "`") { toggleConsole(); return; }
-  const tabMap = { "1": "profiles", "2": "discover", "3": "library", "4": "modpacks", "5": "system", "6": "skins" };
+  const tabMap = { "1": "profiles", "2": "discover", "3": "library", "4": "modpacks", "5": "system", "6": "skins", "7": "worlds", "8": "servers", "9": "logs" };
   if (tabMap[e.key]) switchTab(tabMap[e.key]);
 });
 
@@ -20492,6 +24606,7 @@ async function loadSkins() {
             <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:4px;">
               <button class="btn btn-sm btn-primary" onclick="applyLibrarySkin('${esc(sk.id)}','${esc(sk.name)}')">Apply</button>
               <button class="btn btn-sm" onclick="editSkinInEditor('/api/skins/file/${encodeURIComponent(sk.id)}.png'+(authToken?'?token='+encodeURIComponent(authToken):''),'${esc(sk.name)}','${esc(sk.variant)}')">Edit</button>
+              <button class="btn btn-sm" onclick="editSkinInEditor('/api/skins/file/${encodeURIComponent(sk.id)}.png'+(authToken?'?token='+encodeURIComponent(authToken):''),'${esc(sk.name)}','${esc(sk.variant)}','editor3d')">3D</button>
               <button class="btn btn-sm mono" onclick="toggleSkinVariant('${esc(sk.id)}')">${sk.variant === "slim" ? "Slim" : "Classic"}</button>
               <button class="btn btn-sm btn-ghost-danger" onclick="deleteLibrarySkin('${esc(sk.id)}','${esc(sk.name)}')">Del</button>
             </div>
@@ -20591,11 +24706,14 @@ function switchSkinSubTab(which) {
   document.getElementById("skinLibPanel").style.display = which === "library" ? "block" : "none";
   document.getElementById("skinBrowsePanel").style.display = which === "browse" ? "flex" : "none";
   document.getElementById("skinEditorPanel").style.display = which === "editor" ? "flex" : "none";
+  document.getElementById("skin3dEditorPanel").style.display = which === "editor3d" ? "flex" : "none";
   document.getElementById("skinSubLibBtn").classList.toggle("btn-on", which === "library");
   document.getElementById("skinSubBrowseBtn").classList.toggle("btn-on", which === "browse");
   document.getElementById("skinSubEditorBtn").classList.toggle("btn-on", which === "editor");
+  document.getElementById("skinSub3dBtn").classList.toggle("btn-on", which === "editor3d");
   if (which === "browse" && !skinBrowseResults.length) browseOnlineSkins(1);
   if (which === "editor") initSkinEditor();
+  if (which === "editor3d") init3dSkinEditor();
 }
 /* ---------- Interactive 64x64 WebUI Skin Editor ---------- */
 const ED_PALETTE = [
@@ -20686,8 +24804,8 @@ function edLoadStarter() {
   renderSkinEditorCanvas();
 }
 
-function editSkinInEditor(imgUrl, name, variant = "classic") {
-  switchSkinSubTab("editor");
+function editSkinInEditor(imgUrl, name, variant = "classic", targetSubtab = "editor") {
+  switchSkinSubTab(targetSubtab);
   initSkinEditor();
   const img = new Image();
   img.crossOrigin = "anonymous";
@@ -20695,13 +24813,301 @@ function editSkinInEditor(imgUrl, name, variant = "classic") {
     edPushUndo();
     edSrcCtx.clearRect(0, 0, 64, 64);
     edSrcCtx.drawImage(img, 0, 0);
-    document.getElementById("edSkinName").value = name || "Edited Skin";
-    document.getElementById("edSkinVariant").value = variant === "slim" ? "slim" : "classic";
+    const n1 = document.getElementById("edSkinName"); if (n1) n1.value = name || "Edited Skin";
+    const n3 = document.getElementById("ed3dSkinName"); if (n3) n3.value = name || "Edited 3D Skin";
+    const v1 = document.getElementById("edSkinVariant"); if (v1) v1.value = variant === "slim" ? "slim" : "classic";
+    const v3 = document.getElementById("ed3dSkinVariant"); if (v3) v3.value = variant === "slim" ? "slim" : "classic";
     renderSkinEditorCanvas();
+    if (targetSubtab === "editor3d" || ed3dInitDone) init3dSkinEditor();
     setStatus("Loaded '" + (name || "skin") + "' into Skin Editor.");
   };
   img.src = imgUrl;
 }
+/* ---------- Interactive 3D Character Skin Editor (WebUI) ---------- */
+let ed3dInitDone = false, ed3dYaw = -0.42, ed3dPitch = 0.16, ed3dZoom = 1.0;
+let ed3dShowOverlay = true, ed3dWire = false;
+let ed3dMode = null, ed3dLastMouse = [0, 0];
+
+function init3dSkinEditor() {
+  if (!edInitDone) initSkinEditor();
+  if (!ed3dInitDone) {
+    ed3dInitDone = true;
+    document.getElementById("ed3dSwatches").innerHTML = ED_PALETTE.map(c =>
+      `<button style="height:24px;border-radius:4px;border:1px solid var(--border);background:${c};cursor:pointer;" onclick="setEd3dColor('${c}')"></button>`
+    ).join("");
+    const cv = document.getElementById("skin3dCanvas");
+    cv.addEventListener("contextmenu", e => e.preventDefault());
+    cv.addEventListener("mousedown", e => {
+      ed3dLastMouse = [e.clientX, e.clientY];
+      if (e.button === 2 || e.shiftKey) {
+        ed3dMode = "orbit";
+      } else if (e.button === 0) {
+        ed3dMode = "paint";
+        handleEd3dPointer(e, false, true);
+      }
+    });
+    window.addEventListener("mouseup", () => { ed3dMode = null; });
+    cv.addEventListener("mousemove", e => {
+      if (ed3dMode === "orbit") {
+        const dx = e.clientX - ed3dLastMouse[0];
+        const dy = e.clientY - ed3dLastMouse[1];
+        ed3dLastMouse = [e.clientX, e.clientY];
+        ed3dYaw += dx * 0.012;
+        ed3dPitch = Math.max(-1.35, Math.min(1.35, ed3dPitch + dy * 0.012));
+        render3dModelCanvas();
+      } else if (ed3dMode === "paint") {
+        handleEd3dPointer(e, false, false);
+      } else {
+        handleEd3dPointer(e, true, false);
+      }
+    });
+    cv.addEventListener("wheel", e => {
+      e.preventDefault();
+      ed3dZoom = Math.max(0.55, Math.min(2.1, ed3dZoom + (e.deltaY < 0 ? 0.1 : -0.1)));
+      render3dModelCanvas();
+    }, { passive: false });
+  }
+  render3dModelCanvas();
+}
+
+function setEd3dTool(t) {
+  setEdTool(t);
+  ["brush","eraser","fill","eyedrop"].forEach(k =>
+    document.getElementById("ed3dTool_" + k)?.classList.toggle("btn-on", k === t)
+  );
+}
+
+function setEd3dColor(hex) {
+  setEdColor(hex);
+  if (!/^#?[0-9a-f]{6}$/i.test(hex.trim())) return;
+  const c = (hex.startsWith("#") ? hex : ("#" + hex)).toLowerCase();
+  const p3 = document.getElementById("ed3dColorPicker"); if (p3) p3.value = c;
+  const h3 = document.getElementById("ed3dColorHex"); if (h3) h3.value = c.toUpperCase();
+}
+
+function _rot3d(pt) {
+  const cy = Math.cos(ed3dYaw), sy = Math.sin(ed3dYaw);
+  const cx = Math.cos(ed3dPitch), sx = Math.sin(ed3dPitch);
+  const x1 = pt[0] * cy - pt[2] * sy;
+  const z1 = pt[0] * sy + pt[2] * cy;
+  const y2 = pt[1] * cx + z1 * sx;
+  const z2 = -pt[1] * sx + z1 * cx;
+  return [x1, y2, z2];
+}
+
+function _buildBoxQuads(partName, x0, y0, z0, x1, y1, z1, uvx, uvy, w, h, d, inf = 0) {
+  x0 -= inf; y0 -= inf; z0 -= inf;
+  x1 += inf; y1 += inf; z1 += inf;
+  const faces = [
+    { name: "Front",  pts: [[x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1]], u0: uvx+d, v0: uvy+d, u1: uvx+d+w, v1: uvy+d+h, shade: 1.00 },
+    { name: "Back",   pts: [[x1,y0,z0],[x0,y0,z0],[x0,y1,z0],[x1,y1,z0]], u0: uvx+2*d+w, v0: uvy+d, u1: uvx+2*d+2*w, v1: uvy+d+h, shade: 0.84 },
+    { name: "Left",   pts: [[x1,y0,z1],[x1,y0,z0],[x1,y1,z0],[x1,y1,z1]], u0: uvx+d+w, v0: uvy+d, u1: uvx+2*d+w, v1: uvy+d+h, shade: 0.90 },
+    { name: "Right",  pts: [[x0,y0,z0],[x0,y0,z1],[x0,y1,z1],[x0,y1,z0]], u0: uvx, v0: uvy+d, u1: uvx+d, v1: uvy+d+h, shade: 0.90 },
+    { name: "Top",    pts: [[x0,y0,z0],[x1,y0,z0],[x1,y0,z1],[x0,y0,z1]], u0: uvx+d, v0: uvy, u1: uvx+d+w, v1: uvy+d, shade: 1.05 },
+    { name: "Bottom", pts: [[x0,y1,z1],[x1,y1,z1],[x1,y1,z0],[x0,y1,z0]], u0: uvx+d+w, v0: uvy, u1: uvx+d+2*w, v1: uvy+d, shade: 0.72 },
+  ];
+  const quads = [];
+  for (const f of faces) {
+    const r = f.pts.map(_rot3d);
+    const crossZ = (r[1][0] - r[0][0]) * (r[2][1] - r[0][1]) - (r[1][1] - r[0][1]) * (r[2][0] - r[0][0]);
+    if (crossZ <= 0) continue;
+    const avgZ = (r[0][2] + r[1][2] + r[2][2] + r[3][2]) * 0.25;
+    quads.push({ part: partName, face: f.name, pts3: r, u0: f.u0, v0: f.v0, u1: f.u1, v1: f.v1, shade: f.shade, depth: avgZ });
+  }
+  return quads;
+}
+
+function _bilerpQuad(q, bx, by) {
+  const [p00, p10, p11, p01] = q.pts3;
+  const xt = p00[0] + (p10[0] - p00[0]) * bx, yt = p00[1] + (p10[1] - p00[1]) * bx, zt = p00[2] + (p10[2] - p00[2]) * bx;
+  const xb = p01[0] + (p11[0] - p01[0]) * bx, yb = p01[1] + (p11[1] - p01[1]) * bx, zb = p01[2] + (p11[2] - p01[2]) * bx;
+  return [xt + (xb - xt) * by, yt + (yb - yt) * by, zt + (zb - zt) * by];
+}
+
+function _pointInQuad2D(px, py, poly2) {
+  let sign = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = poly2[i], b = poly2[(i + 1) % 4];
+    const cr = (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
+    if (Math.abs(cr) > 1e-4) {
+      const s = cr > 0 ? 1 : -1;
+      if (sign === 0) sign = s;
+      else if (sign !== s) return false;
+    }
+  }
+  return true;
+}
+
+function _get3dQuads(variant, includeOverlay) {
+  const armW = variant === "slim" ? 3 : 4;
+  const quads = [];
+  quads.push(..._buildBoxQuads("Head", -4, -16, -4, 4, -8, 4, 0, 0, 8, 8, 8, 0));
+  quads.push(..._buildBoxQuads("Torso", -4, -8, -2, 4, 4, 2, 16, 16, 8, 12, 4, 0));
+  quads.push(..._buildBoxQuads("Right Arm", -4 - armW, -8, -2, -4, 4, 2, 40, 16, armW, 12, 4, 0));
+  quads.push(..._buildBoxQuads("Left Arm", 4, -8, -2, 4 + armW, 4, 2, 32, 48, armW, 12, 4, 0));
+  quads.push(..._buildBoxQuads("Right Leg", -4, 4, -2, 0, 16, 2, 0, 16, 4, 12, 4, 0));
+  quads.push(..._buildBoxQuads("Left Leg", 0, 4, -2, 4, 16, 2, 16, 48, 4, 12, 4, 0));
+  if (includeOverlay) {
+    quads.push(..._buildBoxQuads("Hat", -4, -16, -4, 4, -8, 4, 32, 0, 8, 8, 8, 0.5));
+    quads.push(..._buildBoxQuads("Jacket", -4, -8, -2, 4, 4, 2, 16, 32, 8, 12, 4, 0.35));
+    quads.push(..._buildBoxQuads("Right Sleeve", -4 - armW, -8, -2, -4, 4, 2, 40, 32, armW, 12, 4, 0.35));
+    quads.push(..._buildBoxQuads("Left Sleeve", 4, -8, -2, 4 + armW, 4, 2, 48, 48, armW, 12, 4, 0.35));
+    quads.push(..._buildBoxQuads("Right Pants", -4, 4, -2, 0, 16, 2, 0, 32, 4, 12, 4, 0.35));
+    quads.push(..._buildBoxQuads("Left Pants", 0, 4, -2, 4, 16, 2, 0, 48, 4, 12, 4, 0.35));
+  }
+  quads.sort((a, b) => a.depth - b.depth);
+  return quads;
+}
+
+function _hitTest3dTexel(canvasX, canvasY, variant, includeOverlay) {
+  const cv = document.getElementById("skin3dCanvas");
+  const cx = cv.width * 0.5, cy = cv.height * 0.52, scale = 11.5 * ed3dZoom;
+  const quads = _get3dQuads(variant, includeOverlay);
+  for (let qi = quads.length - 1; qi >= 0; qi--) {
+    const q = quads[qi];
+    const poly2 = q.pts3.map(p => [cx + p[0] * scale, cy + p[1] * scale]);
+    if (!_pointInQuad2D(canvasX, canvasY, poly2)) continue;
+    const steps = 16;
+    let best = null, bestD2 = Infinity;
+    for (let iy = 0; iy <= steps; iy++) {
+      const by = iy / steps, vc = q.v0 + (q.v1 - q.v0) * by;
+      for (let ix = 0; ix <= steps; ix++) {
+        const bx = ix / steps, uc = q.u0 + (q.u1 - q.u0) * bx;
+        const p3 = _bilerpQuad(q, bx, by);
+        const sx = cx + p3[0] * scale, sy = cy + p3[1] * scale;
+        const d2 = (sx - canvasX) ** 2 + (sy - canvasY) ** 2;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          best = { px: Math.min(63, Math.max(0, Math.floor(uc))), py: Math.min(63, Math.max(0, Math.floor(vc))), part: q.part, face: q.face };
+        }
+      }
+    }
+    if (best) return best;
+  }
+  return null;
+}
+
+function handleEd3dPointer(e, hoverOnly, isPress) {
+  const cv = document.getElementById("skin3dCanvas");
+  const rect = cv.getBoundingClientRect();
+  const sx = ((e.clientX - rect.left) / rect.width) * cv.width;
+  const sy = ((e.clientY - rect.top) / rect.height) * cv.height;
+  const variant = document.getElementById("ed3dSkinVariant")?.value || "classic";
+  const hit = _hitTest3dTexel(sx, sy, variant, ed3dShowOverlay);
+  const lbl = document.getElementById("ed3dHoverPart");
+  if (lbl) lbl.textContent = hit ? `${hit.part} (${hit.face}) [${hit.px},${hit.py}]` : "Right-drag to orbit | Left-click to paint";
+  if (hoverOnly || !hit) return;
+
+  const { px, py } = hit;
+  if (edTool === "eyedrop") {
+    const d = edSrcCtx.getImageData(px, py, 1, 1).data;
+    if (d[3] > 0) {
+      setEd3dColor("#" + [d[0], d[1], d[2]].map(v => v.toString(16).padStart(2, "0")).join(""));
+      setEd3dTool("brush");
+    }
+    return;
+  }
+  if (isPress) edPushUndo();
+  if (edTool === "fill") {
+    if (!isPress) return;
+    const imgD = edSrcCtx.getImageData(0, 0, 64, 64);
+    const d = imgD.data;
+    const si = (py * 64 + px) * 4;
+    const tr = d[si], tg = d[si+1], tb = d[si+2], ta = d[si+3];
+    const nr = parseInt(edColor.slice(1,3),16), ng = parseInt(edColor.slice(3,5),16), nb = parseInt(edColor.slice(5,7),16), na = 255;
+    if (tr === nr && tg === ng && tb === nb && ta === na) return;
+    const st = [[px, py]], seen = new Uint8Array(4096);
+    while (st.length) {
+      const [x, y] = st.pop();
+      if (x < 0 || x >= 64 || y < 0 || y >= 64) continue;
+      const k = y * 64 + x;
+      if (seen[k]) continue;
+      const i = k * 4;
+      if (d[i] !== tr || d[i+1] !== tg || d[i+2] !== tb || d[i+3] !== ta) continue;
+      seen[k] = 1;
+      d[i] = nr; d[i+1] = ng; d[i+2] = nb; d[i+3] = na;
+      st.push([x+1,y],[x-1,y],[x,y+1],[x,y-1]);
+    }
+    edSrcCtx.putImageData(imgD, 0, 0);
+  } else if (edTool === "eraser") {
+    edSrcCtx.clearRect(px, py, 1, 1);
+  } else {
+    edSrcCtx.fillStyle = edColor;
+    edSrcCtx.fillRect(px, py, 1, 1);
+  }
+  render3dModelCanvas();
+  renderSkinEditorCanvas();
+}
+
+function render3dModelCanvas() {
+  const cv = document.getElementById("skin3dCanvas");
+  if (!cv) return;
+  const ctx = cv.getContext("2d");
+  ctx.clearRect(0, 0, cv.width, cv.height);
+
+  const cx = cv.width * 0.5, cy = cv.height * 0.52, scale = 11.5 * ed3dZoom;
+  ctx.strokeStyle = "rgba(148,163,184,0.12)";
+  ctx.lineWidth = 1;
+  for (let gx = -12; gx <= 12; gx += 4) {
+    const a = _rot3d([gx, 16.5, -12]), b = _rot3d([gx, 16.5, 12]);
+    ctx.beginPath(); ctx.moveTo(cx + a[0]*scale, cy + a[1]*scale); ctx.lineTo(cx + b[0]*scale, cy + b[1]*scale); ctx.stroke();
+    const c = _rot3d([-12, 16.5, gx]), d = _rot3d([12, 16.5, gx]);
+    ctx.beginPath(); ctx.moveTo(cx + c[0]*scale, cy + c[1]*scale); ctx.lineTo(cx + d[0]*scale, cy + d[1]*scale); ctx.stroke();
+  }
+
+  const variant = document.getElementById("ed3dSkinVariant")?.value || "classic";
+  const quads = _get3dQuads(variant, ed3dShowOverlay);
+  const srcData = edSrcCtx.getImageData(0, 0, 64, 64).data;
+
+  for (const q of quads) {
+    const uSpan = Math.max(1, Math.round(Math.abs(q.u1 - q.u0)));
+    const vSpan = Math.max(1, Math.round(Math.abs(q.v1 - q.v0)));
+    for (let vy = 0; vy < vSpan; vy++) {
+      const by0 = vy / vSpan, by1 = (vy + 1) / vSpan;
+      const ty = Math.min(63, Math.max(0, Math.floor(q.v0 + (q.v1 - q.v0) * ((vy + 0.5) / vSpan))));
+      for (let ux = 0; ux < uSpan; ux++) {
+        const bx0 = ux / uSpan, bx1 = (ux + 1) / uSpan;
+        const tx = Math.min(63, Math.max(0, Math.floor(q.u0 + (q.u1 - q.u0) * ((ux + 0.5) / uSpan))));
+        const i = (ty * 64 + tx) * 4;
+        const a = srcData[i + 3];
+        if (a === 0) continue;
+        const r = Math.min(255, Math.round(srcData[i] * q.shade));
+        const g = Math.min(255, Math.round(srcData[i + 1] * q.shade));
+        const b = Math.min(255, Math.round(srcData[i + 2] * q.shade));
+        const p00 = _bilerpQuad(q, bx0, by0), p10 = _bilerpQuad(q, bx1, by0);
+        const p11 = _bilerpQuad(q, bx1, by1), p01 = _bilerpQuad(q, bx0, by1);
+        ctx.fillStyle = a < 255 ? `rgba(${r},${g},${b},${(a/255).toFixed(2)})` : `rgb(${r},${g},${b})`;
+        ctx.beginPath();
+        ctx.moveTo(cx + p00[0]*scale, cy + p00[1]*scale);
+        ctx.lineTo(cx + p10[0]*scale, cy + p10[1]*scale);
+        ctx.lineTo(cx + p11[0]*scale, cy + p11[1]*scale);
+        ctx.lineTo(cx + p01[0]*scale, cy + p01[1]*scale);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    if (ed3dWire) {
+      ctx.strokeStyle = "rgba(56,189,248,0.65)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      q.pts3.forEach((p, idx) => {
+        const px = cx + p[0]*scale, py = cy + p[1]*scale;
+        if (idx === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      });
+      ctx.closePath();
+      ctx.stroke();
+    }
+  }
+}
+
+async function edSave3dSkin(applyNow) {
+  const n3 = document.getElementById("ed3dSkinName")?.value.trim();
+  const v3 = document.getElementById("ed3dSkinVariant")?.value;
+  if (n3 && document.getElementById("edSkinName")) document.getElementById("edSkinName").value = n3;
+  if (v3 && document.getElementById("edSkinVariant")) document.getElementById("edSkinVariant").value = v3;
+  await edSaveSkin(applyNow);
+}
+
 
 function handleEdPointer(e, btn, isPress) {
   const cv = document.getElementById("skinEditorCanvas");
@@ -20906,6 +25312,472 @@ function resetActiveSkin() {
   });
 }
 
+
+/* ---------- Worlds Manager & Online World Browser ---------- */
+let worldBrowsePage = 1;
+let worldBrowseResults = [];
+let worldsIsServer = false;
+
+function switchWorldSubTab(which) {
+  const isLoc = which === "local";
+  document.getElementById("worldsLocalPanel").style.display = isLoc ? "flex" : "none";
+  document.getElementById("worldsBrowsePanel").style.display = isLoc ? "none" : "flex";
+  document.getElementById("worldSubLocalBtn").classList.toggle("btn-on", isLoc);
+  document.getElementById("worldSubBrowseBtn").classList.toggle("btn-on", !isLoc);
+  if (!isLoc && !worldBrowseResults.length) browseOnlineWorlds(1);
+}
+
+async function loadWorlds() {
+  try {
+    const res = await api("/api/worlds");
+    worldsIsServer = !!res.is_server;
+    const worlds = res.worlds || [];
+    document.getElementById("worldsRootLabel").textContent = `${worlds.length} world(s) in ${res.root}`;
+    document.getElementById("worldSubLocalBtn").textContent = `My Worlds (${worlds.length})`;
+    const grid = document.getElementById("localWorldsGrid");
+    if (!worlds.length) {
+      grid.innerHTML = `<div style="color:var(--muted);">No local worlds found in this profile. Upload a <code>.zip</code> or switch to <b>Browse Online Worlds</b>!</div>`;
+      return;
+    }
+    const tokQs = authToken ? ("&token=" + encodeURIComponent(authToken)) : "";
+    grid.innerHTML = worlds.map(w => {
+      const iconHtml = (showRealIcons && w.has_icon)
+        ? `<img src="/api/worlds/icon?folder=${encodeURIComponent(w.folder)}${tokQs}" alt="" onerror="this.remove()" />`
+        : `<span>W</span>`;
+      const actPill = w.active ? `<span class="pill cli mono">ACTIVE</span>` : "";
+      const seedBtn = w.seed ? `<button class="btn btn-sm mono" onclick="navigator.clipboard?.writeText('${esc(w.seed)}');setStatus('Copied seed: ${esc(w.seed)}')">Seed</button>` : "";
+      const primaryBtn = worldsIsServer
+        ? `<button class="btn btn-sm btn-primary" onclick="worldAction('activate','${esc(w.folder)}')">Set Active</button>`
+        : `<button class="btn btn-sm btn-primary" onclick="worldAction('play','${esc(w.folder)}')">Play</button>`;
+      return `
+        <div class="pcard" style="cursor:default;">
+          <div class="pcard-top">
+            <div class="tile-icon mono" style="color:var(--accent);">${iconHtml}</div>
+            <div style="min-width:0;flex:1;">
+              <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${esc(w.level_name)}">${esc(w.level_name)} ${actPill}</div>
+              <div class="mono" style="font-size:11px;color:var(--muted);">MC ${esc(w.mc_version)} | ${esc(w.game_mode)} | ${esc(w.size_str)}</div>
+              <div class="mono" style="font-size:10px;color:var(--dim);">${esc(w.folder)} | ${esc(w.last_played_str)}</div>
+            </div>
+          </div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:4px;">
+            ${primaryBtn}
+            <button class="btn btn-sm" onclick="worldAction('backup','${esc(w.folder)}')">Backup</button>
+            <button class="btn btn-sm" onclick="worldAction('duplicate','${esc(w.folder)}')">Copy</button>
+            ${seedBtn}
+            <button class="btn btn-sm btn-ghost-danger" onclick="confirmDeleteWorld('${esc(w.folder)}','${esc(w.level_name)}')">Del</button>
+          </div>
+        </div>`;
+    }).join("");
+  } catch (e) { setStatus("Worlds error: " + e.message); }
+}
+
+async function worldAction(action, folder) {
+  try {
+    const res = await api("/api/worlds/" + action, { folder });
+    setStatus(res.message || `World ${action} started.`);
+    if (action === "play" || action === "backup") { if (!consoleOpen) toggleConsole(); }
+    setTimeout(loadWorlds, 700);
+  } catch (e) { setStatus("World action error: " + e.message); }
+}
+
+function confirmDeleteWorld(folder, levelName) {
+  openConfirmModal("Delete World", `Permanently delete world '${levelName}' (${folder})?`, async () => {
+    await api("/api/worlds/delete", { folder });
+    loadWorlds();
+    setStatus("Deleted world " + folder);
+  });
+}
+
+async function installWorldFromInput() {
+  const inp = document.getElementById("worldUrlSpecInput");
+  const spec = inp.value.trim();
+  if (!spec) return;
+  try {
+    const res = await api("/api/worlds/install", { spec });
+    setStatus(res.message || "Installing world...");
+    inp.value = "";
+    if (!consoleOpen) toggleConsole();
+  } catch (e) { setStatus("World install error: " + e.message); }
+}
+
+function handleWorldZipUpload() {
+  const inp = document.getElementById("worldZipFileInput");
+  const file = inp.files && inp.files[0];
+  if (!file) return;
+  setStatus(`Uploading ${file.name}...`);
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const b64 = String(reader.result || "").split(",")[1] || "";
+    try {
+      const res = await api("/api/worlds/upload-zip", { filename: file.name, data_b64: b64 });
+      setStatus(res.message || "Installing uploaded world...");
+      inp.value = "";
+      if (!consoleOpen) toggleConsole();
+      setTimeout(loadWorlds, 1200);
+    } catch (e) { setStatus("World upload error: " + e.message); }
+  };
+  reader.readAsDataURL(file);
+}
+
+async function browseOnlineWorlds(page = 1) {
+  worldBrowsePage = Math.max(1, page);
+  document.getElementById("worldBrowsePageLbl").textContent = "P" + worldBrowsePage;
+  const query = document.getElementById("worldBrowseQuery").value.trim();
+  const source = document.getElementById("worldBrowseSource").value;
+  const category = document.getElementById("worldBrowseCat").value;
+  setStatus(`Browsing online worlds (${source}/${category})...`);
+  try {
+    const res = await api("/api/worlds/browse", { query, source, category, page: worldBrowsePage, limit: 24 });
+    worldBrowseResults = res.results || [];
+    const warns = res.warnings || [];
+    document.getElementById("worldBrowseWarns").textContent = warns.length ? ("Note: " + warns.join(" | ")) : "";
+    const box = document.getElementById("worldBrowseList");
+    if (!worldBrowseResults.length) {
+      box.innerHTML = `<div style="color:var(--muted);">No online worlds found. Try another source or broader keywords.</div>`;
+      setStatus("Found 0 online worlds.");
+      return;
+    }
+    const srcCode = { curseforge: "CF", mcmaps: "MM", planetmc: "PMC", github: "GH", codeberg: "CB" };
+    box.innerHTML = worldBrowseResults.map((it, idx) => {
+      const iconHtml = (showRealIcons && it.icon_url)
+        ? `<img src="${esc(it.icon_url)}" alt="" onerror="this.remove()" />`
+        : `<span>${esc(srcCode[it.source] || "W")}</span>`;
+      const dl = it.downloads ? (it.source === "curseforge" ? `${fmtCount(it.downloads)} DL` : `★${fmtCount(it.downloads)}`) : "";
+      return `
+        <div class="rcard">
+          <div class="tile-icon mono" style="color:var(--accent);">${iconHtml}</div>
+          <div class="rcard-body">
+            <div class="rcard-title"><span>${esc(it.title)}</span><span class="rcard-author">by ${esc(it.author)}</span></div>
+            <div class="rcard-desc">${esc(it.description || "")}</div>
+            <div class="rcard-meta mono">
+              <span class="pill">${esc(it.source)}</span>
+              <span class="pill">${esc(it.category || "World")}</span>
+              ${dl ? `<span>${esc(dl)}</span>` : ""}
+              ${it.updated_str && it.updated_str !== "-" ? `<span>upd ${esc(it.updated_str)}</span>` : ""}
+            </div>
+          </div>
+          <div class="rcard-actions">
+            ${it.page_url ? `<a class="btn btn-sm" href="${esc(it.page_url)}" target="_blank">Page</a>` : ""}
+            <button class="btn btn-sm btn-primary" onclick="installOnlineWorld(${idx})">Install</button>
+          </div>
+        </div>`;
+    }).join("");
+    setStatus(`Found ${worldBrowseResults.length} online world(s) on page ${worldBrowsePage}.`);
+  } catch (e) { setStatus("World browse error: " + e.message); }
+}
+
+async function installOnlineWorld(idx) {
+  const it = worldBrowseResults[idx];
+  if (!it) return;
+  try {
+    const res = await api("/api/worlds/install", { spec: it.install_spec, world_name: it.title });
+    setStatus(res.message || `Installing ${it.title}...`);
+    if (!consoleOpen) toggleConsole();
+  } catch (e) { setStatus("Install world error: " + e.message); }
+}
+
+
+/* ---------- Phase 3 Power Tools: Bulk Updater, .disabled Toggles, SLP Ping, Crash Analyzer ---------- */
+async function checkModUpdatesWeb() {
+  setStatus("Hashing mods/plugins & checking Modrinth for updates...");
+  try {
+    const res = await api("/api/mods/check-updates", {});
+    const ups = res.updates || [];
+    window._pendingUpdates = ups;
+    const rows = ups.length ? ups.map(u => `
+      <div class="item-row mono" style="font-size:12px;">
+        <div style="flex:1;"><b>${esc(u.old_name)}</b> -&gt; <span style="color:var(--accent);">${esc(u.new_name)}</span></div>
+        <span class="pill">${esc(u.version_number || "?")}</span>
+      </div>`).join("") : `<div style="color:var(--accent);">All matched mods/plugins are already up to date!</div>`;
+    openModal("Mod / Plugin Bulk Updater", `
+      <div class="mono" style="font-size:11px;color:var(--cyan);">Checked: ${res.checked} JAR(s) | Updates: ${ups.length} | Up-to-date: ${res.up_to_date} | Unmatched: ${res.unmatched}</div>
+      <div style="display:flex;flex-direction:column;gap:6px;max-height:340px;overflow:auto;">${rows}</div>
+    `, `
+      <button class="btn" onclick="closeModal()">Close</button>
+      ${ups.length ? `<button class="btn btn-primary" onclick="applyModUpdatesWeb()">Update All (${ups.length})</button>` : ""}
+    `, true);
+    setStatus(`Update check complete: ${ups.length} update(s) available.`);
+  } catch (e) { setStatus("Update check error: " + e.message); }
+}
+
+async function applyModUpdatesWeb() {
+  const ups = window._pendingUpdates || [];
+  closeModal();
+  if (!ups.length) return;
+  try {
+    const res = await api("/api/mods/apply-updates", { updates: ups });
+    setStatus(res.message || "Updating mods...");
+    if (!consoleOpen) toggleConsole();
+  } catch (e) { setStatus("Apply updates error: " + e.message); }
+}
+
+async function openToggleJarsWeb() {
+  try {
+    const res = await api("/api/mods/jars");
+    const items = res.items || [];
+    const rows = items.length ? items.map(it => `
+      <div class="item-row">
+        <span class="pill mono">${esc(it.folder)}</span>
+        <div class="mono" style="flex:1;color:${it.enabled ? "var(--text)" : "var(--dim)"};">${esc(it.name)} <span style="color:var(--dim);font-size:11px;">(${esc(it.size_str)})</span></div>
+        <button class="btn btn-sm mono ${it.enabled ? "btn-on" : "btn-ghost-danger"}" onclick="flipJarWeb('${esc(it.rel_path)}')">${it.enabled ? "ENABLED" : "DISABLED"}</button>
+      </div>`).join("") : `<div style="color:var(--muted);">No .jar files found in mods/ or plugins/.</div>`;
+    openModal("Enable / Disable Mods & Plugins (.disabled)", `<div style="display:flex;flex-direction:column;gap:6px;max-height:380px;overflow:auto;">${rows}</div>`, `<button class="btn" onclick="closeModal()">Close</button>`, true);
+  } catch (e) { setStatus("Toggle list error: " + e.message); }
+}
+
+async function flipJarWeb(relPath) {
+  try {
+    await api("/api/mods/toggle", { rel_path: relPath });
+    openToggleJarsWeb();
+  } catch (e) { setStatus("Toggle error: " + e.message); }
+}
+
+async function openCrashAnalyzerWeb() {
+  setStatus("Analyzing latest crash log...");
+  try {
+    const an = await api("/api/crash/analyze");
+    window._lastCrashRaw = an.raw_text || "";
+    const diagHtml = (an.diagnoses || []).map(d => `<div style="color:var(--amber);">• ${esc(d)}</div>`).join("");
+    const suspHtml = (an.suspects && an.suspects.length) ? `<div class="mono" style="color:var(--cyan);font-size:11px;">Suspected: ${esc(an.suspects.join(", "))}</div>` : "";
+    openModal(`Crash Log Analyzer — ${an.filename}`, `
+      <div class="mono" style="color:var(--danger);font-weight:700;">${esc(an.summary)}</div>
+      ${diagHtml}
+      ${suspHtml}
+      <div id="mclogsLinkBox" class="mono" style="font-size:12px;"></div>
+      <pre class="mono" style="background:var(--log-bg);border:1px solid var(--border);border-radius:6px;padding:10px;max-height:260px;overflow:auto;font-size:11px;white-space:pre-wrap;">${esc(an.excerpt || "")}</pre>
+    `, `
+      <button class="btn btn-primary" onclick="uploadCrashMclogsWeb()">Upload to mclo.gs</button>
+      <button class="btn" onclick="closeModal()">Close</button>
+    `, true);
+    setStatus("Analyzed " + an.filename);
+  } catch (e) { setStatus("Crash analyzer: " + e.message); }
+}
+
+async function uploadCrashMclogsWeb() {
+  try {
+    const res = await api("/api/crash/upload", { raw_text: window._lastCrashRaw || "" });
+    const box = document.getElementById("mclogsLinkBox");
+    if (box) box.innerHTML = `Uploaded: <a href="${esc(res.url)}" target="_blank" style="color:var(--accent);font-weight:700;">${esc(res.url)}</a>`;
+    navigator.clipboard?.writeText(res.url);
+    setStatus("Uploaded to " + res.url);
+  } catch (e) { setStatus("mclo.gs error: " + e.message); }
+}
+
+function openPingServerWeb() {
+  openModal("Live Minecraft Server Ping (SLP)", `
+    <div style="display:flex;gap:8px;">
+      <input type="text" id="pingAddrInput" class="mono" style="flex:1;" value="127.0.0.1:25565" placeholder="mc.hypixel.net or 127.0.0.1:25565" onkeydown="if(event.key==='Enter')runPingServerWeb()" />
+      <button class="btn btn-primary" onclick="runPingServerWeb()">Ping</button>
+    </div>
+    <div id="pingResultBox" class="mono" style="margin-top:8px;color:var(--muted);">Enter a server address and click Ping.</div>
+  `, `<button class="btn" onclick="closeModal()">Close</button>`);
+}
+
+async function runPingServerWeb() {
+  const addr = document.getElementById("pingAddrInput")?.value.trim();
+  if (!addr) return;
+  const box = document.getElementById("pingResultBox");
+  if (box) box.textContent = "Pinging " + addr + "...";
+  try {
+    const r = await api("/api/ping", { address: addr });
+    if (r.online) {
+      box.innerHTML = `
+        <div style="color:var(--accent);font-weight:700;margin-bottom:6px;">ONLINE — ${esc(r.host)}:${r.port} (${r.latency_ms} ms)</div>
+        <div>Version: ${esc(r.version)}</div>
+        <div>Players: ${r.players_online} / ${r.players_max}</div>
+        <div>MOTD: ${esc(r.motd || "(none)")}</div>`;
+    } else {
+      box.innerHTML = `<div style="color:var(--danger);font-weight:700;">OFFLINE — ${esc(r.host)}:${r.port}</div><div>${esc(r.error || "No response")}</div>`;
+    }
+  } catch (e) { if (box) box.textContent = "Error: " + e.message; }
+}
+
+
+/* ---------- Phase 4: Servers Library, Online Server Browser, RCON & Logs ---------- */
+let favServersCache = [];
+let srvPingMap = {};
+let webLogFiles = [];
+let webSelectedLogIdx = 0;
+let webSelectedLogLines = [];
+
+function switchServerSubTab(which) {
+  document.getElementById("srvFavPanel").style.display = which === "favorites" ? "flex" : "none";
+  document.getElementById("srvBrowsePanel").style.display = which === "browse" ? "flex" : "none";
+  document.getElementById("srvRconPanel").style.display = which === "rcon" ? "flex" : "none";
+  document.getElementById("srvSubFavBtn").classList.toggle("btn-on", which === "favorites");
+  document.getElementById("srvSubBrowseBtn").classList.toggle("btn-on", which === "browse");
+  document.getElementById("srvSubRconBtn").classList.toggle("btn-on", which === "rcon");
+  if (which === "favorites") loadFavServers();
+  if (which === "browse") browseServersWeb();
+}
+
+async function loadFavServers() {
+  try {
+    const res = await api("/api/servers");
+    favServersCache = res.servers || [];
+    renderFavServers();
+  } catch (e) { setStatus("Servers error: " + e.message); }
+}
+
+function renderFavServers() {
+  const box = document.getElementById("favServersList");
+  if (!favServersCache.length) {
+    box.innerHTML = `<div style="color:var(--muted);">No favorite servers saved yet. Click <b>+ Add Favorite Server</b> or switch to <b>Browse Online</b>.</div>`;
+    return;
+  }
+  box.innerHTML = favServersCache.map(s => {
+    const p = srvPingMap[s.address.toLowerCase()];
+    const st = p ? (p.online ? `<span style="color:var(--accent);">ONLINE ${p.players_online}/${p.players_max} (${p.latency_ms}ms)</span>` : `<span style="color:var(--danger);">OFFLINE</span>`) : `<span style="color:var(--dim);">click Ping</span>`;
+    return `
+      <div class="item-row">
+        <div style="flex:1;min-width:0;">
+          <div style="font-weight:700;">${esc(s.name)} <span class="mono" style="color:var(--muted);font-weight:400;">(${esc(s.address)})</span></div>
+          <div class="mono" style="font-size:11px;">${st} ${p && p.motd ? (" — " + esc(p.motd)) : ""}</div>
+        </div>
+        <button class="btn btn-sm btn-primary" onclick="joinServerWeb('${esc(s.address)}')">Join</button>
+        <button class="btn btn-sm" onclick="pingOneServerWeb('${esc(s.address)}')">Ping</button>
+        <button class="btn btn-sm" onclick="openRconForWeb('${esc(s.address)}',${s.rcon_port||25575})">RCON</button>
+        <button class="btn btn-sm btn-ghost-danger" onclick="delFavServerWeb('${esc(s.id)}')">Del</button>
+      </div>`;
+  }).join("");
+}
+
+function openAddServerModal() {
+  openModal("Add Favorite Server", `
+    <div class="form-grid">
+      <label>Display Name</label><input type="text" id="addSrvName" placeholder="My SMP" />
+      <label>Server IP</label><input type="text" id="addSrvAddr" class="mono" placeholder="mc.hypixel.net or 127.0.0.1:25565" />
+      <label>RCON Port</label><input type="number" id="addSrvRcon" class="mono" value="25575" />
+    </div>
+  `, `<button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-primary" onclick="saveNewFavServer()">Save</button>`);
+}
+
+async function saveNewFavServer() {
+  const addr = document.getElementById("addSrvAddr").value.trim();
+  const name = document.getElementById("addSrvName").value.trim() || addr;
+  const rcon_port = Number(document.getElementById("addSrvRcon").value || 25575);
+  if (!addr) return;
+  await api("/api/servers/add", { name, address: addr, rcon_port });
+  closeModal();
+  loadFavServers();
+}
+
+async function delFavServerWeb(id) {
+  await api("/api/servers/delete", { id });
+  loadFavServers();
+}
+
+async function pingOneServerWeb(addr) {
+  setStatus("Pinging " + addr + "...");
+  const r = await api("/api/ping", { address: addr });
+  srvPingMap[addr.toLowerCase()] = r;
+  renderFavServers();
+  setStatus(r.online ? `${addr}: ONLINE (${r.players_online}/${r.players_max}, ${r.latency_ms}ms)` : `${addr}: OFFLINE`);
+}
+
+async function pingAllFavServers() {
+  for (const s of favServersCache) {
+    pingOneServerWeb(s.address);
+  }
+}
+
+async function joinServerWeb(addr) {
+  try {
+    const r = await api("/api/servers/join", { address: addr });
+    setStatus(r.message || ("Joining " + addr + "..."));
+    if (!consoleOpen) toggleConsole();
+  } catch (e) { setStatus("Join error: " + e.message); }
+}
+
+function openRconForWeb(addr, rconPort) {
+  const host = addr.split(":")[0];
+  document.getElementById("rconHostIn").value = `${host}:${rconPort || 25575}`;
+  switchServerSubTab("rcon");
+}
+
+async function browseServersWeb() {
+  const query = document.getElementById("srvBrowseQuery").value.trim();
+  const category = document.getElementById("srvBrowseCat").value;
+  const res = await api("/api/servers/browse", { query, category });
+  const items = res.results || [];
+  document.getElementById("srvBrowseList").innerHTML = items.map(s => `
+    <div class="item-row">
+      <div style="flex:1;min-width:0;">
+        <div style="font-weight:700;">${esc(s.name)} <span class="mono" style="color:var(--cyan);font-size:11px;">(${esc(s.address)})</span></div>
+        <div style="color:var(--muted);font-size:11px;"><span class="pill mono">${esc(s.category)}</span> ${esc(s.description || "")}</div>
+      </div>
+      <button class="btn btn-sm" onclick="api('/api/servers/add',{name:'${esc(s.name)}',address:'${esc(s.address)}'}).then(()=>{setStatus('Saved ${esc(s.name)}');loadFavServers();})">+ Save</button>
+      <button class="btn btn-sm btn-primary" onclick="joinServerWeb('${esc(s.address)}')">Join</button>
+    </div>`).join("") || `<div style="color:var(--muted);">No servers matched.</div>`;
+}
+
+async function sendRconWeb(overrideCmd = null) {
+  const inp = document.getElementById("rconCmdIn");
+  const cmd = (overrideCmd !== null ? overrideCmd : inp.value).trim();
+  if (!cmd) return;
+  if (overrideCmd === null) inp.value = "";
+  const pre = document.getElementById("rconOutPre");
+  pre.textContent += `rcon> ${cmd}\n`;
+  try {
+    const res = await api("/api/rcon/exec", {
+      host: document.getElementById("rconHostIn").value.trim(),
+      password: document.getElementById("rconPassIn").value,
+      command: cmd,
+    });
+    pre.textContent += (res.output || "(ok)") + "\n";
+  } catch (e) {
+    pre.textContent += "[ERROR] " + e.message + "\n";
+  }
+  pre.scrollTop = pre.scrollHeight;
+}
+
+async function loadLogsView() {
+  try {
+    const res = await api("/api/logs/list");
+    webLogFiles = res.files || [];
+    const box = document.getElementById("logsFileList");
+    if (!webLogFiles.length) {
+      box.innerHTML = `<div style="color:var(--muted);">No logs or crash reports found yet.</div>`;
+      document.getElementById("logFileViewer").textContent = "";
+      return;
+    }
+    box.innerHTML = webLogFiles.map((f, idx) => `
+      <button class="btn btn-sm mono ${idx===webSelectedLogIdx?"btn-on":""}" style="justify-content:space-between;width:100%;" onclick="selectLogFileWeb(${idx})">
+        <span style="overflow:hidden;text-overflow:ellipsis;color:${f.kind==='crash'?'var(--danger-hover)':'inherit'};">${esc(f.name)}</span>
+        <span style="color:var(--dim);">${esc(f.size_str)}</span>
+      </button>`).join("");
+    selectLogFileWeb(Math.min(webSelectedLogIdx, webLogFiles.length - 1));
+  } catch (e) { setStatus("Logs error: " + e.message); }
+}
+
+async function selectLogFileWeb(idx) {
+  webSelectedLogIdx = idx;
+  const f = webLogFiles[idx];
+  if (!f) return;
+  const res = await api("/api/logs/read", { path: f.path });
+  webSelectedLogLines = res.lines || [];
+  renderSelectedLogLines();
+}
+
+function renderSelectedLogLines() {
+  const flt = (document.getElementById("logFilterIn")?.value || "").trim().toLowerCase();
+  const lines = flt ? webSelectedLogLines.filter(l => l.toLowerCase().includes(flt)) : webSelectedLogLines;
+  const el = document.getElementById("logFileViewer");
+  el.textContent = lines.join("\n");
+  el.scrollTop = el.scrollHeight;
+}
+
+async function uploadSelectedLogWeb() {
+  const f = webLogFiles[webSelectedLogIdx];
+  if (!f) return;
+  try {
+    const res = await api("/api/logs/upload", { path: f.path });
+    navigator.clipboard?.writeText(res.url);
+    setStatus("Uploaded to " + res.url);
+    window.open(res.url, "_blank");
+  } catch (e) { setStatus("Upload error: " + e.message); }
+}
+
 initSplitters();
 updateIconsBtn();
 renderFacets();
@@ -21025,7 +25897,7 @@ def run_webui(
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0:
                 return {}
-            raw = self.rfile.read(min(length, 4 * 1024 * 1024))
+            raw = self.rfile.read(min(length, 128 * 1024 * 1024))
             return json.loads(raw.decode("utf-8"))
 
         def _check_auth(self) -> bool:
@@ -21079,10 +25951,45 @@ def run_webui(
                         "dir": str(inst_dir),
                         "items": load_installed_manifest(inst_dir),
                     })
+                elif path == "/api/mods/jars":
+                    prof = state.active_profile()
+                    is_srv = bool(prof.get("server")) if prof else False
+                    ld = prof.get("loader") if prof else None
+                    self._send_json({"items": list_toggleable_jars(state.active_instance_dir(), is_server=is_srv, loader=ld)})
+                elif path == "/api/crash/analyze":
+                    self._send_json(analyze_latest_crash(state.active_instance_dir()))
+                elif path == "/api/servers":
+                    self._send_json({"servers": load_favorite_servers(state.meta_dir)})
+                elif path == "/api/logs/list":
+                    self._send_json({"files": list_instance_log_files(state.active_instance_dir())})
                 elif path == "/api/diagnostics":
                     self._send_json({
                         "rows": _build_diagnostics_list(state.meta_dir, state.mods_cache_dir),
                     })
+                elif path == "/api/worlds":
+                    prof = state.active_profile()
+                    is_srv = bool(prof.get("server")) if prof else False
+                    inst_dir = state.active_instance_dir()
+                    self._send_json({
+                        "is_server": is_srv,
+                        "root": str(_worlds_root_for(inst_dir, is_server=is_srv)),
+                        "worlds": list_local_worlds(inst_dir, is_server=is_srv),
+                    })
+                elif path == "/api/worlds/icon":
+                    folder = (qs.get("folder") or [""])[0]
+                    prof = state.active_profile()
+                    is_srv = bool(prof.get("server")) if prof else False
+                    wdir = find_local_world_dir(state.active_instance_dir(), folder, is_server=is_srv)
+                    ic = wdir / "icon.png"
+                    if not ic.is_file():
+                        self._send_json({"error": "No world icon"}, status=404)
+                        return
+                    raw_png = ic.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(raw_png)))
+                    self.end_headers()
+                    self.wfile.write(raw_png)
                 elif path == "/api/skins":
                     active = fetch_active_mc_skin(state.meta_dir, allow_interactive=False)
                     self._send_json({
@@ -21395,6 +26302,100 @@ def run_webui(
                         af.unlink(missing_ok=True)
                     self._send_json({"ok": True, "message": "Logged out (removed auth_cache.json)."})
 
+                elif path == "/api/mods/check-updates":
+                    prof = state.active_profile()
+                    is_srv = bool(prof.get("server")) if prof else False
+                    mc_v = prof.get("mc_version") if prof else None
+                    ld = prof.get("loader") if prof else None
+                    self._send_json(check_mod_updates(state.active_instance_dir(), mc_version=mc_v, loader=ld, is_server=is_srv))
+
+                elif path == "/api/mods/apply-updates":
+                    updates = data.get("updates") or []
+                    if not state.runner.start(
+                        f"Update {len(updates)} JAR(s)",
+                        lambda: apply_mod_updates(updates, mods_cache_dir=state.mods_cache_dir),
+                    ):
+                        raise RuntimeError(f"Busy with '{state.runner.current_task}'.")
+                    self._send_json({"ok": True, "message": f"Updating {len(updates)} mod/plugin(s)..."})
+
+                elif path == "/api/mods/toggle":
+                    res = toggle_jar_enabled(state.active_instance_dir(), str(data.get("rel_path") or ""))
+                    self._send_json({"ok": True, **res})
+
+                elif path == "/api/crash/upload":
+                    url = upload_log_to_mclogs(str(data.get("raw_text") or ""))
+                    self._send_json({"ok": True, "url": url})
+
+                elif path == "/api/ping":
+                    self._send_json(ping_minecraft_server(str(data.get("address") or "")))
+
+                elif path == "/api/servers/add":
+                    entry = add_favorite_server(
+                        state.meta_dir,
+                        str(data.get("name") or ""),
+                        str(data.get("address") or ""),
+                        rcon_port=int(data.get("rcon_port") or 25575),
+                        rcon_password=str(data.get("rcon_password") or ""),
+                    )
+                    self._send_json({"ok": True, "entry": entry})
+
+                elif path == "/api/servers/delete":
+                    delete_favorite_server(state.meta_dir, str(data.get("id") or data.get("address") or ""))
+                    self._send_json({"ok": True})
+
+                elif path == "/api/servers/browse":
+                    items, warns = browse_online_servers(
+                        query=str(data.get("query") or ""),
+                        category=str(data.get("category") or "all"),
+                    )
+                    self._send_json({"results": items, "warnings": warns})
+
+                elif path == "/api/servers/join":
+                    addr = str(data.get("address") or "").strip()
+                    prof = state.active_profile()
+                    if not prof or prof.get("server"):
+                        raise RuntimeError("Select a client profile first to join a server.")
+                    inst_dir = state.active_instance_dir()
+                    def _join_task():
+                        auth = (
+                            {"username": str(prof["offline"]), "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{prof['offline']}").hex, "access_token": "0", "user_type": "legacy"}
+                            if prof.get("offline")
+                            else authenticate(state.meta_dir, client_id=DEFAULT_MS_CLIENT_ID)
+                        )
+                        return build_and_launch_client(
+                            meta_dir=state.meta_dir, profile_dir=inst_dir,
+                            loader=prof.get("loader") or DEFAULT_CLIENT_LOADER,
+                            mc_version=prof.get("mc_version") or DEFAULT_MC_VERSION,
+                            loader_version=prof.get("loader_version"), custom_path=prof.get("custom_path"),
+                            custom_main_class=None, java_path=prof.get("java_path"),
+                            username=auth["username"], player_uuid=auth["uuid"],
+                            access_token=auth["access_token"], user_type=auth.get("user_type", "msa"),
+                            min_memory=prof.get("min_mem") or MIN_MEMORY, max_memory=prof.get("max_mem") or MAX_MEMORY,
+                            extra_jvm_args=[], extra_game_args=["--quickPlayMultiplayer", addr],
+                            process_callback=state.runner.register_process, cancel_event=state.runner.cancel_event, stream_output=True,
+                        )
+                    if not state.runner.start(f"Join {addr}", _join_task):
+                        raise RuntimeError(f"Busy with '{state.runner.current_task}'.")
+                    self._send_json({"ok": True, "message": f"Joining {addr}..."})
+
+                elif path == "/api/rcon/exec":
+                    out = send_rcon_command(
+                        str(data.get("host") or "127.0.0.1:25575"),
+                        int(data.get("port") or 25575),
+                        str(data.get("password") or ""),
+                        str(data.get("command") or ""),
+                    )
+                    self._send_json({"ok": True, "output": out})
+
+                elif path == "/api/logs/read":
+                    p_str = str(data.get("path") or "")
+                    self._send_json({"lines": read_log_file_tail(p_str, max_lines=500)})
+
+                elif path == "/api/logs/upload":
+                    p_str = str(data.get("path") or "")
+                    raw = Path(p_str).read_text(encoding="utf-8", errors="replace")
+                    self._send_json({"ok": True, "url": upload_log_to_mclogs(raw)})
+
                 elif path == "/api/cache/clear":
                     target = str(data.get("target") or "mods")
                     if target in ("mods", "all") and state.mods_cache_dir.is_dir():
@@ -21484,6 +26485,134 @@ def run_webui(
                     )
                     self._send_json({"results": items, "warnings": warns, "next_cursor": next_cur})
 
+                elif path == "/api/worlds/browse":
+                    prof = state.active_profile()
+                    mc_v = data.get("mc_version") or (prof.get("mc_version") if prof else None)
+                    items, warns = search_online_worlds(
+                        query=str(data.get("query") or ""),
+                        source=str(data.get("source") or "all"),
+                        category=str(data.get("category") or "all"),
+                        mc_version=mc_v,
+                        sort_by=str(data.get("sort") or "downloads"),
+                        limit=int(data.get("limit") or 24),
+                        page=int(data.get("page") or 1),
+                        cf_api_key=state.cf_api_key,
+                    )
+                    self._send_json({"results": items, "warnings": warns})
+
+                elif path == "/api/worlds/install":
+                    spec = str(data.get("spec") or "").strip()
+                    if not spec:
+                        raise RuntimeError("World spec or URL is required.")
+                    prof = state.active_profile()
+                    inst_dir = state.active_instance_dir()
+                    is_srv = bool(prof.get("server")) if prof else False
+                    mc_v = prof.get("mc_version") if prof else None
+                    wname = data.get("world_name") or None
+                    if not state.runner.start(
+                        f"Install World ({wname or spec})",
+                        lambda: install_world_spec(
+                            spec,
+                            inst_dir,
+                            is_server=is_srv,
+                            mc_version=mc_v,
+                            world_name=wname,
+                            mods_cache_dir=state.mods_cache_dir,
+                            cf_api_key=state.cf_api_key,
+                        ),
+                    ):
+                        raise RuntimeError(f"Busy with '{state.runner.current_task}'.")
+                    self._send_json({"ok": True, "message": f"Installing world '{wname or spec}'..."})
+
+                elif path == "/api/worlds/upload-zip":
+                    import base64
+                    raw_zip = base64.b64decode(str(data.get("data_b64") or ""))
+                    fname = sanitize_filename(str(data.get("filename") or "world.zip"))
+                    prof = state.active_profile()
+                    inst_dir = state.active_instance_dir()
+                    is_srv = bool(prof.get("server")) if prof else False
+
+                    def _up_task():
+                        with tempfile.TemporaryDirectory(prefix="mc_world_up_") as tdir:
+                            zp = Path(tdir) / fname
+                            zp.write_bytes(raw_zip)
+                            return install_world_archive(zp, inst_dir, is_server=is_srv)
+
+                    if not state.runner.start(f"Import World ({fname})", _up_task):
+                        raise RuntimeError(f"Busy with '{state.runner.current_task}'.")
+                    self._send_json({"ok": True, "message": f"Importing world archive '{fname}'..."})
+
+                elif path == "/api/worlds/backup":
+                    folder = str(data.get("folder") or "")
+                    prof = state.active_profile()
+                    is_srv = bool(prof.get("server")) if prof else False
+                    inst_dir = state.active_instance_dir()
+                    if not state.runner.start(
+                        f"Backup World ({folder})",
+                        lambda: backup_local_world(inst_dir, folder, is_server=is_srv),
+                    ):
+                        raise RuntimeError(f"Busy with '{state.runner.current_task}'.")
+                    self._send_json({"ok": True, "message": f"Backing up '{folder}'..."})
+
+                elif path == "/api/worlds/duplicate":
+                    folder = str(data.get("folder") or "")
+                    prof = state.active_profile()
+                    is_srv = bool(prof.get("server")) if prof else False
+                    dest = duplicate_local_world(state.active_instance_dir(), folder, is_server=is_srv)
+                    self._send_json({"ok": True, "message": f"Duplicated '{folder}' -> '{dest.name}'."})
+
+                elif path == "/api/worlds/delete":
+                    folder = str(data.get("folder") or "")
+                    prof = state.active_profile()
+                    is_srv = bool(prof.get("server")) if prof else False
+                    delete_local_world(state.active_instance_dir(), folder, is_server=is_srv)
+                    self._send_json({"ok": True, "message": f"Deleted world '{folder}'."})
+
+                elif path == "/api/worlds/activate":
+                    folder = str(data.get("folder") or "")
+                    set_active_server_world(state.active_instance_dir(), folder)
+                    self._send_json({"ok": True, "message": f"Active server world set to '{folder}'."})
+
+                elif path == "/api/worlds/play":
+                    folder = str(data.get("folder") or "")
+                    prof = state.active_profile()
+                    if not prof or prof.get("server"):
+                        raise RuntimeError("Quick Play is only available for client profiles.")
+                    inst_dir = state.active_instance_dir()
+                    pname = state.active_profile_name or "profile"
+
+                    def _play_world_task():
+                        if prof.get("offline"):
+                            off = str(prof["offline"])
+                            auth = {"username": off, "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{off}").hex, "access_token": "0", "user_type": "legacy"}
+                        else:
+                            auth = authenticate(state.meta_dir, client_id=DEFAULT_MS_CLIENT_ID)
+                        return build_and_launch_client(
+                            meta_dir=state.meta_dir,
+                            profile_dir=inst_dir,
+                            loader=prof.get("loader") or DEFAULT_CLIENT_LOADER,
+                            mc_version=prof.get("mc_version") or DEFAULT_MC_VERSION,
+                            loader_version=prof.get("loader_version"),
+                            custom_path=prof.get("custom_path"),
+                            custom_main_class=None,
+                            java_path=prof.get("java_path"),
+                            username=auth["username"],
+                            player_uuid=auth["uuid"],
+                            access_token=auth["access_token"],
+                            user_type=auth.get("user_type", "msa"),
+                            min_memory=prof.get("min_mem") or MIN_MEMORY,
+                            max_memory=prof.get("max_mem") or MAX_MEMORY,
+                            extra_jvm_args=[],
+                            extra_game_args=["--quickPlaySingleplayer", folder],
+                            process_callback=state.runner.register_process,
+                            cancel_event=state.runner.cancel_event,
+                            stream_output=True,
+                        )
+
+                    if not state.runner.start(f"Play World ({folder})", _play_world_task):
+                        raise RuntimeError(f"Busy with '{state.runner.current_task}'.")
+                    self._send_json({"ok": True, "message": f"Launching '{pname}' directly into '{folder}'..."})
+
                 elif path == "/api/skins/reset":
                     if not state.runner.start("Reset Skin", lambda: reset_mc_skin(state.meta_dir)):
                         raise RuntimeError(f"Busy with '{state.runner.current_task}'.")
@@ -21536,6 +26665,1874 @@ def run_webui(
         server.server_close()
 
 
+
+
+# ============================================================
+# MINECRAFT WORLD ENGINE (PHASE 1)
+# Pure-Stdlib level.dat NBT Reader, Smart Archive Installer,
+# Local World Manager, & Multi-Source Online World Browser
+# ============================================================
+
+WORLD_SOURCES = ("all", "curseforge", "mcmaps", "planetmc", "github", "codeberg")
+WORLD_CATEGORIES = (
+    "all",
+    "adventure",
+    "survival",
+    "parkour",
+    "puzzle",
+    "horror",
+    "creation",
+    "ctm",
+    "modded",
+)
+CURSEFORGE_WORLDS_CLASS_ID = 17
+CURSEFORGE_WORLD_CAT_IDS = {
+    "adventure": 253,
+    "creation": 250,
+    "modded": 248,
+    "parkour": 251,
+    "puzzle": 252,
+    "survival": 249,
+}
+MCMAPS_CATEGORY_SLUGS = {
+    "adventure": "adventure-maps",
+    "survival": "survival-maps",
+    "parkour": "parkour-maps",
+    "puzzle": "puzzle-maps",
+    "horror": "horror-maps",
+    "creation": "creation-maps",
+    "ctm": "ctm-maps",
+}
+GAME_TYPE_NAMES = {
+    0: "Survival",
+    1: "Creative",
+    2: "Adventure",
+    3: "Spectator",
+}
+
+
+# ---- Pure-Stdlib NBT Reader for level.dat ----
+
+def _nbt_read_str(buf: io.BytesIO) -> str:
+    raw_len = buf.read(2)
+    if len(raw_len) < 2:
+        return ""
+    length = struct.unpack(">H", raw_len)[0]
+    return buf.read(length).decode("utf-8", errors="replace")
+
+
+def _nbt_read_payload(tag_id: int, buf: io.BytesIO):
+    if tag_id == 1:  # Byte
+        return struct.unpack(">b", buf.read(1))[0]
+    if tag_id == 2:  # Short
+        return struct.unpack(">h", buf.read(2))[0]
+    if tag_id == 3:  # Int
+        return struct.unpack(">i", buf.read(4))[0]
+    if tag_id == 4:  # Long
+        return struct.unpack(">q", buf.read(8))[0]
+    if tag_id == 5:  # Float
+        return struct.unpack(">f", buf.read(4))[0]
+    if tag_id == 6:  # Double
+        return struct.unpack(">d", buf.read(8))[0]
+    if tag_id == 7:  # Byte_Array
+        n = struct.unpack(">i", buf.read(4))[0]
+        return buf.read(max(0, n))
+    if tag_id == 8:  # String
+        return _nbt_read_str(buf)
+    if tag_id == 9:  # List
+        elem_type = struct.unpack(">B", buf.read(1))[0]
+        n = struct.unpack(">i", buf.read(4))[0]
+        return [_nbt_read_payload(elem_type, buf) for _ in range(max(0, n))]
+    if tag_id == 10:  # Compound
+        out: dict[str, object] = {}
+        while True:
+            t_raw = buf.read(1)
+            if not t_raw:
+                break
+            t = t_raw[0]
+            if t == 0:
+                break
+            name = _nbt_read_str(buf)
+            out[name] = _nbt_read_payload(t, buf)
+        return out
+    if tag_id == 11:  # Int_Array
+        n = struct.unpack(">i", buf.read(4))[0]
+        return list(struct.unpack(f">{max(0, n)}i", buf.read(max(0, n) * 4)))
+    if tag_id == 12:  # Long_Array
+        n = struct.unpack(">i", buf.read(4))[0]
+        return list(struct.unpack(f">{max(0, n)}q", buf.read(max(0, n) * 8)))
+    raise ValueError(f"Unknown NBT tag ID: {tag_id}")
+
+
+def parse_level_dat_bytes(raw_bytes: bytes) -> dict:
+    """
+    Parses a Minecraft Java `level.dat` (GZip-compressed or uncompressed NBT)
+    using only Python's stdlib (`gzip` + `struct`) and returns a normalized
+    metadata summary dict.
+    """
+    import gzip
+
+    if raw_bytes[:2] == b"\x1f\x8b":
+        data_bytes = gzip.decompress(raw_bytes)
+    else:
+        data_bytes = raw_bytes
+
+    buf = io.BytesIO(data_bytes)
+    root_type_raw = buf.read(1)
+    if not root_type_raw or root_type_raw[0] != 10:
+        raise ValueError("Not a valid NBT compound file.")
+    _nbt_read_str(buf)  # root name (usually empty)
+    root = _nbt_read_payload(10, buf)
+    if not isinstance(root, dict):
+        return {}
+    data = root.get("Data") if isinstance(root.get("Data"), dict) else root
+
+    ver_block = data.get("Version") if isinstance(data.get("Version"), dict) else {}
+    wgs = data.get("WorldGenSettings") if isinstance(data.get("WorldGenSettings"), dict) else {}
+    seed = wgs.get("seed")
+    if seed is None:
+        seed = data.get("RandomSeed")
+
+    game_type_num = data.get("GameType")
+    game_mode = GAME_TYPE_NAMES.get(int(game_type_num), "Unknown") if isinstance(game_type_num, int) else "Unknown"
+    hardcore = bool(data.get("hardcore"))
+    if hardcore:
+        game_mode = "Hardcore"
+
+    last_played_ms = data.get("LastPlayed")
+    last_played_ts = (float(last_played_ms) / 1000.0) if isinstance(last_played_ms, (int, float)) and last_played_ms > 0 else 0.0
+
+    return {
+        "level_name": str(data.get("LevelName") or ""),
+        "mc_version": str(ver_block.get("Name") or ""),
+        "game_mode": game_mode,
+        "hardcore": hardcore,
+        "allow_commands": bool(data.get("allowCommands")),
+        "seed": str(seed) if seed is not None else "",
+        "last_played_ts": last_played_ts,
+        "last_played_str": format_timestamp_date(last_played_ts),
+        "day_time": int(data.get("DayTime") or 0),
+        "time": int(data.get("Time") or 0),
+    }
+
+
+def read_world_metadata(world_dir: Path, is_active_server_world: bool = False) -> dict:
+    """Reads `level.dat`, folder size, datapack count, and `icon.png` for a local world directory."""
+    meta = {
+        "folder": world_dir.name,
+        "path": str(world_dir.resolve()),
+        "level_name": world_dir.name,
+        "mc_version": "unknown",
+        "game_mode": "Unknown",
+        "hardcore": False,
+        "seed": "",
+        "last_played_ts": 0.0,
+        "last_played_str": "-",
+        "size_bytes": 0,
+        "size_str": "0 B",
+        "has_icon": (world_dir / "icon.png").is_file(),
+        "icon_path": str((world_dir / "icon.png").resolve()) if (world_dir / "icon.png").is_file() else "",
+        "has_resources_zip": (world_dir / "resources.zip").is_file(),
+        "datapack_count": 0,
+        "active": is_active_server_world,
+    }
+    level_dat = world_dir / "level.dat"
+    if level_dat.is_file():
+        try:
+            parsed = parse_level_dat_bytes(level_dat.read_bytes())
+            if parsed.get("level_name"):
+                meta["level_name"] = parsed["level_name"]
+            if parsed.get("mc_version"):
+                meta["mc_version"] = parsed["mc_version"]
+            meta["game_mode"] = parsed.get("game_mode") or "Unknown"
+            meta["hardcore"] = bool(parsed.get("hardcore"))
+            meta["seed"] = parsed.get("seed") or ""
+            meta["last_played_ts"] = float(parsed.get("last_played_ts") or 0.0)
+            meta["last_played_str"] = parsed.get("last_played_str") or "-"
+        except Exception:
+            pass
+
+    size_bytes, _ = _dir_size_and_count(world_dir)
+    meta["size_bytes"] = size_bytes
+    meta["size_str"] = format_bytes(size_bytes)
+
+    dp_dir = world_dir / "datapacks"
+    if dp_dir.is_dir():
+        try:
+            meta["datapack_count"] = sum(
+                1 for p in dp_dir.iterdir()
+                if (p.is_file() and p.suffix.lower() == ".zip") or (p.is_dir() and (p / "pack.mcmeta").is_file())
+            )
+        except OSError:
+            pass
+    return meta
+
+
+# ---- Local World Manager (List, Activate, Backup, Duplicate, Delete) ----
+
+def _worlds_root_for(instance_dir: Path, is_server: bool = False) -> Path:
+    return instance_dir if is_server else (instance_dir / "saves")
+
+
+def list_local_worlds(instance_dir: Path, is_server: bool = False) -> list[dict]:
+    """Lists all local Minecraft worlds in a client (`saves/`) or server instance directory."""
+    root = _worlds_root_for(instance_dir, is_server=is_server)
+    if not root.is_dir():
+        return []
+    active_lvl = _read_server_level_name(instance_dir) if is_server else ""
+    worlds: list[dict] = []
+    for child in sorted(root.iterdir()):
+        if not child.is_dir():
+            continue
+        if (child / "level.dat").is_file():
+            worlds.append(read_world_metadata(child, is_active_server_world=(is_server and child.name == active_lvl)))
+    worlds.sort(key=lambda w: (not w.get("active", False), -float(w.get("last_played_ts") or 0.0), w["folder"].lower()))
+    return worlds
+
+
+def find_local_world_dir(instance_dir: Path, query: str, is_server: bool = False) -> Path:
+    """Resolves a local world directory by folder name or level_name (case-insensitive)."""
+    q = strip_quotes(query).strip().lower()
+    if not q:
+        raise RuntimeError("World name is required.")
+    worlds = list_local_worlds(instance_dir, is_server=is_server)
+    for w in worlds:
+        if w["folder"].lower() == q or w["level_name"].lower() == q:
+            return Path(w["path"])
+    for w in worlds:
+        if q in w["folder"].lower() or q in w["level_name"].lower():
+            return Path(w["path"])
+    raise RuntimeError(f"Local world '{query}' not found in {_worlds_root_for(instance_dir, is_server)}.")
+
+
+def set_active_server_world(server_dir: Path, world_name: str) -> str:
+    """Sets `level-name=<world_folder>` in `<server_dir>/server.properties`."""
+    wdir = find_local_world_dir(server_dir, world_name, is_server=True)
+    folder = wdir.name
+    props_path = server_dir / "server.properties"
+    lines = props_path.read_text(encoding="utf-8", errors="ignore").splitlines() if props_path.is_file() else []
+    updated = False
+    new_lines: list[str] = []
+    for ln in lines:
+        stripped = ln.strip()
+        if not stripped.startswith("#") and "=" in stripped and stripped.split("=", 1)[0].strip() == "level-name":
+            new_lines.append(f"level-name={folder}")
+            updated = True
+        else:
+            new_lines.append(ln)
+    if not updated:
+        new_lines.append(f"level-name={folder}")
+    props_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    print(f"[WORLD] Set active server world (level-name={folder}) in {props_path}")
+    return folder
+
+
+def backup_local_world(
+    instance_dir: Path,
+    world_name: str,
+    is_server: bool = False,
+    out_path: str | None = None,
+) -> Path:
+    """Creates a clean `.zip` backup of a local world folder."""
+    wdir = find_local_world_dir(instance_dir, world_name, is_server=is_server)
+    if out_path:
+        dest = resolve_path(out_path)
+    else:
+        backups_dir = instance_dir / "world_backups"
+        backups_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        dest = backups_dir / f"{sanitize_filename(wdir.name)}_{stamp}.zip"
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f"{dest.name}.{os.getpid()}.part")
+    count = 0
+    try:
+        with ZipFile(tmp, "w", compression=ZIP_DEFLATED) as zf:
+            for item in wdir.rglob("*"):
+                if item.is_file() and item.name != "session.lock":
+                    arcname = f"{wdir.name}/{item.relative_to(wdir).as_posix()}"
+                    zf.write(item, arcname=arcname)
+                    count += 1
+        os.replace(tmp, dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    print(f"[WORLD] Backed up '{wdir.name}' ({count} files) -> {dest}")
+    return dest
+
+
+def duplicate_local_world(
+    instance_dir: Path,
+    world_name: str,
+    new_name: str | None = None,
+    is_server: bool = False,
+) -> Path:
+    """Duplicates a local world folder safely (skipping session.lock)."""
+    src = find_local_world_dir(instance_dir, world_name, is_server=is_server)
+    root = _worlds_root_for(instance_dir, is_server=is_server)
+    base_name = sanitize_filename(new_name or f"{src.name}_copy")
+    dest = root / base_name
+    n = 2
+    while dest.exists():
+        dest = root / f"{base_name}_{n}"
+        n += 1
+    shutil.copytree(src, dest, ignore=shutil.ignore_patterns("session.lock"))
+    print(f"[WORLD] Duplicated '{src.name}' -> '{dest.name}'")
+    return dest
+
+
+def delete_local_world(instance_dir: Path, world_name: str, is_server: bool = False) -> str:
+    """Deletes a local world directory permanently."""
+    target = find_local_world_dir(instance_dir, world_name, is_server=is_server)
+    name = target.name
+    shutil.rmtree(target)
+    print(f"[WORLD] Deleted local world '{name}' ({target})")
+    return name
+
+
+# ---- Smart World Archive Inspector & Installer ----
+
+def inspect_world_zip(archive_path: Path) -> dict:
+    """
+    Inspects a local `.zip` world archive to locate `level.dat` at any nesting depth,
+    parse its NBT metadata, and detect bundled resource packs.
+    """
+    if not archive_path.is_file():
+        raise FileNotFoundError(f"World archive not found: {archive_path}")
+    if not is_zip_or_jar_file(archive_path):
+        raise RuntimeError(f"'{archive_path.name}' is not a valid ZIP archive.")
+
+    with ZipFile(archive_path, "r") as zf:
+        names = [n for n in zf.namelist() if not n.startswith("__MACOSX/")]
+        level_hits = [
+            n for n in names
+            if (n == "level.dat" or n.endswith("/level.dat")) and not n.endswith("/")
+        ]
+        if not level_hits:
+            raise RuntimeError(
+                f"No 'level.dat' found inside '{archive_path.name}'. "
+                "This archive does not appear to be a Minecraft Java world."
+            )
+        # Prefer the shallowest level.dat
+        level_hits.sort(key=lambda s: (s.count("/"), len(s)))
+        level_member = level_hits[0]
+        prefix = level_member[: -len("level.dat")]  # "" or "Wrapper/MyWorld/"
+
+        folder_guess = (
+            prefix.rstrip("/").split("/")[-1]
+            if prefix
+            else archive_path.stem
+        )
+        nbt_info: dict = {}
+        try:
+            nbt_info = parse_level_dat_bytes(zf.read(level_member))
+        except Exception:
+            nbt_info = {}
+
+        # Detect bundled resource packs (inside world as resources.zip or sibling *.zip)
+        has_embedded_rp = f"{prefix}resources.zip" in names
+        sibling_rps: list[str] = []
+        for n in names:
+            if n.lower().endswith(".zip") and not n.startswith(prefix) and not n.endswith("/"):
+                if any(tok in n.lower() for tok in ("resource", "texture", "pack", "rp")):
+                    sibling_rps.append(n)
+
+        file_count = sum(1 for n in names if n.startswith(prefix) and not n.endswith("/"))
+        return {
+            "archive": str(archive_path.resolve()),
+            "prefix": prefix,
+            "folder_name": sanitize_filename(folder_guess or nbt_info.get("level_name") or archive_path.stem),
+            "level_name": nbt_info.get("level_name") or folder_guess or archive_path.stem,
+            "mc_version": nbt_info.get("mc_version") or "unknown",
+            "game_mode": nbt_info.get("game_mode") or "Unknown",
+            "hardcore": bool(nbt_info.get("hardcore")),
+            "seed": nbt_info.get("seed") or "",
+            "file_count": file_count,
+            "has_embedded_rp": has_embedded_rp,
+            "sibling_rps": sibling_rps,
+        }
+
+
+def install_world_archive(
+    archive_path: Path,
+    instance_dir: Path,
+    is_server: bool = False,
+    world_name: str | None = None,
+    activate_server_world: bool = False,
+    overwrite: bool = False,
+) -> dict:
+    """
+    Extracts a Minecraft world `.zip` safely into `<profile>/saves/<world>` (client)
+    or `<server_dir>/<world>` (server), stripping arbitrary wrapper directories so
+    `level.dat` lands at the world root.
+    """
+    info = inspect_world_zip(archive_path)
+    worlds_root = _worlds_root_for(instance_dir, is_server=is_server)
+    worlds_root.mkdir(parents=True, exist_ok=True)
+
+    desired = sanitize_filename(world_name or info["folder_name"] or archive_path.stem)
+    target_dir = safe_join(worlds_root, desired)
+    if target_dir.exists():
+        if overwrite:
+            shutil.rmtree(target_dir)
+        else:
+            n = 2
+            while target_dir.exists():
+                target_dir = safe_join(worlds_root, f"{desired} ({n})")
+                n += 1
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    prefix = info["prefix"]
+    extracted_rps: list[str] = []
+
+    with ZipFile(archive_path, "r") as zf:
+        extracted_count = _extract_zip_subtree(zf, prefix, target_dir)
+        # Extract any sibling resource packs into <instance>/resourcepacks/ for clients
+        if info["sibling_rps"] and not is_server:
+            rp_dir = instance_dir / "resourcepacks"
+            rp_dir.mkdir(parents=True, exist_ok=True)
+            for rp_member in info["sibling_rps"]:
+                rp_name = sanitize_filename(Path(rp_member).name)
+                rp_dest = safe_join(rp_dir, rp_name)
+                with zf.open(rp_member, "r") as s, open(rp_dest, "wb") as d:
+                    shutil.copyfileobj(s, d)
+                extracted_rps.append(str(rp_dest))
+                print(f"[WORLD] Installed bundled resourcepack -> {rp_dest}")
+
+    print(
+        f"[WORLD] Installed '{info['level_name']}' ({extracted_count} files, "
+        f"MC {info['mc_version']}, {info['game_mode']}) -> {target_dir}"
+    )
+    if info["has_embedded_rp"]:
+        if is_server:
+            print("[WORLD] Note: This world contains 'resources.zip'. Host it via server.properties resource-pack= if needed.")
+        else:
+            print("[WORLD] Embedded 'resources.zip' preserved (Minecraft loads it automatically in Singleplayer).")
+
+    if is_server and activate_server_world:
+        set_active_server_world(instance_dir, target_dir.name)
+
+    meta = read_world_metadata(target_dir, is_active_server_world=(is_server and activate_server_world))
+    meta["bundled_resourcepacks"] = extracted_rps
+    return meta
+
+
+# ---- Multi-Source Online World Browser (CurseForge, MinecraftMaps, PlanetMC, GitHub, Codeberg) ----
+
+def _world_fetch_html(url: str, timeout: int = 12) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as err:
+        raise RuntimeError(f"HTTP {err.code} from {urllib.parse.urlparse(url).netloc}") from err
+    except urllib.error.URLError as err:
+        raise RuntimeError(f"Network error contacting {urllib.parse.urlparse(url).netloc}: {err.reason}") from err
+
+
+def _search_worlds_curseforge(
+    query: str = "",
+    category: str = "all",
+    mc_version: str | None = None,
+    sort_by: str = "downloads",
+    limit: int = 15,
+    page: int = 1,
+    cf_api_key: str | None = None,
+) -> list[dict]:
+    """Searches CurseForge Worlds (`classId=17`) via official API or keyless `api.curse.tools` proxy."""
+    eff_limit = max(1, min(int(limit), 50))
+    offset = max(0, (max(1, int(page)) - 1) * eff_limit)
+    params: dict[str, object] = {
+        "gameId": 432,
+        "classId": CURSEFORGE_WORLDS_CLASS_ID,
+        "sortField": CURSEFORGE_SORT_FIELD_MAP.get(sort_by, 6),
+        "sortOrder": "desc",
+        "index": offset,
+        "pageSize": eff_limit,
+    }
+    if query.strip():
+        params["searchFilter"] = query.strip()
+    if mc_version:
+        params["gameVersion"] = mc_version
+    cat_key = (category or "all").strip().lower()
+    if cat_key in CURSEFORGE_WORLD_CAT_IDS:
+        params["categoryId"] = CURSEFORGE_WORLD_CAT_IDS[cat_key]
+
+    payload = _cf_api_get(f"/mods/search?{urllib.parse.urlencode(params)}", cf_api_key=cf_api_key, quiet=True)
+    items = payload.get("data") or []
+    results: list[dict] = []
+    for idx, mod in enumerate(items):
+        mid = str(mod.get("id") or "")
+        slug = str(mod.get("slug") or mid)
+        authors = mod.get("authors") or []
+        author_name = str(authors[0].get("name") or "CurseForge") if authors else "CurseForge"
+        logo = mod.get("logo") or {}
+        icon_url = str(logo.get("thumbnailUrl") or logo.get("url") or "")
+        mc_vers: list[str] = []
+        for fidx in mod.get("latestFilesIndexes") or []:
+            gv = fidx.get("gameVersion")
+            if gv and str(gv) not in mc_vers:
+                mc_vers.append(str(gv))
+        cats = [str(c.get("name")) for c in (mod.get("categories") or []) if c.get("name")]
+        updated_ts = parse_iso_timestamp(mod.get("dateModified"))
+        web_url = (mod.get("links") or {}).get("websiteUrl") or f"https://www.curseforge.com/minecraft/worlds/{slug}"
+        results.append({
+            "source": "curseforge",
+            "id": mid,
+            "slug": slug,
+            "install_spec": f"curseforge:{mid}",
+            "title": str(mod.get("name") or slug),
+            "author": author_name,
+            "description": str(mod.get("summary") or ""),
+            "icon_url": icon_url,
+            "category": cats[0] if cats else "World",
+            "downloads": int(mod.get("downloadCount") or 0),
+            "mc_versions": mc_vers,
+            "updated_ts": updated_ts,
+            "updated_str": format_timestamp_date(updated_ts),
+            "page_url": web_url,
+            "direct_download": True,
+            "relevance_rank": idx,
+        })
+    return results
+
+
+def _search_worlds_mcmaps(
+    query: str = "",
+    category: str = "all",
+    page: int = 1,
+    limit: int = 15,
+) -> list[dict]:
+    """Browses or searches MinecraftMaps.com curated Java maps."""
+    q = query.strip()
+    p = max(1, int(page))
+    cat_key = (category or "all").strip().lower()
+    if q:
+        url = f"https://www.minecraftmaps.com/search?q={urllib.parse.quote(q, safe='')}&page={p}"
+    elif cat_key in MCMAPS_CATEGORY_SLUGS:
+        url = f"https://www.minecraftmaps.com/{MCMAPS_CATEGORY_SLUGS[cat_key]}?page={p}"
+    else:
+        url = f"https://www.minecraftmaps.com/all-maps?page={p}"
+
+    html = _world_fetch_html(url)
+    seen: set[str] = set()
+    results: list[dict] = []
+    # Match map detail links like /adventure-maps/some-map-slug
+    pat = re.compile(
+        r'href="((?:https://www\.minecraftmaps\.com)?/([a-z]+-maps)/([a-z0-9][a-z0-9-]{2,80}))"',
+        re.I,
+    )
+    for idx, m in enumerate(pat.finditer(html)):
+        href, cat_slug, map_slug = m.group(1), m.group(2).lower(), m.group(3).lower()
+        if map_slug in seen or map_slug in ("all-maps", "search", "submit-a-map"):
+            continue
+        seen.add(map_slug)
+        full_url = href if href.startswith("http") else f"https://www.minecraftmaps.com{href}"
+        # Try to grab nearby thumbnail & title snippet
+        ctx_start = max(0, m.start() - 350)
+        ctx_end = min(len(html), m.end() + 450)
+        snippet = html[ctx_start:ctx_end]
+        img_m = re.search(r'<img[^>]+src="([^"]+(?:\.jpg|\.jpeg|\.png|\.webp)[^"]*)"', snippet, re.I)
+        icon_url = ""
+        if img_m:
+            raw_img = img_m.group(1)
+            icon_url = raw_img if raw_img.startswith("http") else f"https://www.minecraftmaps.com/{raw_img.lstrip('/')}"
+        title = map_slug.replace("-", " ").title()
+        results.append({
+            "source": "mcmaps",
+            "id": f"{cat_slug}/{map_slug}",
+            "slug": map_slug,
+            "install_spec": f"mcmaps:{cat_slug}/{map_slug}",
+            "title": title,
+            "author": "MinecraftMaps",
+            "description": f"Curated {cat_slug.replace('-maps', '').title()} map from MinecraftMaps.com",
+            "icon_url": icon_url,
+            "category": cat_slug.replace("-maps", "").title(),
+            "downloads": 0,
+            "mc_versions": [],
+            "updated_ts": 0.0,
+            "updated_str": "-",
+            "page_url": full_url,
+            "direct_download": True,
+            "relevance_rank": idx,
+        })
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _search_worlds_planetmc(
+    query: str = "",
+    category: str = "all",
+    page: int = 1,
+    limit: int = 15,
+) -> list[dict]:
+    """Browses or searches Planet Minecraft Maps (`planetminecraft.com/projects/`)."""
+    q = query.strip()
+    p = max(1, int(page))
+    cat_key = (category or "all").strip().lower()
+    params: dict[str, object] = {"p": p}
+    if q:
+        params["keywords"] = q
+    if cat_key != "all":
+        params["category"] = cat_key
+    url = f"https://www.planetminecraft.com/projects/?{urllib.parse.urlencode(params)}"
+
+    html = _world_fetch_html(url)
+    seen: set[str] = set()
+    results: list[dict] = []
+    for idx, m in enumerate(re.finditer(r'href="/project/([a-z0-9][a-z0-9-]{2,80})/"[^>]*title="([^"]+)"', html, re.I)):
+        slug, title = m.group(1).lower(), m.group(2).strip()
+        if slug in seen:
+            continue
+        seen.add(slug)
+        ctx = html[max(0, m.start() - 300) : min(len(html), m.end() + 300)]
+        img_m = re.search(r'<img[^>]+(?:data-src|src)="(https://static\.planetminecraft\.com/[^"]+)"', ctx, re.I)
+        results.append({
+            "source": "planetmc",
+            "id": slug,
+            "slug": slug,
+            "install_spec": f"planetmc:{slug}",
+            "title": title or slug.replace("-", " ").title(),
+            "author": "PlanetMC",
+            "description": "Community map on Planet Minecraft",
+            "icon_url": img_m.group(1) if img_m else "",
+            "category": cat_key.title() if cat_key != "all" else "Map",
+            "downloads": 0,
+            "mc_versions": [],
+            "updated_ts": 0.0,
+            "updated_str": "-",
+            "page_url": f"https://www.planetminecraft.com/project/{slug}/",
+            "direct_download": True,
+            "relevance_rank": idx,
+        })
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _search_worlds_github(
+    query: str = "",
+    category: str = "all",
+    sort_by: str = "downloads",
+    limit: int = 15,
+    page: int = 1,
+) -> list[dict]:
+    """Searches GitHub repositories for Minecraft worlds/maps with downloadable `.zip` releases."""
+    terms = ["minecraft", "map OR world"]
+    if query.strip():
+        terms.insert(0, query.strip())
+    if category and category.lower() != "all":
+        terms.append(category.lower())
+    params: dict[str, object] = {
+        "q": " ".join(terms),
+        "per_page": max(1, min(int(limit), 30)),
+        "page": max(1, int(page)),
+        "order": "desc",
+    }
+    if sort_by in ("downloads", "follows"):
+        params["sort"] = "stars"
+    elif sort_by in ("updated", "newest"):
+        params["sort"] = "updated"
+
+    payload = get_json(f"{GITHUB_API_BASE}/search/repositories?{urllib.parse.urlencode(params)}", quiet=True)
+    results: list[dict] = []
+    for idx, repo in enumerate(payload.get("items") or []):
+        full_name = str(repo.get("full_name") or "")
+        owner = (repo.get("owner") or {}).get("login") or "unknown"
+        updated_ts = parse_iso_timestamp(repo.get("pushed_at") or repo.get("updated_at"))
+        results.append({
+            "source": "github",
+            "id": full_name,
+            "slug": full_name,
+            "install_spec": f"github:{full_name}",
+            "title": str(repo.get("name") or full_name),
+            "author": owner,
+            "description": str(repo.get("description") or ""),
+            "icon_url": str((repo.get("owner") or {}).get("avatar_url") or ""),
+            "category": "GitHub Map",
+            "downloads": int(repo.get("stargazers_count") or 0),
+            "mc_versions": [],
+            "updated_ts": updated_ts,
+            "updated_str": format_timestamp_date(updated_ts),
+            "page_url": str(repo.get("html_url") or f"https://github.com/{full_name}"),
+            "direct_download": True,
+            "relevance_rank": idx,
+        })
+    return results
+
+
+def _search_worlds_codeberg(
+    query: str = "",
+    category: str = "all",
+    sort_by: str = "downloads",
+    limit: int = 15,
+    page: int = 1,
+) -> list[dict]:
+    """Searches Codeberg repositories for open-source Minecraft worlds/maps."""
+    cb_base = globals().get("CODEBERG_API_BASE", "https://codeberg.org/api/v1")
+    terms = ["minecraft", "world"]
+    if query.strip():
+        terms.insert(0, query.strip())
+    if category and category.lower() != "all":
+        terms.append(category.lower())
+    cb_sort = "updated" if sort_by in ("updated", "newest") else "stars"
+    params: dict[str, object] = {
+        "q": " ".join(terms),
+        "limit": max(1, min(int(limit), 30)),
+        "page": max(1, int(page)),
+        "sort": cb_sort,
+        "order": "desc",
+    }
+    payload = get_json(f"{cb_base}/repos/search?{urllib.parse.urlencode(params)}", quiet=True)
+    results: list[dict] = []
+    for idx, repo in enumerate(payload.get("data") or []):
+        full_name = str(repo.get("full_name") or "")
+        owner_obj = repo.get("owner") or {}
+        owner = str(owner_obj.get("login") or owner_obj.get("username") or "unknown")
+        updated_ts = parse_iso_timestamp(repo.get("updated_at"))
+        results.append({
+            "source": "codeberg",
+            "id": full_name,
+            "slug": full_name,
+            "install_spec": f"codeberg:{full_name}",
+            "title": str(repo.get("name") or full_name),
+            "author": owner,
+            "description": str(repo.get("description") or ""),
+            "icon_url": str(owner_obj.get("avatar_url") or ""),
+            "category": "Codeberg Map",
+            "downloads": int(repo.get("stars_count") or 0),
+            "mc_versions": [],
+            "updated_ts": updated_ts,
+            "updated_str": format_timestamp_date(updated_ts),
+            "page_url": str(repo.get("html_url") or f"https://codeberg.org/{full_name}"),
+            "direct_download": True,
+            "relevance_rank": idx,
+        })
+    return results
+
+
+def search_online_worlds(
+    query: str = "",
+    source: str = "all",
+    category: str = "all",
+    mc_version: str | None = None,
+    sort_by: str = "downloads",
+    limit: int = 20,
+    page: int = 1,
+    cf_api_key: str | None = None,
+) -> tuple[list[dict], list[str]]:
+    """Searches all configured Minecraft world sources in parallel and returns (results, warnings)."""
+    src = (source or "all").strip().lower()
+    if src not in WORLD_SOURCES:
+        raise RuntimeError(f"Unknown world source '{source}'. Choose from: {', '.join(WORLD_SOURCES)}.")
+
+    targets = ["curseforge", "mcmaps", "planetmc", "github", "codeberg"] if src == "all" else [src]
+    per_src = max(6, int(limit) if len(targets) == 1 else (int(limit) // len(targets) + 4))
+
+    def _run(t: str) -> tuple[str, list[dict]]:
+        if t == "curseforge":
+            return t, _search_worlds_curseforge(query, category, mc_version, sort_by, per_src, page, cf_api_key)
+        if t == "mcmaps":
+            return t, _search_worlds_mcmaps(query, category, page, per_src)
+        if t == "planetmc":
+            return t, _search_worlds_planetmc(query, category, page, per_src)
+        if t == "github":
+            return t, _search_worlds_github(query, category, sort_by, per_src, page)
+        if t == "codeberg":
+            return t, _search_worlds_codeberg(query, category, sort_by, per_src, page)
+        return t, []
+
+    buckets: dict[str, list[dict]] = {}
+    warnings: list[str] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        futs = {pool.submit(_run, t): t for t in targets}
+        for fut in concurrent.futures.as_completed(futs):
+            tname = futs[fut]
+            try:
+                k, items = fut.result()
+                buckets[k] = items
+            except Exception as exc:
+                warnings.append(f"[{tname}] {exc}")
+
+    # Interleave across sources so CurseForge, MinecraftMaps, PlanetMC, GitHub & Codeberg all surface cleanly
+    merged: list[dict] = []
+    max_len = max((len(v) for v in buckets.values()), default=0)
+    for i in range(max_len):
+        for t in targets:
+            arr = buckets.get(t) or []
+            if i < len(arr):
+                merged.append(arr[i])
+                if len(merged) >= limit:
+                    return merged, warnings
+    return merged, warnings
+
+
+def _resolve_mcmaps_zip_url(page_or_slug: str) -> tuple[str, str]:
+    """Resolves the direct `.zip` download URL from a MinecraftMaps.com map page."""
+    url = page_or_slug if is_url(page_or_slug) else f"https://www.minecraftmaps.com/{page_or_slug.lstrip('/')}"
+    html = _world_fetch_html(url)
+    # Look for direct .zip links or download button href
+    m = re.search(r'href="(https?://[^"]+\.zip(?:\?[^"]*)?)"', html, re.I)
+    if not m:
+        m = re.search(r'href="([^"]*/download[^"]*)"', html, re.I)
+    if not m:
+        raise RuntimeError(
+            f"Could not locate a direct .zip download link on {url}. "
+            "Open the map page in your browser, download the .zip, and install with `world install <file.zip>`."
+        )
+    dl = m.group(1)
+    if not dl.startswith("http"):
+        dl = urllib.parse.urljoin(url, dl)
+    title_slug = Path(urllib.parse.urlparse(url).path).name or "mcmaps-world"
+    return dl, title_slug.replace("-", " ").title()
+
+
+def _resolve_planetmc_zip_url(slug_or_url: str) -> tuple[str, str]:
+    """Resolves Planet Minecraft native map download URL (or provides page URL if external mirror)."""
+    if is_url(slug_or_url):
+        parts = [p for p in urllib.parse.urlparse(slug_or_url).path.split("/") if p]
+        slug = parts[1] if len(parts) >= 2 and parts[0].lower() == "project" else parts[-1]
+    else:
+        slug = slug_or_url.strip().strip("/")
+    dl = f"https://www.planetminecraft.com/project/{slug}/download/worldsave/"
+    return dl, slug.replace("-", " ").title()
+
+
+def install_world_spec(
+    raw_spec: str,
+    instance_dir: Path,
+    is_server: bool = False,
+    mc_version: str | None = None,
+    world_name: str | None = None,
+    activate_server_world: bool = False,
+    overwrite: bool = False,
+    mods_cache_dir: Path | None = None,
+    cf_api_key: str | None = None,
+) -> dict:
+    """
+    Universal world installer supporting ALL sources:
+      - `curseforge:<id_or_slug>[@<file_id>]` (or CurseForge worlds URL)
+      - `mcmaps:<cat/slug>` (or minecraftmaps.com URL)
+      - `planetmc:<slug>` (or planetminecraft.com/project/... URL)
+      - `github:<owner>/<repo>[@<tag>]`
+      - `codeberg:<owner>/<repo>[@<tag>]`
+      - Direct `https://.../*.zip` URL
+      - Local `.zip` file path
+    """
+    spec = strip_quotes(raw_spec)
+    if not spec:
+        raise ValueError("Empty world specification.")
+
+    # 1. Local .zip file
+    try:
+        local_p = resolve_path(spec)
+        if local_p.is_file():
+            return install_world_archive(
+                local_p,
+                instance_dir,
+                is_server=is_server,
+                world_name=world_name,
+                activate_server_world=activate_server_world,
+                overwrite=overwrite,
+            )
+    except OSError:
+        pass
+
+    source = "url"
+    ident = spec
+    ver_spec: str | None = None
+
+    if ":" in spec and not re.match(r"^[A-Za-z]:[\\/]", spec):
+        pfx, rest = spec.split(":", 1)
+        pl = pfx.lower()
+        if pl in ("http", "https"):
+            host = urllib.parse.urlparse(spec).netloc.lower()
+            if "curseforge.com" in host:
+                parsed = _parse_url_spec(spec)
+                source, ident, ver_spec = "curseforge", parsed["identifier"], parsed["version"]
+            elif "minecraftmaps.com" in host:
+                source, ident = "mcmaps", spec
+            elif "planetminecraft.com" in host:
+                source, ident = "planetmc", spec
+            elif "github.com" in host and "/releases/download/" not in spec:
+                parsed = _parse_url_spec(spec)
+                source, ident, ver_spec = "github", parsed["identifier"], parsed["version"]
+            elif "codeberg.org" in host and "/releases/download/" not in spec:
+                parts = [p for p in urllib.parse.urlparse(spec).path.split("/") if p]
+                source, ident = "codeberg", f"{parts[0]}/{parts[1]}"
+            else:
+                source, ident = "url", spec
+        elif pl in ("curseforge", "cf"):
+            source = "curseforge"
+            ident, ver_spec = _split_at_version(rest)
+        elif pl in ("mcmaps", "minecraftmaps"):
+            source, ident = "mcmaps", rest.strip()
+        elif pl in ("planetmc", "pmc"):
+            source, ident = "planetmc", rest.strip()
+        elif pl in ("github", "gh"):
+            source = "github"
+            ident, ver_spec = _split_at_version(rest)
+        elif pl in ("codeberg", "cb"):
+            source = "codeberg"
+            ident, ver_spec = _split_at_version(rest)
+        elif pl == "url":
+            source, ident = "url", rest.strip()
+        elif pl in ("file", "local"):
+            return install_world_archive(
+                resolve_path(rest),
+                instance_dir,
+                is_server=is_server,
+                world_name=world_name,
+                activate_server_world=activate_server_world,
+                overwrite=overwrite,
+            )
+
+    dl_urls: list[str] = []
+    fname = "world.zip"
+    hashes: dict | None = None
+    fallback_page = ""
+
+    if source == "curseforge":
+        if ident.isdigit():
+            mod = _cf_api_get(f"/mods/{ident}", cf_api_key=cf_api_key, quiet=True)["data"]
+        else:
+            qs = urllib.parse.urlencode({"gameId": 432, "classId": CURSEFORGE_WORLDS_CLASS_ID, "slug": ident})
+            res = _cf_api_get(f"/mods/search?{qs}", cf_api_key=cf_api_key, quiet=True).get("data") or []
+            if not res:
+                raise RuntimeError(f"CurseForge world '{ident}' not found.")
+            mod = res[0]
+        pid = int(mod["id"])
+        fallback_page = (mod.get("links") or {}).get("websiteUrl") or f"https://www.curseforge.com/projects/{pid}"
+        if ver_spec and ver_spec.isdigit():
+            chosen = _cf_api_get(f"/mods/{pid}/files/{ver_spec}", cf_api_key=cf_api_key, quiet=True).get("data")
+        else:
+            params: dict[str, object] = {"pageSize": 20}
+            if mc_version:
+                params["gameVersion"] = mc_version
+            flist = _cf_api_get(f"/mods/{pid}/files?{urllib.parse.urlencode(params)}", cf_api_key=cf_api_key, quiet=True).get("data") or []
+            if not flist and "gameVersion" in params:
+                flist = _cf_api_get(f"/mods/{pid}/files?pageSize=20", cf_api_key=cf_api_key, quiet=True).get("data") or []
+            if not flist:
+                raise RuntimeError(f"No downloadable world files found on CurseForge for '{mod.get('name', pid)}'.")
+            flist.sort(key=lambda f: (f.get("releaseType", 9), -int(f.get("id", 0))))
+            chosen = flist[0]
+        assert chosen is not None
+        fid = int(chosen["id"])
+        fname = sanitize_filename(chosen.get("fileName") or f"cf-world-{pid}-{fid}.zip")
+        primary = chosen.get("downloadUrl")
+        dl_urls = ([primary] if primary else []) + _cf_cdn_urls(fid, fname)
+        sha1 = next((h.get("value") for h in (chosen.get("hashes") or []) if h.get("algo") == 1), None)
+        hashes = {"sha1": sha1} if sha1 else None
+        world_name = world_name or str(mod.get("name") or "")
+
+    elif source == "mcmaps":
+        dl, guessed_title = _resolve_mcmaps_zip_url(ident)
+        dl_urls = [dl]
+        fname = sanitize_filename(Path(urllib.parse.urlparse(dl).path).name or f"{guessed_title}.zip")
+        world_name = world_name or guessed_title
+        fallback_page = ident if is_url(ident) else f"https://www.minecraftmaps.com/{ident.lstrip('/')}"
+
+    elif source == "planetmc":
+        dl, guessed_title = _resolve_planetmc_zip_url(ident)
+        dl_urls = [dl]
+        fname = sanitize_filename(f"{guessed_title}.zip")
+        world_name = world_name or guessed_title
+        fallback_page = ident if is_url(ident) else f"https://www.planetminecraft.com/project/{ident.strip('/')}/"
+
+    elif source in ("github", "codeberg"):
+        api_base = GITHUB_API_BASE if source == "github" else globals().get("CODEBERG_API_BASE", "https://codeberg.org/api/v1")
+        slug = ident.strip().strip("/")
+        rels = get_json(f"{api_base}/repos/{slug}/releases?per_page=15" if source == "github" else f"{api_base}/repos/{slug}/releases?limit=15")
+        if ver_spec:
+            rels = [r for r in (rels or []) if str(r.get("tag_name") or "") == ver_spec]
+        chosen_asset = None
+        for rel in rels or []:
+            for a in rel.get("assets") or []:
+                if str(a.get("name") or "").lower().endswith(".zip"):
+                    chosen_asset = a
+                    break
+            if chosen_asset:
+                break
+        if not chosen_asset:
+            raise RuntimeError(f"No .zip world archive found in {source} releases of '{slug}'.")
+        dl_urls = [chosen_asset["browser_download_url"]]
+        fname = sanitize_filename(chosen_asset["name"])
+        world_name = world_name or slug.split("/")[-1]
+
+    else:
+        dl_urls = [ident]
+        guessed = Path(urllib.parse.urlparse(ident).path).name or "world.zip"
+        fname = sanitize_filename(guessed if guessed.lower().endswith(".zip") else f"{guessed}.zip")
+
+    with tempfile.TemporaryDirectory(prefix="mc_world_dl_") as tmp_str:
+        staged = Path(tmp_str) / fname
+        try:
+            download_mod_cached(urls=dl_urls, dest=staged, hashes=hashes, cache_dir=mods_cache_dir)
+        except Exception as exc:
+            hint = f"\n  Open map page to download manually: {fallback_page}" if fallback_page else ""
+            raise RuntimeError(f"Could not download world archive from {source}: {exc}{hint}") from exc
+
+        if not is_zip_or_jar_file(staged):
+            hint = f"\n  Open map page to download manually: {fallback_page}" if fallback_page else ""
+            raise RuntimeError(
+                f"Downloaded response from {source} was not a valid .zip world archive "
+                f"(site may use an external mirror or Cloudflare protection).{hint}"
+            )
+
+        return install_world_archive(
+            staged,
+            instance_dir,
+            is_server=is_server,
+            world_name=world_name,
+            activate_server_world=activate_server_world,
+            overwrite=overwrite,
+        )
+
+
+
+
+# ============================================================
+# PHASE 3: POWER-USER TOOLS
+# (Hash-Based Bulk Updater, .disabled Toggles, Live SLP Ping,
+#  Crash Log Analyzer & mclo.gs Uploader)
+# ============================================================
+
+MCLOGS_API_URL = "https://api.mclo.gs/1/log"
+
+
+# ---- 1. Enable / Disable (.jar <-> .jar.disabled) ----
+
+def _content_jar_dirs(instance_dir: Path, is_server: bool = False, loader: str | None = None) -> list[Path]:
+    """Returns relevant `mods/` and/or `plugins/` folders for an instance."""
+    ld = (loader or "").lower()
+    dirs: list[Path] = []
+    if is_server and ld in PLUGIN_ONLY_LOADERS:
+        dirs.append(instance_dir / "plugins")
+    elif is_server and ld == "arclight":
+        dirs.extend([instance_dir / "mods", instance_dir / "plugins"])
+    else:
+        dirs.append(instance_dir / "mods")
+        if (instance_dir / "plugins").is_dir():
+            dirs.append(instance_dir / "plugins")
+    return dirs
+
+
+def list_toggleable_jars(
+    instance_dir: Path,
+    is_server: bool = False,
+    loader: str | None = None,
+) -> list[dict]:
+    """Lists all `.jar` and `.jar.disabled` files in an instance's mods/plugins folders."""
+    items: list[dict] = []
+    base = instance_dir.resolve()
+    for d in _content_jar_dirs(instance_dir, is_server=is_server, loader=loader):
+        if not d.is_dir():
+            continue
+        for p in sorted(d.iterdir(), key=lambda x: x.name.lower()):
+            if not p.is_file():
+                continue
+            low = p.name.lower()
+            if low.endswith(".jar"):
+                enabled = True
+                display_name = p.name
+            elif low.endswith(".jar.disabled"):
+                enabled = False
+                display_name = p.name[:-9]
+            else:
+                continue
+            try:
+                rel = str(p.resolve().relative_to(base)).replace("\\", "/")
+            except ValueError:
+                rel = p.name
+            try:
+                sz = p.stat().st_size
+            except OSError:
+                sz = 0
+            items.append({
+                "name": display_name,
+                "filename": p.name,
+                "folder": d.name,
+                "rel_path": rel,
+                "enabled": enabled,
+                "size_bytes": sz,
+                "size_str": format_bytes(sz),
+            })
+    return items
+
+
+def toggle_jar_enabled(instance_dir: Path, rel_path_or_name: str, force_state: bool | None = None) -> dict:
+    """
+    Toggles a mod/plugin `.jar` <-> `.jar.disabled` safely inside `instance_dir`.
+    If `force_state` is True/False, enforces enabled/disabled; otherwise flips current state.
+    """
+    target: Path | None = None
+    cleaned = strip_quotes(rel_path_or_name).strip()
+    if not cleaned:
+        raise RuntimeError("Specify a mod/plugin filename or relative path to toggle.")
+
+    # Direct relative path match first
+    try:
+        cand = safe_join(instance_dir, cleaned)
+        if cand.is_file():
+            target = cand
+    except ValueError:
+        target = None
+
+    # Fallback: match by name/substring inside mods/ or plugins/
+    if target is None:
+        ql = cleaned.lower()
+        for item in list_toggleable_jars(instance_dir, is_server=False) + list_toggleable_jars(instance_dir, is_server=True, loader="paper"):
+            if ql in (item["filename"].lower(), item["name"].lower(), item["rel_path"].lower()):
+                target = safe_join(instance_dir, item["rel_path"])
+                break
+        if target is None:
+            for item in list_toggleable_jars(instance_dir, is_server=False) + list_toggleable_jars(instance_dir, is_server=True, loader="paper"):
+                if ql in item["name"].lower():
+                    target = safe_join(instance_dir, item["rel_path"])
+                    break
+
+    if target is None or not target.is_file():
+        raise RuntimeError(f"Could not find mod/plugin JAR matching '{rel_path_or_name}' in {instance_dir}.")
+
+    currently_enabled = target.name.lower().endswith(".jar")
+    currently_disabled = target.name.lower().endswith(".jar.disabled")
+    if not currently_enabled and not currently_disabled:
+        raise RuntimeError(f"'{target.name}' is not a .jar or .jar.disabled file.")
+
+    want_enabled = (not currently_enabled) if force_state is None else bool(force_state)
+    if want_enabled and currently_disabled:
+        dest = target.with_name(target.name[:-9])
+        os.replace(target, dest)
+        print(f"[TOGGLE] Enabled  -> {dest.name}")
+        return {"filename": dest.name, "enabled": True, "path": str(dest)}
+    if (not want_enabled) and currently_enabled:
+        dest = target.with_name(target.name + ".disabled")
+        os.replace(target, dest)
+        print(f"[TOGGLE] Disabled -> {dest.name}")
+        return {"filename": dest.name, "enabled": False, "path": str(dest)}
+
+    return {"filename": target.name, "enabled": currently_enabled, "path": str(target)}
+
+
+# ---- 2. Hash-Based Mod/Plugin Bulk Updater (Modrinth Batch SHA-1 API) ----
+
+def check_mod_updates(
+    instance_dir: Path,
+    mc_version: str | None = None,
+    loader: str | None = None,
+    is_server: bool = False,
+) -> dict:
+    """
+    Hashes every active `.jar` in `mods/` / `plugins/` (SHA-1) and queries Modrinth's
+    batch `/v2/version_files/update` endpoint to find available updates even for
+    manually dragged-in JARs.
+    """
+    jar_dirs = _content_jar_dirs(instance_dir, is_server=is_server, loader=loader)
+    hash_to_file: dict[str, Path] = {}
+    for d in jar_dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.jar")):
+            if p.is_file():
+                try:
+                    h = compute_hash(p, "sha1")
+                    hash_to_file[h] = p
+                except OSError:
+                    continue
+
+    if not hash_to_file:
+        return {"checked": 0, "up_to_date": 0, "updates": [], "unmatched": 0}
+
+    ld = (loader or "").lower()
+    loaders_q: list[str] = []
+    if is_server and ld in PLUGIN_ONLY_LOADERS:
+        loaders_q = [ld, "paper", "spigot", "bukkit"] if ld == "paper" else [ld, "bukkit"]
+    elif ld == "quilt":
+        loaders_q = ["quilt", "fabric"]
+    elif ld in MOD_LOADERS_SET:
+        loaders_q = [ld]
+    elif ld == "arclight":
+        loaders_q = ["fabric", "neoforge", "forge", "paper", "spigot"]
+    else:
+        loaders_q = ["fabric", "forge", "neoforge", "quilt", "paper", "spigot"]
+
+    payload: dict = {
+        "hashes": list(hash_to_file.keys()),
+        "algorithm": "sha1",
+        "loaders": loaders_q,
+        "game_versions": [mc_version] if mc_version else [],
+    }
+    status, resp = post_json(f"{MODRINTH_API_BASE}/version_files/update", payload)
+    if status != 200 or not isinstance(resp, dict):
+        raise RuntimeError(f"Modrinth batch update check failed (HTTP {status}): {resp}")
+
+    updates: list[dict] = []
+    up_to_date = 0
+    matched_hashes = set(resp.keys())
+    for old_sha1, ver_obj in resp.items():
+        local_path = hash_to_file.get(old_sha1)
+        if not local_path or not isinstance(ver_obj, dict):
+            continue
+        files = ver_obj.get("files") or []
+        if not files:
+            continue
+        primary = next((f for f in files if f.get("primary")), files[0])
+        new_hashes = primary.get("hashes") or {}
+        new_sha1 = str(new_hashes.get("sha1") or "").lower()
+        if new_sha1 == old_sha1.lower():
+            up_to_date += 1
+            continue
+        updates.append({
+            "project_id": ver_obj.get("project_id") or "",
+            "version_id": ver_obj.get("id") or "",
+            "version_number": ver_obj.get("version_number") or "latest",
+            "old_path": str(local_path),
+            "old_name": local_path.name,
+            "new_name": sanitize_filename(primary.get("filename") or local_path.name),
+            "folder": local_path.parent.name,
+            "url": primary.get("url") or "",
+            "hashes": new_hashes,
+        })
+
+    unmatched = max(0, len(hash_to_file) - len(matched_hashes))
+    return {
+        "checked": len(hash_to_file),
+        "up_to_date": up_to_date,
+        "updates": updates,
+        "unmatched": unmatched,
+    }
+
+
+def apply_mod_updates(
+    updates: list[dict],
+    mods_cache_dir: Path | None = None,
+) -> tuple[int, list[str]]:
+    """Downloads and replaces outdated mod/plugin JARs using `~/.mcmodscache`."""
+    applied = 0
+    errors: list[str] = []
+    for u in updates:
+        old_p = Path(u["old_path"])
+        url = u.get("url") or ""
+        if not url:
+            continue
+        dest = old_p.parent / sanitize_filename(u.get("new_name") or old_p.name)
+        try:
+            download_mod_cached(
+                urls=[url],
+                dest=dest,
+                hashes=u.get("hashes") or None,
+                cache_dir=mods_cache_dir,
+            )
+            if old_p.is_file() and old_p.resolve() != dest.resolve():
+                old_p.unlink(missing_ok=True)
+            print(f"[UPDATE] {u['old_name']}  ->  {dest.name} ({u.get('version_number', '')})")
+            applied += 1
+        except Exception as exc:
+            errors.append(f"{u['old_name']}: {exc}")
+            print(f"[UPDATE] Warning: Failed to update {u['old_name']}: {exc}")
+    return applied, errors
+
+
+# ---- 3. Pure-Stdlib Live Minecraft Server List Ping (SLP) ----
+
+def _slp_pack_varint(val: int) -> bytes:
+    out = bytearray()
+    val &= 0xFFFFFFFF
+    while True:
+        byte = val & 0x7F
+        val >>= 7
+        if val != 0:
+            byte |= 0x80
+        out.append(byte)
+        if val == 0:
+            break
+    return bytes(out)
+
+
+def _slp_read_varint(sock: socket.socket) -> int:
+    num = 0
+    for i in range(5):
+        b = sock.recv(1)
+        if not b:
+            raise EOFError("Connection closed while reading VarInt.")
+        byte = b[0]
+        num |= (byte & 0x7F) << (7 * i)
+        if not (byte & 0x80):
+            return num
+    raise ValueError("VarInt is too big.")
+
+
+def _slp_read_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("Unexpected EOF from Minecraft server.")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _slp_extract_motd(desc) -> str:
+    """Recursively extracts plain text from a Minecraft JSON chat/MOTD component."""
+    if isinstance(desc, str):
+        raw = desc
+    elif isinstance(desc, dict):
+        parts = [str(desc.get("text") or "")]
+        for extra in desc.get("extra") or []:
+            parts.append(_slp_extract_motd(extra))
+        raw = "".join(parts)
+    elif isinstance(desc, list):
+        raw = "".join(_slp_extract_motd(x) for x in desc)
+    else:
+        raw = str(desc or "")
+    # Strip Minecraft section-sign formatting codes (§a, §l, etc.)
+    return re.sub(r"§[0-9a-fk-or]", "", raw, flags=re.I).strip()
+
+
+def ping_minecraft_server(address: str, timeout: float = 4.0) -> dict:
+    """
+    Performs a pure-stdlib Minecraft Server List Ping (SLP) over TCP.
+    Accepts 'host' or 'host:port' (default port 25565).
+    Returns dict with online, host, port, version, players_online, players_max,
+    sample_players, motd, latency_ms, favicon, and error.
+    """
+    raw = strip_quotes(address).strip()
+    if not raw:
+        raise RuntimeError("Server address is required (e.g. mc.hypixel.net or 127.0.0.1:25565).")
+    if ":" in raw and not raw.startswith("["):
+        host, port_s = raw.rsplit(":", 1)
+        port = int(port_s) if port_s.isdigit() else DEFAULT_SERVER_PORT
+    else:
+        host, port = raw, DEFAULT_SERVER_PORT
+
+    result = {
+        "online": False,
+        "host": host,
+        "port": port,
+        "version": "",
+        "protocol": 0,
+        "players_online": 0,
+        "players_max": 0,
+        "sample_players": [],
+        "motd": "",
+        "latency_ms": -1,
+        "favicon": "",
+        "error": "",
+    }
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        sock.settimeout(timeout)
+        try:
+            # 1. Handshake packet (ID 0x00, protocol 765, next state = 1 [Status])
+            host_bytes = host.encode("utf-8")
+            handshake_body = (
+                b"\x00"
+                + _slp_pack_varint(765)
+                + _slp_pack_varint(len(host_bytes))
+                + host_bytes
+                + struct.pack(">H", port)
+                + _slp_pack_varint(1)
+            )
+            sock.sendall(_slp_pack_varint(len(handshake_body)) + handshake_body)
+
+            # 2. Status Request packet (ID 0x00)
+            sock.sendall(b"\x01\x00")
+
+            # 3. Read Status Response packet
+            _pkt_len = _slp_read_varint(sock)
+            pkt_id = _slp_read_varint(sock)
+            if pkt_id != 0:
+                raise RuntimeError(f"Unexpected SLP packet ID: {pkt_id}")
+            str_len = _slp_read_varint(sock)
+            json_raw = _slp_read_exact(sock, str_len).decode("utf-8", errors="replace")
+            status_obj = json.loads(json_raw)
+
+            # 4. Measure Ping latency (packet ID 0x01 + 8-byte payload)
+            t0 = time.monotonic()
+            ping_payload = struct.pack(">q", int(time.time() * 1000))
+            sock.sendall(_slp_pack_varint(9) + b"\x01" + ping_payload)
+            try:
+                _p_len = _slp_read_varint(sock)
+                _p_id = _slp_read_varint(sock)
+                _slp_read_exact(sock, 8)
+                latency = int(round((time.monotonic() - t0) * 1000))
+            except Exception:
+                latency = int(round((time.monotonic() - t0) * 1000))
+
+            ver = status_obj.get("version") or {}
+            pl = status_obj.get("players") or {}
+            sample = [str(p.get("name")) for p in (pl.get("sample") or []) if p.get("name")]
+
+            result.update({
+                "online": True,
+                "version": str(ver.get("name") or "?"),
+                "protocol": int(ver.get("protocol") or 0),
+                "players_online": int(pl.get("online") or 0),
+                "players_max": int(pl.get("max") or 0),
+                "sample_players": sample[:12],
+                "motd": _slp_extract_motd(status_obj.get("description")),
+                "latency_ms": latency,
+                "favicon": str(status_obj.get("favicon") or ""),
+            })
+        finally:
+            sock.close()
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result
+
+
+# ---- 4. Crash Log Analyzer & mclo.gs Uploader ----
+
+def analyze_latest_crash(instance_dir: Path) -> dict:
+    """
+    Finds the newest crash report (`crash-reports/crash-*.txt`) or falls back to
+    `logs/latest.log`, diagnoses common Minecraft crash causes, identifies suspected
+    mods/plugins, and returns a structured analysis dict.
+    """
+    crash_dir = instance_dir / "crash-reports"
+    chosen_file: Path | None = None
+    source_kind = "crash-report"
+
+    if crash_dir.is_dir():
+        reports = sorted(crash_dir.glob("*.txt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if reports:
+            chosen_file = reports[0]
+
+    if chosen_file is None:
+        latest_log = instance_dir / "logs" / "latest.log"
+        if latest_log.is_file():
+            chosen_file = latest_log
+            source_kind = "latest.log"
+
+    if chosen_file is None:
+        raise RuntimeError(
+            f"No crash reports or logs/latest.log found in {instance_dir}."
+        )
+
+    raw_text = chosen_file.read_text(encoding="utf-8", errors="replace")
+    lines = raw_text.splitlines()
+    diagnoses: list[str] = []
+    suspects: list[str] = []
+    summary_line = ""
+
+    # Extract summary / first exception
+    for ln in lines[:120]:
+        if ln.startswith("Description:"):
+            summary_line = ln.split(":", 1)[1].strip()
+            break
+    if not summary_line:
+        for ln in lines:
+            if any(tok in ln for tok in ("Exception:", "Error:", "Caused by:", "MixinApplyError")):
+                summary_line = ln.strip()
+                break
+    if not summary_line:
+        summary_line = "No explicit exception headline detected."
+
+    low = raw_text.lower()
+    if "unsupportedclassversionerror" in low or "class file version" in low:
+        diagnoses.append(
+            "Java version mismatch: a mod or Minecraft version requires a newer Java runtime (e.g., Java 21 for MC 1.20.5+)."
+        )
+    if "outofmemoryerror" in low or "java heap space" in low:
+        diagnoses.append(
+            "Out of Memory (OOM): increase Max RAM (-Xmx) on this profile (e.g., 4G or 6G for modded packs)."
+        )
+    if "modresolutionexception" in low or "missing or unsupported mandatory dependencies" in low or "requires any version of" in low:
+        diagnoses.append(
+            "Missing or incompatible mod dependency: install the required library mod (like Fabric API, Cloth Config, or GeckoLib) matching your MC version."
+        )
+    if "mixinapplyerror" in low or "mixinprepareerror" in low or "mixintransformererror" in low:
+        diagnoses.append(
+            "Mixin conflict: a mod failed to patch Minecraft bytecode. Update the suspected mod or disable it with Toggle .jar to confirm."
+        )
+    if "address already in use" in low or "failed to bind to port" in low:
+        diagnoses.append(
+            "Server port conflict: another Minecraft server is already using that port. Stop the other server or change server-port."
+        )
+    if "opengl" in low or "glfw error" in low or "pixel format not accelerated" in low:
+        diagnoses.append(
+            "Graphics/OpenGL driver error: update your GPU drivers or remove incompatible shader/rendering mods."
+        )
+    if not diagnoses:
+        diagnoses.append(
+            "General crash or log captured. Check the suspected mod(s) below or upload to mclo.gs to share with mod authors."
+        )
+
+    # Extract suspected mod/plugin IDs from Mixin/Fabric/Forge stack lines
+    for pat in (
+        r"from mod ([a-z0-9_-]{2,40})",
+        r"Mod ID:\s*'([a-z0-9_-]{2,40})'",
+        r"Mod File:\s*([^\r\n]+?\.jar)",
+        r"in ([a-z0-9_-]{2,40})\.mixins\.json",
+        r"Could not pass event .*? to ([A-Za-z0-9_-]{2,40})",
+    ):
+        for m in re.finditer(pat, raw_text, re.I):
+            val = m.group(1).strip()
+            if val and val.lower() not in ("minecraft", "java", "fabricloader", "forge", "neoforge") and val not in suspects:
+                suspects.append(val)
+            if len(suspects) >= 8:
+                break
+
+    excerpt = "\n".join(lines[:45]) if source_kind == "crash-report" else "\n".join(lines[-50:])
+    return {
+        "file": str(chosen_file),
+        "filename": chosen_file.name,
+        "kind": source_kind,
+        "modified": format_timestamp_date(chosen_file.stat().st_mtime),
+        "summary": summary_line,
+        "diagnoses": diagnoses,
+        "suspects": suspects,
+        "excerpt": excerpt,
+        "raw_text": raw_text,
+    }
+
+
+def upload_log_to_mclogs(raw_text: str) -> str:
+    """Uploads a Minecraft crash report or log to `https://api.mclo.gs/1/log` and returns the URL."""
+    content = raw_text[-2_000_000:]  # Keep within mclo.gs size limits
+    status, data = post_form(MCLOGS_API_URL, {"content": content})
+    if status != 200 or not data.get("success") or not data.get("url"):
+        raise RuntimeError(f"mclo.gs upload failed (HTTP {status}): {data.get('error') or data}")
+    url = str(data["url"])
+    print(f"[CRASH] Uploaded log to mclo.gs -> {url}")
+    return url
+
+
+
+
+# ============================================================
+# PHASE 4: FAVORITE SERVERS, ONLINE SERVER BROWSER, RCON CLIENT & LOGS
+# ============================================================
+
+SERVER_BROWSER_CATEGORIES = (
+    "all",
+    "minigames",
+    "survival",
+    "skyblock",
+    "rpg",
+    "pvp",
+    "anarchy",
+    "creative",
+)
+
+CURATED_PUBLIC_SERVERS: list[dict] = [
+    {"name": "Hypixel Network", "address": "mc.hypixel.net", "category": "minigames", "description": "Largest Minecraft minigames & SkyBlock network.", "source": "featured"},
+    {"name": "MCC Island", "address": "play.mccisland.net", "category": "minigames", "description": "Official Noxcrew MC Championship minigames server.", "source": "featured"},
+    {"name": "Wynncraft", "address": "play.wynncraft.com", "category": "rpg", "description": "Full-scale Minecraft MMORPG with custom classes & quests.", "source": "featured"},
+    {"name": "CubeCraft Games", "address": "play.cubecraft.net", "category": "minigames", "description": "EggWars, SkyWars, Lucky Islands, and Parkour.", "source": "featured"},
+    {"name": "Hoplite Battle Royale", "address": "hoplite.gg", "category": "pvp", "description": "Competitive Minecraft Battle Royale & PvP events.", "source": "featured"},
+    {"name": "DonutSMP", "address": "donutsmp.net", "category": "survival", "description": "High-population hardcore/crystal survival SMP.", "source": "featured"},
+    {"name": "Minehut Lobby", "address": "mc.minehut.com", "category": "survival", "description": "Community-hosted survival, box, and minigame servers.", "source": "featured"},
+    {"name": "EarthMC", "address": "play.earthmc.net", "category": "survival", "description": "Geopolitical Towny survival on a 1:500 Earth map.", "source": "featured"},
+    {"name": "2b2t", "address": "2b2t.org", "category": "anarchy", "description": "Oldest vanilla anarchy server in Minecraft.", "source": "featured"},
+    {"name": "Complex Gaming", "address": "hub.mc-complex.com", "category": "skyblock", "description": "Skyblock, Pixelmon, Prison, and Factions realms.", "source": "featured"},
+    {"name": "PvP Legacy", "address": "pvplegacy.net", "category": "pvp", "description": "Modern 1.9+ duels and custom kit PvP practice.", "source": "featured"},
+    {"name": "Builders Refuge", "address": "mc.buildersrefuge.com", "category": "creative", "description": "Creative building plots with WorldEdit & Axiom support.", "source": "featured"},
+]
+
+
+def _favorite_servers_path(meta_dir: Path) -> Path:
+    return meta_dir / "favorite_servers.json"
+
+
+def load_favorite_servers(meta_dir: Path) -> list[dict]:
+    """Loads saved favorite server entries from `<meta_dir>/favorite_servers.json`."""
+    p = _favorite_servers_path(meta_dir)
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_favorite_servers(meta_dir: Path, servers: list[dict]) -> None:
+    """Atomically persists favorite server entries."""
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    p = _favorite_servers_path(meta_dir)
+    tmp = p.with_suffix(".json.part")
+    tmp.write_text(json.dumps(servers, indent=2), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def add_favorite_server(
+    meta_dir: Path,
+    name: str,
+    address: str,
+    rcon_port: int = 25575,
+    rcon_password: str = "",
+    notes: str = "",
+) -> dict:
+    """Adds or updates a favorite Minecraft server IP in `favorite_servers.json`."""
+    addr = strip_quotes(address).strip()
+    if not addr:
+        raise RuntimeError("Server address is required (e.g. mc.hypixel.net or 127.0.0.1:25565).")
+    clean_name = name.strip() or addr
+    servers = load_favorite_servers(meta_dir)
+    for s in servers:
+        if str(s.get("address", "")).lower() == addr.lower():
+            s["name"] = clean_name
+            s["rcon_port"] = int(rcon_port or 25575)
+            if rcon_password:
+                s["rcon_password"] = rcon_password
+            if notes:
+                s["notes"] = notes
+            save_favorite_servers(meta_dir, servers)
+            return s
+    entry = {
+        "id": uuid.uuid4().hex[:10],
+        "name": clean_name,
+        "address": addr,
+        "rcon_port": int(rcon_port or 25575),
+        "rcon_password": rcon_password or "",
+        "notes": notes or "",
+        "added_at": time.strftime("%Y-%m-%d", time.localtime()),
+    }
+    servers.insert(0, entry)
+    save_favorite_servers(meta_dir, servers)
+    return entry
+
+
+def delete_favorite_server(meta_dir: Path, server_id_or_addr: str) -> bool:
+    q = server_id_or_addr.strip().lower()
+    servers = load_favorite_servers(meta_dir)
+    kept = [
+        s for s in servers
+        if str(s.get("id", "")).lower() != q
+        and str(s.get("address", "")).lower() != q
+        and str(s.get("name", "")).lower() != q
+    ]
+    if len(kept) == len(servers):
+        return False
+    save_favorite_servers(meta_dir, kept)
+    return True
+
+
+def _scrape_mc_server_list_online(query: str = "", category: str = "all", limit: int = 16) -> list[dict]:
+    """Best-effort live scrape of public Java servers from minecraft-server-list.com."""
+    q = query.strip()
+    cat = (category or "all").strip().lower()
+    if q:
+        url = f"https://minecraft-server-list.com/search/{urllib.parse.quote(q, safe='')}/"
+    elif cat != "all":
+        url = f"https://minecraft-server-list.com/sort/{urllib.parse.quote(cat, safe='')}/"
+    else:
+        url = "https://minecraft-server-list.com/"
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        html = resp.read(1500_000).decode("utf-8", errors="replace")
+
+    results: list[dict] = []
+    seen: set[str] = set()
+    # Extract data-clipboard-text="play.example.com" paired with nearby server title
+    for m in re.finditer(r'data-clipboard-text="([A-Za-z0-9.-]+(?::\d{2,5})?)"', html):
+        addr = m.group(1).strip()
+        if not addr or "." not in addr or addr.lower() in seen:
+            continue
+        seen.add(addr.lower())
+        ctx = html[max(0, m.start() - 500) : m.start()]
+        t_m = re.findall(r'title="([^"]{2,60})"', ctx)
+        title = t_m[-1].strip() if t_m else addr
+        results.append({
+            "name": title,
+            "address": addr,
+            "category": cat if cat != "all" else "community",
+            "description": "Public Java server from minecraft-server-list.com",
+            "source": "mcserverlist",
+        })
+        if len(results) >= limit:
+            break
+    return results
+
+
+def browse_online_servers(
+    query: str = "",
+    category: str = "all",
+    limit: int = 24,
+) -> tuple[list[dict], list[str]]:
+    """
+    Returns public Minecraft Java servers combining the curated directory and
+    live community server listings, filtered by query & category.
+    """
+    q = query.strip().lower()
+    cat = (category or "all").strip().lower()
+    warnings: list[str] = []
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    for srv in CURATED_PUBLIC_SERVERS:
+        if cat != "all" and srv["category"] != cat:
+            continue
+        if q and q not in f"{srv['name']} {srv['address']} {srv['description']} {srv['category']}".lower():
+            continue
+        seen.add(srv["address"].lower())
+        out.append(dict(srv))
+
+    try:
+        scraped = _scrape_mc_server_list_online(query=query, category=category, limit=limit)
+        for srv in scraped:
+            if srv["address"].lower() not in seen:
+                seen.add(srv["address"].lower())
+                out.append(srv)
+    except Exception as exc:
+        warnings.append(f"Live directory note: {exc}")
+
+    return out[:limit], warnings
+
+
+# ---- Pure-Stdlib Minecraft RCON Client (Source RCON Binary Protocol) ----
+
+def _rcon_send_packet(sock: socket.socket, req_id: int, pkt_type: int, payload: str) -> None:
+    body = struct.pack("<ii", req_id, pkt_type) + payload.encode("utf-8") + b"\x00\x00"
+    sock.sendall(struct.pack("<i", len(body)) + body)
+
+
+def _rcon_recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("RCON server closed the connection.")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _rcon_recv_packet(sock: socket.socket) -> tuple[int, int, str]:
+    raw_len = _rcon_recv_exact(sock, 4)
+    pkt_len = struct.unpack("<i", raw_len)[0]
+    if pkt_len < 10 or pkt_len > 1_048_576:
+        raise RuntimeError(f"Invalid RCON packet length: {pkt_len}")
+    data = _rcon_recv_exact(sock, pkt_len)
+    req_id, pkt_type = struct.unpack("<ii", data[:8])
+    text = data[8:-2].decode("utf-8", errors="replace")
+    return req_id, pkt_type, text
+
+
+def send_rcon_command(
+    host: str,
+    port: int,
+    password: str,
+    command: str,
+    timeout: float = 5.0,
+) -> str:
+    """
+    Executes a single command on a Minecraft server via the binary RCON protocol
+    using only Python's standard library (`socket` + `struct`).
+    Returns the plain-text response (with section-sign color codes stripped).
+    """
+    clean_host = strip_quotes(host).strip()
+    if not clean_host:
+        raise RuntimeError("RCON host is required (e.g. 127.0.0.1).")
+    if ":" in clean_host and not clean_host.startswith("["):
+        h_part, p_part = clean_host.rsplit(":", 1)
+        clean_host = h_part
+        if p_part.isdigit():
+            port = int(p_part)
+    cmd = command.strip()
+    if not cmd:
+        raise RuntimeError("RCON command cannot be empty.")
+
+    sock = socket.create_connection((clean_host, int(port)), timeout=timeout)
+    sock.settimeout(timeout)
+    try:
+        # 1. Authenticate (packet type 3 = SERVERDATA_AUTH)
+        auth_id = 1001
+        _rcon_send_packet(sock, auth_id, 3, password)
+        resp_id, _resp_type, _ = _rcon_recv_packet(sock)
+        if resp_id == -1:
+            raise RuntimeError("RCON authentication failed (wrong password or enable-rcon=false in server.properties).")
+
+        # 2. Execute command (packet type 2 = SERVERDATA_EXECCOMMAND)
+        cmd_id = 1002
+        _rcon_send_packet(sock, cmd_id, 2, cmd)
+        _r_id, _r_type, reply = _rcon_recv_packet(sock)
+        return re.sub(r"§[0-9a-fk-or]", "", reply, flags=re.I).strip() or "(command executed, no output)"
+    finally:
+        sock.close()
+
+
+# ---- Instance Log & Crash Report Listing ----
+
+def list_instance_log_files(instance_dir: Path) -> list[dict]:
+    """Lists `logs/latest.log`, crash reports (`crash-reports/*.txt`), and recent `.log` files."""
+    files: list[dict] = []
+    latest = instance_dir / "logs" / "latest.log"
+    if latest.is_file():
+        st = latest.stat()
+        files.append({
+            "kind": "latest",
+            "name": "latest.log",
+            "path": str(latest.resolve()),
+            "size_str": format_bytes(st.st_size),
+            "modified": format_timestamp_date(st.st_mtime),
+            "mtime": st.st_mtime,
+        })
+
+    crash_dir = instance_dir / "crash-reports"
+    if crash_dir.is_dir():
+        for p in sorted(crash_dir.glob("*.txt"), key=lambda x: x.stat().st_mtime, reverse=True)[:30]:
+            if p.is_file():
+                st = p.stat()
+                files.append({
+                    "kind": "crash",
+                    "name": p.name,
+                    "path": str(p.resolve()),
+                    "size_str": format_bytes(st.st_size),
+                    "modified": format_timestamp_date(st.st_mtime),
+                    "mtime": st.st_mtime,
+                })
+
+    logs_dir = instance_dir / "logs"
+    if logs_dir.is_dir():
+        for p in sorted(logs_dir.glob("*.log"), key=lambda x: x.stat().st_mtime, reverse=True)[:15]:
+            if p.is_file() and p.name != "latest.log":
+                st = p.stat()
+                files.append({
+                    "kind": "log",
+                    "name": p.name,
+                    "path": str(p.resolve()),
+                    "size_str": format_bytes(st.st_size),
+                    "modified": format_timestamp_date(st.st_mtime),
+                    "mtime": st.st_mtime,
+                })
+    return files
+
+
+def read_log_file_tail(path_str: str, max_lines: int = 400) -> list[str]:
+    """Reads up to the last `max_lines` of a log or crash report safely."""
+    p = Path(path_str)
+    if not p.is_file():
+        return [f"(Log file not found: {p})"]
+    try:
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        return lines[-max_lines:] if len(lines) > max_lines else lines
+    except Exception as exc:
+        return [f"(Error reading log: {exc})"]
+
+
 # ============================================================
 # CLI PARSERS (STEP 5 SUBCOMMANDS + LEGACY FLAT FLAGS) & MAIN
 # ============================================================
@@ -21555,6 +28552,14 @@ SUBCOMMANDS = {
     "cache",
     "skin",
     "skins",
+    "world",
+    "worlds",
+    "update",
+    "toggle",
+    "ping",
+    "crash",
+    "servers",
+    "rcon",
     "doctor",
     "wizard",
     "shell",
@@ -21841,6 +28846,127 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     sk_br.add_argument("--pick", type=int, default=None, help="1-based index of a result to save to library.")
     sk_br.add_argument("--apply", action="store_true", help="With --pick, also upload & apply to your Minecraft account.")
     sk_br.add_argument("--json", action="store_true", dest="as_json")
+
+    # world (Phase 1: local NBT manager + multi-source online world browser & installer)
+    sp_world = sub.add_parser("world", aliases=["worlds"], help="Browse, download, install, inspect, backup, and launch Minecraft worlds.")
+    w_sub = sp_world.add_subparsers(dest="world_cmd", required=True)
+
+    w_list = w_sub.add_parser("list", help="List local worlds in an instance (reads level.dat NBT).")
+    w_list.add_argument("--instance", type=str, default=None)
+    w_list.add_argument("-p", "-d", "--profile", "--dir", dest="target_dir", type=str, default=None)
+    w_list.add_argument("--server", action="store_true")
+    w_list.add_argument("--json", action="store_true", dest="as_json")
+
+    w_insp = w_sub.add_parser("inspect", help="Inspect a local world folder or world .zip archive.")
+    w_insp.add_argument("target", type=str)
+    w_insp.add_argument("--instance", type=str, default=None)
+    w_insp.add_argument("-p", "-d", "--profile", "--dir", dest="target_dir", type=str, default=None)
+    w_insp.add_argument("--server", action="store_true")
+    w_insp.add_argument("--json", action="store_true", dest="as_json")
+
+    w_br = w_sub.add_parser("browse", help="Search & browse online worlds (CurseForge, MinecraftMaps, PlanetMC, GitHub, Codeberg).")
+    w_br.add_argument("query", nargs="*", help="Search keywords (leave blank for popular maps).")
+    w_br.add_argument("-s", "--source", choices=WORLD_SOURCES, default="all")
+    w_br.add_argument("-c", "--category", choices=WORLD_CATEGORIES, default="all")
+    w_br.add_argument("-v", "--mc-version", type=str, default=None)
+    w_br.add_argument("--sort", choices=("downloads", "updated", "newest", "relevance"), default="downloads")
+    w_br.add_argument("--page", type=int, default=1)
+    w_br.add_argument("--limit", type=int, default=20)
+    w_br.add_argument("--pick", type=int, default=None, help="1-based index of a result to install.")
+    w_br.add_argument("--instance", type=str, default=None)
+    w_br.add_argument("-p", "-d", "--profile", "--dir", dest="target_dir", type=str, default=None)
+    w_br.add_argument("--server", action="store_true")
+    w_br.add_argument("--activate", action="store_true", help="For servers, set installed world as active level-name.")
+    w_br.add_argument("--json", action="store_true", dest="as_json")
+
+    w_inst = w_sub.add_parser("install", help="Install a world from CurseForge, MinecraftMaps, PlanetMC, GitHub, Codeberg, URL, or local .zip.")
+    w_inst.add_argument("spec", type=str)
+    w_inst.add_argument("--instance", type=str, default=None)
+    w_inst.add_argument("-p", "-d", "--profile", "--dir", dest="target_dir", type=str, default=None)
+    w_inst.add_argument("--server", action="store_true")
+    w_inst.add_argument("-v", "--mc-version", type=str, default=None)
+    w_inst.add_argument("--name", type=str, default=None, help="Custom folder name for the installed world.")
+    w_inst.add_argument("--activate", action="store_true", help="For servers, set as active level-name in server.properties.")
+    w_inst.add_argument("--overwrite", action="store_true")
+
+    w_bk = w_sub.add_parser("backup", help="Create a .zip backup of a local world.")
+    w_bk.add_argument("world_name", type=str)
+    w_bk.add_argument("--instance", type=str, default=None)
+    w_bk.add_argument("-p", "-d", "--profile", "--dir", dest="target_dir", type=str, default=None)
+    w_bk.add_argument("--server", action="store_true")
+    w_bk.add_argument("--out", type=str, default=None)
+
+    w_dup = w_sub.add_parser("duplicate", help="Duplicate a local world folder.")
+    w_dup.add_argument("world_name", type=str)
+    w_dup.add_argument("new_name", nargs="?", default=None)
+    w_dup.add_argument("--instance", type=str, default=None)
+    w_dup.add_argument("-p", "-d", "--profile", "--dir", dest="target_dir", type=str, default=None)
+    w_dup.add_argument("--server", action="store_true")
+
+    w_del = w_sub.add_parser("delete", help="Permanently delete a local world folder.")
+    w_del.add_argument("world_name", type=str)
+    w_del.add_argument("--instance", type=str, default=None)
+    w_del.add_argument("-p", "-d", "--profile", "--dir", dest="target_dir", type=str, default=None)
+    w_del.add_argument("--server", action="store_true")
+
+    w_act = w_sub.add_parser("activate", help="Set a server's active world (level-name in server.properties).")
+    w_act.add_argument("world_name", type=str)
+    w_act.add_argument("--instance", type=str, default=None)
+    w_act.add_argument("-d", "--dir", dest="target_dir", type=str, default=None)
+
+    w_play = w_sub.add_parser("play", help="Launch a client profile directly into a singleplayer world (MC 1.20+ Quick Play).")
+    w_play.add_argument("world_name", type=str)
+    w_play.add_argument("--instance", type=str, default=None)
+    w_play.add_argument("-p", "--profile", "--dir", dest="target_dir", type=str, default=None)
+    w_play.add_argument("--offline", type=str, default=None)
+
+    # Phase 3 CLI power commands: update, toggle, ping, crash
+    sp_upd = sub.add_parser("update", help="Check & bulk-update mods/plugins via Modrinth SHA-1 hashes.")
+    sp_upd.add_argument("--instance", type=str, default=None)
+    sp_upd.add_argument("-p", "-d", "--profile", "--dir", dest="target_dir", type=str, default=None)
+    sp_upd.add_argument("--server", action="store_true")
+    sp_upd.add_argument("-l", "--loader", type=str, default=None)
+    sp_upd.add_argument("-v", "--mc-version", type=str, default=None)
+    sp_upd.add_argument("--check", action="store_true", help="Only list available updates without downloading.")
+    sp_upd.add_argument("--json", action="store_true", dest="as_json")
+
+    sp_tog = sub.add_parser("toggle", help="Enable/disable a mod or plugin JAR (.jar <-> .jar.disabled).")
+    sp_tog.add_argument("target", nargs="?", default=None, help="Filename or substring to toggle (omit to list all).")
+    sp_tog.add_argument("--instance", type=str, default=None)
+    sp_tog.add_argument("-p", "-d", "--profile", "--dir", dest="target_dir", type=str, default=None)
+    sp_tog.add_argument("--server", action="store_true")
+    sp_tog.add_argument("--enable", action="store_true")
+    sp_tog.add_argument("--disable", action="store_true")
+
+    sp_ping = sub.add_parser("ping", help="Live Minecraft Server List Ping (SLP) status check.")
+    sp_ping.add_argument("address", type=str, help="Server address (e.g. mc.hypixel.net or 127.0.0.1:25565).")
+    sp_ping.add_argument("--timeout", type=float, default=4.0)
+    sp_ping.add_argument("--json", action="store_true", dest="as_json")
+
+    sp_crash = sub.add_parser("crash", help="Analyze the latest crash report or logs/latest.log (+ optional mclo.gs upload).")
+    sp_crash.add_argument("--instance", type=str, default=None)
+    sp_crash.add_argument("-p", "-d", "--profile", "--dir", dest="target_dir", type=str, default=None)
+    sp_crash.add_argument("--upload", action="store_true", help="Upload log to mclo.gs and print shareable URL.")
+    sp_crash.add_argument("--json", action="store_true", dest="as_json")
+
+    # Phase 4 CLI commands: servers (favorite IPs & browser) and rcon
+    sp_srvs = sub.add_parser("servers", help="Manage favorite server IPs & browse public servers.")
+    srvs_sub = sp_srvs.add_subparsers(dest="srvs_cmd", required=True)
+    srvs_sub.add_parser("list", help="List saved favorite servers.")
+    srvs_add = srvs_sub.add_parser("add", help="Add a favorite server IP.")
+    srvs_add.add_argument("address", type=str)
+    srvs_add.add_argument("--name", type=str, default="")
+    srvs_add.add_argument("--rcon-port", type=int, default=25575)
+    srvs_del = srvs_sub.add_parser("delete", help="Remove a favorite server.")
+    srvs_del.add_argument("target", type=str)
+    srvs_br = srvs_sub.add_parser("browse", help="Browse public Minecraft servers.")
+    srvs_br.add_argument("query", nargs="*")
+    srvs_br.add_argument("-c", "--category", choices=SERVER_BROWSER_CATEGORIES, default="all")
+
+    sp_rcon = sub.add_parser("rcon", help="Send commands to a Minecraft server over RCON (single command or interactive REPL).")
+    sp_rcon.add_argument("host", type=str, help="Host or host:port (default port 25575).")
+    sp_rcon.add_argument("-p", "--password", type=str, required=True, help="RCON password (rcon.password).")
+    sp_rcon.add_argument("command", nargs="*", help="Command to execute (omit for interactive rcon> shell).")
 
     # doctor, wizard, shell, tui, gui
     sub.add_parser("doctor", help="Check Java, Git, tunnels, caches, and local launchers.")
@@ -22202,6 +29328,286 @@ def _dispatch_subcommand(argv: list[str]) -> int:
                     add_skin_from_url(meta_dir, chosen["skin_url"], name=chosen["name"], variant=chosen.get("variant", "classic"))
             return 0
         return 0
+
+    if cmd in ("world", "worlds"):
+        wcmd = args.world_cmd
+        inst_arg = getattr(args, "instance", None)
+        dir_arg = getattr(args, "target_dir", None)
+        srv_arg = bool(getattr(args, "server", False)) or (wcmd == "activate")
+
+        pr = get_saved_profile(meta_dir, inst_arg) if inst_arg else None
+        if inst_arg and not pr:
+            raise RuntimeError(f"Saved profile '{inst_arg}' not found.")
+        tdir = (
+            resolve_path(dir_arg)
+            if dir_arg
+            else (resolve_path(pr["dir"]) if pr else (DEFAULT_SERVER_DIR if srv_arg else meta_dir))
+        )
+        is_srv = bool(srv_arg or (pr and pr.get("server")))
+
+        if wcmd == "list":
+            items = list_local_worlds(tdir, is_server=is_srv)
+            if args.as_json:
+                print(json.dumps(items, indent=2))
+                return 0
+            if not items:
+                print(f"No worlds found in {_worlds_root_for(tdir, is_srv)}.")
+                return 0
+            print(f"\nLocal Worlds in {_worlds_root_for(tdir, is_srv)} ({len(items)}):")
+            for w in items:
+                act_tag = " [ACTIVE]" if w.get("active") else ""
+                seed_str = f"  seed={w['seed']}" if w.get("seed") else ""
+                print(
+                    f"  - {w['folder']:<24} \"{w['level_name']}\"  MC {w['mc_version']:<8} "
+                    f"[{w['game_mode']:<9}]  {w['size_str']:>8}  last={w['last_played_str']}{seed_str}{act_tag}"
+                )
+            return 0
+
+        if wcmd == "inspect":
+            cand = resolve_path(args.target)
+            if cand.is_file():
+                info = inspect_world_zip(cand)
+            elif cand.is_dir() and (cand / "level.dat").is_file():
+                info = read_world_metadata(cand)
+            else:
+                wdir = find_local_world_dir(tdir, args.target, is_server=is_srv)
+                info = read_world_metadata(wdir)
+            if args.as_json:
+                print(json.dumps(info, indent=2))
+                return 0
+            print()
+            for k, v in info.items():
+                print(f"  {k:<22}: {v}")
+            return 0
+
+        if wcmd == "browse":
+            q_str = " ".join(args.query).strip()
+            mc_v = args.mc_version or (pr.get("mc_version") if pr else None)
+            items, warns = search_online_worlds(
+                query=q_str,
+                source=args.source,
+                category=args.category,
+                mc_version=mc_v,
+                sort_by=args.sort,
+                limit=args.limit,
+                page=args.page,
+                cf_api_key=args.cf_api_key,
+            )
+            if args.as_json:
+                print(json.dumps({"results": items, "warnings": warns}, indent=2))
+                return 0
+            for w in warns:
+                print(f"[WARN] {w}")
+            if not items:
+                print("No online worlds found. Try another --source or broader keywords.")
+                return 0
+            print(f"\nOnline Worlds ({args.source} | {args.category} | page {args.page}):")
+            for idx, it in enumerate(items, 1):
+                dl = format_compact_count(it.get("downloads")) if it.get("downloads") else "-"
+                print(
+                    f"  {idx:>2}. [{it['source']:<10}] {it['title']:<32} ({it['category']:<11}) "
+                    f"DL/★:{dl:>6}  spec={it['install_spec']}"
+                )
+            if args.pick is not None:
+                if not (1 <= args.pick <= len(items)):
+                    raise RuntimeError(f"--pick must be between 1 and {len(items)}.")
+                chosen = items[args.pick - 1]
+                install_world_spec(
+                    chosen["install_spec"],
+                    tdir,
+                    is_server=is_srv,
+                    mc_version=mc_v,
+                    world_name=chosen.get("title"),
+                    activate_server_world=args.activate,
+                    mods_cache_dir=mods_cache_dir,
+                    cf_api_key=args.cf_api_key,
+                )
+            return 0
+
+        if wcmd == "install":
+            mc_v = args.mc_version or (pr.get("mc_version") if pr else None)
+            install_world_spec(
+                args.spec,
+                tdir,
+                is_server=is_srv,
+                mc_version=mc_v,
+                world_name=args.name,
+                activate_server_world=args.activate,
+                overwrite=args.overwrite,
+                mods_cache_dir=mods_cache_dir,
+                cf_api_key=args.cf_api_key,
+            )
+            return 0
+
+        if wcmd == "backup":
+            backup_local_world(tdir, args.world_name, is_server=is_srv, out_path=args.out)
+            return 0
+
+        if wcmd == "duplicate":
+            duplicate_local_world(tdir, args.world_name, new_name=args.new_name, is_server=is_srv)
+            return 0
+
+        if wcmd == "delete":
+            delete_local_world(tdir, args.world_name, is_server=is_srv)
+            return 0
+
+        if wcmd == "activate":
+            set_active_server_world(tdir, args.world_name)
+            return 0
+
+        if wcmd == "play":
+            wdir = find_local_world_dir(tdir, args.world_name, is_server=False)
+            loader = (pr.get("loader") if pr else None) or DEFAULT_CLIENT_LOADER
+            mc_ver = (pr.get("mc_version") if pr else None) or DEFAULT_MC_VERSION
+            offline_u = args.offline or (pr.get("offline") if pr else None)
+            if offline_u:
+                auth = {
+                    "username": offline_u,
+                    "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{offline_u}").hex,
+                    "access_token": "0",
+                    "user_type": "legacy",
+                }
+            else:
+                auth = authenticate(meta_dir, client_id=DEFAULT_MS_CLIENT_ID)
+            return build_and_launch_client(
+                meta_dir=meta_dir,
+                profile_dir=tdir,
+                loader=loader,
+                mc_version=mc_ver,
+                loader_version=(pr.get("loader_version") if pr else None),
+                custom_path=(pr.get("custom_path") if pr else None),
+                custom_main_class=None,
+                java_path=(pr.get("java_path") if pr else None),
+                username=auth["username"],
+                player_uuid=auth["uuid"],
+                access_token=auth["access_token"],
+                user_type=auth.get("user_type", "msa"),
+                min_memory=(pr.get("min_mem") if pr else None) or MIN_MEMORY,
+                max_memory=(pr.get("max_mem") if pr else None) or MAX_MEMORY,
+                extra_jvm_args=[],
+                extra_game_args=["--quickPlaySingleplayer", wdir.name],
+                debug=args.debug,
+            )
+        return 0
+
+    if cmd == "ping":
+        res = ping_minecraft_server(args.address, timeout=args.timeout)
+        if args.as_json:
+            print(json.dumps(res, indent=2))
+            return 0 if res["online"] else 1
+        if res["online"]:
+            print(f"\n  Server  : {res['host']}:{res['port']}  [ONLINE]")
+            print(f"  Version : {res['version']} (protocol {res['protocol']})")
+            print(f"  Players : {res['players_online']} / {res['players_max']}")
+            print(f"  Latency : {res['latency_ms']} ms")
+            print(f"  MOTD    : {res['motd']}")
+            return 0
+        print(f"\n  Server  : {res['host']}:{res['port']}  [OFFLINE]")
+        print(f"  Error   : {res['error']}")
+        return 1
+
+    if cmd == "update":
+        pr = get_saved_profile(meta_dir, args.instance) if args.instance else None
+        if args.instance and not pr:
+            raise RuntimeError(f"Saved profile '{args.instance}' not found.")
+        tdir = resolve_path(args.target_dir) if args.target_dir else (resolve_path(pr["dir"]) if pr else (DEFAULT_SERVER_DIR if args.server else meta_dir))
+        is_srv = bool(args.server or (pr and pr.get("server")))
+        mc_v = args.mc_version or (pr.get("mc_version") if pr else None)
+        ld = args.loader or (pr.get("loader") if pr else None)
+        res = check_mod_updates(tdir, mc_version=mc_v, loader=ld, is_server=is_srv)
+        if args.as_json:
+            print(json.dumps(res, indent=2))
+            return 0
+        ups = res["updates"]
+        print(f"\nChecked {res['checked']} JAR(s): {len(ups)} update(s) available, {res['up_to_date']} up-to-date, {res['unmatched']} unmatched.")
+        for u in ups:
+            print(f"  - {u['old_name']}  ->  {u['new_name']} ({u['version_number']})")
+        if ups and not args.check:
+            cnt, errs = apply_mod_updates(ups, mods_cache_dir=mods_cache_dir)
+            print(f"[UPDATE] Applied {cnt} update(s)." + (f" ({len(errs)} error(s))" if errs else ""))
+        return 0
+
+    if cmd == "toggle":
+        pr = get_saved_profile(meta_dir, args.instance) if args.instance else None
+        if args.instance and not pr:
+            raise RuntimeError(f"Saved profile '{args.instance}' not found.")
+        tdir = resolve_path(args.target_dir) if args.target_dir else (resolve_path(pr["dir"]) if pr else (DEFAULT_SERVER_DIR if args.server else meta_dir))
+        is_srv = bool(args.server or (pr and pr.get("server")))
+        ld = pr.get("loader") if pr else None
+        if not args.target:
+            for it in list_toggleable_jars(tdir, is_server=is_srv, loader=ld):
+                st = "ON " if it["enabled"] else "OFF"
+                print(f"  [{st}] {it['folder']}/{it['name']} ({it['size_str']})")
+            return 0
+        force_st = True if args.enable else (False if args.disable else None)
+        toggle_jar_enabled(tdir, args.target, force_state=force_st)
+        return 0
+
+    if cmd == "crash":
+        pr = get_saved_profile(meta_dir, args.instance) if args.instance else None
+        tdir = resolve_path(args.target_dir) if args.target_dir else (resolve_path(pr["dir"]) if pr else meta_dir)
+        an = analyze_latest_crash(tdir)
+        url = upload_log_to_mclogs(an["raw_text"]) if args.upload else ""
+        if args.as_json:
+            out = dict(an)
+            out.pop("raw_text", None)
+            if url:
+                out["mclogs_url"] = url
+            print(json.dumps(out, indent=2))
+            return 0
+        print(f"\nCrash Report / Log: {an['file']} ({an['modified']})")
+        print(f"  Summary : {an['summary']}")
+        for d in an["diagnoses"]:
+            print(f"  Diagnosis: {d}")
+        if an["suspects"]:
+            print(f"  Suspects : {', '.join(an['suspects'])}")
+        if url:
+            print(f"  mclo.gs  : {url}")
+        return 0
+
+    if cmd == "servers":
+        sc = args.srvs_cmd
+        if sc == "list":
+            srvs = load_favorite_servers(meta_dir)
+            if not srvs:
+                print("No favorite servers saved yet. Add one with `servers add mc.hypixel.net --name Hypixel`.")
+                return 0
+            for s in srvs:
+                print(f"  - [{s['id']}] {s['name']:<24} {s['address']}  (RCON:{s.get('rcon_port', 25575)})")
+            return 0
+        if sc == "add":
+            e = add_favorite_server(meta_dir, args.name or args.address, args.address, rcon_port=args.rcon_port)
+            print(f"[SERVERS] Saved '{e['name']}' ({e['address']}).")
+            return 0
+        if sc == "delete":
+            ok = delete_favorite_server(meta_dir, args.target)
+            print("[SERVERS] Removed." if ok else f"[SERVERS] Not found: {args.target}")
+            return 0
+        if sc == "browse":
+            items, _w = browse_online_servers(" ".join(args.query).strip(), args.category)
+            for idx, it in enumerate(items, 1):
+                print(f"  {idx:>2}. [{it['category']:<10}] {it['name']:<24} {it['address']}")
+            return 0
+        return 0
+
+    if cmd == "rcon":
+        cmd_str = " ".join(args.command).strip()
+        if cmd_str:
+            print(send_rcon_command(args.host, 25575, args.password, cmd_str))
+            return 0
+        print(f"Connected to RCON target {args.host} (type 'exit' to quit)")
+        while True:
+            try:
+                line = input("rcon> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+            if not line or line.lower() in ("exit", "quit"):
+                return 0
+            try:
+                print(send_rcon_command(args.host, 25575, args.password, line))
+            except Exception as exc:
+                print(f"[ERROR] {exc}")
 
     if cmd == "doctor":
         return run_doctor(meta_dir, mods_cache_dir)
