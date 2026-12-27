@@ -1014,6 +1014,874 @@ def authenticate(
     print(f"[AUTH] Logged in as {mc_session['username']}.")
     return mc_session
 
+# ============================================================
+# MINECRAFT SKIN LIBRARY & MOJANG SKIN API
+# ============================================================
+
+MC_SKINS_URL = "https://api.minecraftservices.com/minecraft/profile/skins"
+MC_SKINS_ACTIVE_URL = "https://api.minecraftservices.com/minecraft/profile/skins/active"
+MOJANG_USERNAME_UUID_URL = "https://api.mojang.com/users/profiles/minecraft"
+MOJANG_SESSION_PROFILE_URL = "https://sessionserver.mojang.com/session/minecraft/profile"
+SKIN_VARIANTS = ("classic", "slim")
+
+
+def _skins_dir(meta_dir: Path) -> Path:
+    d = meta_dir / "skins"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _skins_index_path(meta_dir: Path) -> Path:
+    return _skins_dir(meta_dir) / "library.json"
+
+
+def normalize_skin_variant(variant: str | None) -> str:
+    """Normalizes skin model variant to 'classic' (Steve) or 'slim' (Alex)."""
+    v = str(variant or "classic").strip().lower()
+    if v in ("slim", "alex", "thin", "3px"):
+        return "slim"
+    return "classic"
+
+
+def validate_skin_png_bytes(data: bytes) -> tuple[int, int]:
+    """
+    Validates raw bytes as a Minecraft PNG skin using pure stdlib (no Pillow needed).
+    Returns (width, height) if valid, or raises RuntimeError with a clear message.
+    """
+    if not data or len(data) < 24:
+        raise RuntimeError("Skin file is empty or too small to be a valid PNG.")
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise RuntimeError("Skin must be a PNG image (.png).")
+    if data[12:16] != b"IHDR":
+        raise RuntimeError("Corrupted PNG file (missing IHDR header).")
+    width, height = struct.unpack(">II", data[16:24])
+    if (width, height) not in ((64, 64), (64, 32)):
+        raise RuntimeError(
+            f"Unsupported Minecraft skin dimensions {width}x{height}. "
+            "Mojang requires 64x64 (modern) or 64x32 (legacy) PNG skins."
+        )
+    if len(data) > 512 * 1024:
+        raise RuntimeError("Skin PNG is unexpectedly large (> 512 KB).")
+    return width, height
+
+
+def load_skin_library(meta_dir: Path) -> list[dict]:
+    """Loads saved skin metadata entries from `<meta_dir>/skins/library.json`."""
+    idx_path = _skins_index_path(meta_dir)
+    if not idx_path.is_file():
+        return []
+    try:
+        raw = json.loads(idx_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return []
+        skins_root = _skins_dir(meta_dir)
+        valid: list[dict] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            fname = str(entry.get("filename") or "")
+            if fname and (skins_root / fname).is_file():
+                entry["variant"] = normalize_skin_variant(entry.get("variant"))
+                valid.append(entry)
+        return valid
+    except Exception:
+        return []
+
+
+def save_skin_library(meta_dir: Path, entries: list[dict]) -> None:
+    """Atomically persists the local skin library index."""
+    idx_path = _skins_index_path(meta_dir)
+    tmp = idx_path.with_suffix(".json.part")
+    tmp.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+    os.replace(tmp, idx_path)
+
+
+def get_skin_file_path(meta_dir: Path, entry: dict) -> Path:
+    return _skins_dir(meta_dir) / str(entry["filename"])
+
+
+def find_library_skin(meta_dir: Path, query: str) -> dict | None:
+    """Looks up a saved library skin by exact ID or case-insensitive name."""
+    q = query.strip().lower()
+    entries = load_skin_library(meta_dir)
+    for e in entries:
+        if str(e.get("id") or "").lower() == q:
+            return e
+    for e in entries:
+        if str(e.get("name") or "").lower() == q:
+            return e
+    for e in entries:
+        if q and q in str(e.get("name") or "").lower():
+            return e
+    return None
+
+
+def add_skin_bytes_to_library(
+    meta_dir: Path,
+    png_bytes: bytes,
+    name: str,
+    variant: str = "classic",
+    source_url: str | None = None,
+) -> dict:
+    """Validates PNG bytes, saves to `<meta_dir>/skins/`, and records in `library.json`."""
+    w, h = validate_skin_png_bytes(png_bytes)
+    norm_var = normalize_skin_variant(variant)
+    clean_name = name.strip() or "Unnamed Skin"
+    skin_id = uuid.uuid4().hex[:10]
+    fname = f"{skin_id}.png"
+    dest = _skins_dir(meta_dir) / fname
+    dest.write_bytes(png_bytes)
+
+    entry = {
+        "id": skin_id,
+        "name": clean_name,
+        "variant": norm_var,
+        "filename": fname,
+        "width": w,
+        "height": h,
+        "source_url": source_url or "",
+        "added_at": time.strftime("%Y-%m-%d %H:%M", time.localtime()),
+    }
+    entries = load_skin_library(meta_dir)
+    entries.insert(0, entry)
+    save_skin_library(meta_dir, entries)
+    print(f"[SKIN] Saved '{clean_name}' ({w}x{h}, {norm_var}) to skin library [{skin_id}].")
+    return entry
+
+
+def add_skin_from_file(
+    meta_dir: Path,
+    file_path_str: str,
+    name: str | None = None,
+    variant: str = "classic",
+) -> dict:
+    """Adds a local PNG file to the local skin library."""
+    p = resolve_path(file_path_str)
+    if not p.is_file():
+        raise FileNotFoundError(f"Skin file not found: {p}")
+    png_bytes = p.read_bytes()
+    skin_name = (name or "").strip() or p.stem
+    return add_skin_bytes_to_library(meta_dir, png_bytes, skin_name, variant=variant)
+
+
+def _download_skin_url_bytes(url: str) -> bytes:
+    cleaned = strip_quotes(url)
+    if not is_url(cleaned):
+        raise RuntimeError(f"Invalid skin URL: '{url}'. Must start with http:// or https://.")
+    req = urllib.request.Request(
+        cleaned,
+        headers={"User-Agent": USER_AGENT, "Accept": "image/png,image/*,*/*;q=0.8"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = resp.read(1024 * 1024)
+    except urllib.error.HTTPError as err:
+        raise RuntimeError(f"HTTP {err.code} downloading skin from {cleaned}") from err
+    except urllib.error.URLError as err:
+        raise RuntimeError(f"Network error downloading skin: {err.reason}") from err
+    validate_skin_png_bytes(data)
+    return data
+
+
+def add_skin_from_url(
+    meta_dir: Path,
+    url: str,
+    name: str | None = None,
+    variant: str = "classic",
+) -> dict:
+    """Downloads a PNG skin from a URL, validates it, and saves it to the local library."""
+    cleaned = strip_quotes(url)
+    data = _download_skin_url_bytes(cleaned)
+    guessed = Path(urllib.parse.urlparse(cleaned).path).stem or "url-skin"
+    skin_name = (name or "").strip() or sanitize_filename(guessed, fallback="url-skin")
+    return add_skin_bytes_to_library(
+        meta_dir, data, skin_name, variant=variant, source_url=cleaned
+    )
+
+
+def add_skin_from_player(
+    meta_dir: Path,
+    mc_username: str,
+    name: str | None = None,
+) -> dict:
+    """Fetches any Minecraft Java player's current skin by username and adds it to the library."""
+    import base64
+
+    uname = mc_username.strip()
+    if not uname:
+        raise RuntimeError("Minecraft username is required.")
+    profile_stub = get_json(
+        f"{MOJANG_USERNAME_UUID_URL}/{urllib.parse.quote(uname, safe='')}",
+        quiet=True,
+    )
+    uid = profile_stub.get("id")
+    real_name = profile_stub.get("name") or uname
+    if not uid:
+        raise RuntimeError(f"Minecraft player '{uname}' was not found.")
+
+    sess = get_json(f"{MOJANG_SESSION_PROFILE_URL}/{uid}", quiet=True)
+    tex_b64 = None
+    for prop in sess.get("properties") or []:
+        if prop.get("name") == "textures" and prop.get("value"):
+            tex_b64 = prop["value"]
+            break
+    if not tex_b64:
+        raise RuntimeError(f"No skin texture data found for player '{real_name}'.")
+
+    tex_payload = json.loads(base64.b64decode(tex_b64).decode("utf-8"))
+    skin_obj = ((tex_payload.get("textures") or {}).get("SKIN")) or {}
+    skin_url = skin_obj.get("url")
+    if not skin_url:
+        raise RuntimeError(f"Player '{real_name}' is using a default skin (no custom skin URL).")
+
+    model = str(((skin_obj.get("metadata") or {}).get("model")) or "classic").lower()
+    variant = "slim" if model == "slim" else "classic"
+    data = _download_skin_url_bytes(skin_url)
+    return add_skin_bytes_to_library(
+        meta_dir,
+        data,
+        (name or "").strip() or real_name,
+        variant=variant,
+        source_url=skin_url,
+    )
+
+
+def delete_skin_from_library(meta_dir: Path, skin_id_or_name: str) -> dict:
+    """Removes a skin from the local library and deletes its cached PNG."""
+    target = find_library_skin(meta_dir, skin_id_or_name)
+    if not target:
+        raise RuntimeError(f"Skin '{skin_id_or_name}' not found in local skin library.")
+    entries = [e for e in load_skin_library(meta_dir) if e.get("id") != target.get("id")]
+    save_skin_library(meta_dir, entries)
+    png_path = get_skin_file_path(meta_dir, target)
+    if png_path.is_file():
+        png_path.unlink(missing_ok=True)
+    print(f"[SKIN] Removed '{target.get('name')}' [{target.get('id')}] from skin library.")
+    return target
+
+
+def toggle_library_skin_variant(meta_dir: Path, skin_id_or_name: str) -> dict:
+    """Toggles a saved library skin between 'classic' (Steve) and 'slim' (Alex)."""
+    target = find_library_skin(meta_dir, skin_id_or_name)
+    if not target:
+        raise RuntimeError(f"Skin '{skin_id_or_name}' not found in local skin library.")
+    entries = load_skin_library(meta_dir)
+    updated = target
+    for e in entries:
+        if e.get("id") == target.get("id"):
+            e["variant"] = "slim" if normalize_skin_variant(e.get("variant")) == "classic" else "classic"
+            updated = e
+            break
+    save_skin_library(meta_dir, entries)
+    return updated
+
+
+def _require_mc_access_token(
+    meta_dir: Path,
+    client_id: str | None = None,
+    allow_interactive: bool = True,
+) -> tuple[str, str]:
+    """Returns (access_token, username) for Mojang skin API calls."""
+    if not allow_interactive:
+        cache_path = meta_dir / "auth_cache.json"
+        if not cache_path.is_file():
+            raise RuntimeError("Not signed in to a Microsoft account.")
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        if cached.get("access_token") and cached.get("expires_at", 0) > time.time() + 60:
+            return str(cached["access_token"]), str(cached.get("username") or "?")
+        raise RuntimeError("Microsoft session expired. Sign in again to refresh.")
+    session = authenticate(meta_dir, client_id=client_id or DEFAULT_MS_CLIENT_ID)
+    return str(session["access_token"]), str(session["username"])
+
+
+def fetch_active_mc_skin(
+    meta_dir: Path,
+    allow_interactive: bool = False,
+) -> dict | None:
+    """
+    Fetches the currently active Minecraft skin & profile info for the signed-in
+    Microsoft account from `MC_PROFILE_URL`. Returns None if not signed in when
+    `allow_interactive=False`.
+    """
+    try:
+        token, _ = _require_mc_access_token(meta_dir, allow_interactive=allow_interactive)
+    except Exception:
+        if not allow_interactive:
+            return None
+        raise
+
+    req = urllib.request.Request(
+        MC_PROFILE_URL,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            prof = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        body = err.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"Failed to query Minecraft profile (HTTP {err.code}): {body}") from err
+
+    skins = prof.get("skins") or []
+    active_skin = next((s for s in skins if str(s.get("state", "")).upper() == "ACTIVE"), None)
+    if not active_skin and skins:
+        active_skin = skins[0]
+
+    capes = prof.get("capes") or []
+    active_cape = next((c for c in capes if str(c.get("state", "")).upper() == "ACTIVE"), None)
+
+    return {
+        "username": prof.get("name") or "?",
+        "uuid": prof.get("id") or "",
+        "url": (active_skin or {}).get("url") or "",
+        "variant": normalize_skin_variant((active_skin or {}).get("variant")),
+        "skin_id": (active_skin or {}).get("id") or "",
+        "active_cape": (active_cape or {}).get("alias") or "",
+        "capes": [{"id": c.get("id"), "alias": c.get("alias"), "state": c.get("state")} for c in capes],
+    }
+
+
+def upload_skin_bytes_to_mojang(
+    meta_dir: Path,
+    png_bytes: bytes,
+    variant: str = "classic",
+    filename: str = "skin.png",
+) -> dict:
+    """Uploads raw PNG bytes directly to Mojang's Minecraft Services API via multipart/form-data."""
+    validate_skin_png_bytes(png_bytes)
+    norm_var = normalize_skin_variant(variant)
+    token, username = _require_mc_access_token(meta_dir, allow_interactive=True)
+
+    boundary = f"----MCLSkinBoundary{uuid.uuid4().hex}"
+    safe_fname = sanitize_filename(filename, fallback="skin.png")
+    if not safe_fname.lower().endswith(".png"):
+        safe_fname += ".png"
+
+    parts: list[bytes] = [
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="variant"\r\n\r\n'
+        f"{norm_var}\r\n".encode("utf-8"),
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{safe_fname}"\r\n'
+        f"Content-Type: image/png\r\n\r\n".encode("utf-8"),
+        png_bytes,
+        f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ]
+    body = b"".join(parts)
+
+    req = urllib.request.Request(
+        MC_SKINS_URL,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            print(f"[SKIN] Uploaded skin file to Minecraft account '{username}' (variant: {norm_var}).")
+            return json.loads(raw) if raw.strip() else {"ok": True}
+    except urllib.error.HTTPError as err:
+        err_body = err.read().decode("utf-8", errors="replace")[:400]
+        raise RuntimeError(f"Mojang skin file upload failed (HTTP {err.code}): {err_body}") from err
+
+
+def apply_skin_from_file(
+    meta_dir: Path,
+    file_path_str: str,
+    variant: str = "classic",
+    save_to_library: bool = False,
+    name: str | None = None,
+) -> dict:
+    """Uploads a local PNG skin file to the user's Minecraft account (optionally saving to library)."""
+    p = resolve_path(file_path_str)
+    if not p.is_file():
+        raise FileNotFoundError(f"Skin file not found: {p}")
+    png_bytes = p.read_bytes()
+    res = upload_skin_bytes_to_mojang(meta_dir, png_bytes, variant=variant, filename=p.name)
+    if save_to_library:
+        add_skin_bytes_to_library(meta_dir, png_bytes, (name or "").strip() or p.stem, variant=variant)
+    return res
+
+
+def apply_skin_from_url(
+    meta_dir: Path,
+    url: str,
+    variant: str = "classic",
+    save_to_library: bool = False,
+    name: str | None = None,
+) -> dict:
+    """Applies a skin directly from a public PNG URL via Mojang's JSON skin endpoint."""
+    cleaned = strip_quotes(url)
+    if not is_url(cleaned):
+        raise RuntimeError(f"Invalid skin URL: '{url}'. Must start with http:// or https://.")
+    norm_var = normalize_skin_variant(variant)
+    token, username = _require_mc_access_token(meta_dir, allow_interactive=True)
+
+    payload = json.dumps({"variant": norm_var, "url": cleaned}).encode("utf-8")
+    req = urllib.request.Request(
+        MC_SKINS_URL,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            print(f"[SKIN] Applied skin from URL to '{username}' (variant: {norm_var}).")
+            result = json.loads(raw) if raw.strip() else {"ok": True}
+    except urllib.error.HTTPError as err:
+        err_body = err.read().decode("utf-8", errors="replace")[:400]
+        raise RuntimeError(f"Mojang skin URL upload failed (HTTP {err.code}): {err_body}") from err
+
+    if save_to_library:
+        try:
+            add_skin_from_url(meta_dir, cleaned, name=name, variant=norm_var)
+        except Exception as exc:
+            print(f"[SKIN] Note: Applied on Mojang, but could not cache locally: {exc}")
+    return result
+
+
+def apply_library_skin(meta_dir: Path, skin_id_or_name: str) -> dict:
+    """Applies a saved skin from the local library to the user's Minecraft account."""
+    entry = find_library_skin(meta_dir, skin_id_or_name)
+    if not entry:
+        raise RuntimeError(f"Skin '{skin_id_or_name}' not found in local skin library.")
+    png_path = get_skin_file_path(meta_dir, entry)
+    if not png_path.is_file():
+        raise FileNotFoundError(f"Saved skin PNG missing: {png_path}")
+    return upload_skin_bytes_to_mojang(
+        meta_dir,
+        png_path.read_bytes(),
+        variant=entry.get("variant") or "classic",
+        filename=png_path.name,
+    )
+
+
+def reset_mc_skin(meta_dir: Path) -> None:
+    """Resets the signed-in Minecraft account's skin to Mojang's default."""
+    token, username = _require_mc_access_token(meta_dir, allow_interactive=True)
+    req = urllib.request.Request(
+        MC_SKINS_ACTIVE_URL,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "User-Agent": USER_AGENT,
+        },
+        method="DELETE",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT):
+            print(f"[SKIN] Reset skin to default for '{username}'.")
+    except urllib.error.HTTPError as err:
+        err_body = err.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"Mojang skin reset failed (HTTP {err.code}): {err_body}") from err
+
+
+
+SKIN_BROWSER_SOURCES = ("all", "mineskin", "skindex", "mcskinsnet", "skinmc", "player")
+MINESKIN_V2_SKINS_URL = "https://api.mineskin.org/v2/skins"
+DEFAULT_MINESKIN_API_KEY = os.environ.get("MINESKIN_API_KEY")
+_SKIN_PREVIEW_CACHE_LOCK = threading.Lock()
+_SKIN_PREVIEW_CACHE: dict[str, bytes] = {}
+
+
+def _fetch_html_page(url: str, timeout: int = 12) -> str:
+    """Fetches a public HTML page with browser-like headers using stdlib urllib."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as err:
+        raise RuntimeError(f"HTTP {err.code} from {urllib.parse.urlparse(url).netloc}") from err
+    except urllib.error.URLError as err:
+        raise RuntimeError(f"Network error contacting {urllib.parse.urlparse(url).netloc}: {err.reason}") from err
+
+
+def fetch_skin_preview_png_bytes(url: str, meta_dir: Path | None = None) -> bytes:
+    """
+    Downloads and caches a remote skin PNG for CORS-free WebUI canvas rendering
+    and pygame face previews. Validates that the response is a genuine PNG.
+    """
+    cleaned = strip_quotes(url)
+    if not is_url(cleaned):
+        raise RuntimeError("Invalid skin image URL.")
+    with _SKIN_PREVIEW_CACHE_LOCK:
+        cached = _SKIN_PREVIEW_CACHE.get(cleaned)
+        if cached is not None:
+            return cached
+
+    disk_path: Path | None = None
+    if meta_dir is not None:
+        cdir = meta_dir / "skins" / "preview_cache"
+        cdir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:24]
+        disk_path = cdir / f"{digest}.png"
+        if disk_path.is_file() and 24 <= disk_path.stat().st_size <= 512 * 1024:
+            raw = disk_path.read_bytes()
+            if raw[:8] == b"\x89PNG\r\n\x1a\n":
+                with _SKIN_PREVIEW_CACHE_LOCK:
+                    _SKIN_PREVIEW_CACHE[cleaned] = raw
+                return raw
+
+    req = urllib.request.Request(
+        cleaned,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "image/png,image/*,*/*;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        raw = resp.read(512 * 1024 + 1)
+    validate_skin_png_bytes(raw)
+
+    if disk_path is not None:
+        try:
+            tmp = disk_path.with_suffix(".png.part")
+            tmp.write_bytes(raw)
+            os.replace(tmp, disk_path)
+        except OSError:
+            pass
+    with _SKIN_PREVIEW_CACHE_LOCK:
+        if len(_SKIN_PREVIEW_CACHE) > 200:
+            _SKIN_PREVIEW_CACHE.clear()
+        _SKIN_PREVIEW_CACHE[cleaned] = raw
+    return raw
+
+
+def _browse_mineskin(
+    query: str = "",
+    limit: int = 20,
+    after: str | None = None,
+) -> tuple[list[dict], str | None]:
+    """Queries MineSkin v2 public skins API (optional MINESKIN_API_KEY)."""
+    params: dict[str, object] = {"size": max(1, min(int(limit), 64))}
+    if query.strip():
+        params["filter"] = query.strip()
+    if after:
+        params["after"] = after
+    headers = {"MineSkin-User-Agent": USER_AGENT}
+    if DEFAULT_MINESKIN_API_KEY:
+        headers["Authorization"] = f"Bearer {DEFAULT_MINESKIN_API_KEY}"
+
+    data = get_json(
+        f"{MINESKIN_V2_SKINS_URL}?{urllib.parse.urlencode(params)}",
+        quiet=True,
+        headers=headers,
+    )
+    skins = data.get("skins") or []
+    next_cursor = ((data.get("pagination") or {}).get("next") or {}).get("after")
+
+    results: list[dict] = []
+    for sk in skins:
+        tex_hash = str(sk.get("texture") or "").strip()
+        if not tex_hash:
+            continue
+        uid = str(sk.get("uuid") or sk.get("shortId") or tex_hash[:12])
+        short_id = str(sk.get("shortId") or uid[:8])
+        raw_name = str(sk.get("name") or "").strip()
+        title = raw_name or f"MineSkin #{short_id}"
+        tex_url = f"https://textures.minecraft.net/texture/{tex_hash}"
+        var = normalize_skin_variant(sk.get("variant"))
+        results.append({
+            "source": "mineskin",
+            "id": uid,
+            "name": title,
+            "author": "MineSkin",
+            "variant": var,
+            "skin_url": tex_url,
+            "page_url": f"https://mineskin.org/skins/{short_id}",
+        })
+    return results, next_cursor
+
+
+def _browse_skindex(query: str = "", page: int = 1, limit: int = 20) -> list[dict]:
+    """Browses or searches The Skindex (minecraftskins.com) public gallery."""
+    q = query.strip()
+    p = max(1, int(page))
+    if q:
+        url = f"https://www.minecraftskins.com/search/skin/{urllib.parse.quote(q, safe='')}/{p}/"
+    else:
+        url = f"https://www.minecraftskins.com/top/latest/{p}/"
+
+    html = _fetch_html_page(url)
+    seen: set[str] = set()
+    results: list[dict] = []
+    for m in re.finditer(r'href="/skin/(\d+)/([^/"?#]+)/?"', html):
+        sid, slug = m.group(1), m.group(2)
+        if sid in seen:
+            continue
+        seen.add(sid)
+        clean_title = urllib.parse.unquote(slug).replace("-", " ").strip().title() or f"Skindex #{sid}"
+        results.append({
+            "source": "skindex",
+            "id": sid,
+            "name": clean_title,
+            "author": "Skindex",
+            "variant": "classic",
+            "skin_url": f"https://www.minecraftskins.com/skin/download/{sid}",
+            "page_url": f"https://www.minecraftskins.com/skin/{sid}/{slug}/",
+        })
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _browse_mcskinsnet(query: str = "", page: int = 1, limit: int = 20) -> list[dict]:
+    """Browses or searches MinecraftSkins.net public gallery."""
+    q = query.strip()
+    p = max(1, int(page))
+    if q:
+        url = f"https://www.minecraftskins.net/search/{urllib.parse.quote(q, safe='')}"
+        if p > 1:
+            url += f"?page={p}"
+    else:
+        url = "https://www.minecraftskins.net/" if p == 1 else f"https://www.minecraftskins.net/?page={p}"
+
+    html = _fetch_html_page(url)
+    skip_slugs = {
+        "search", "category", "categories", "tag", "tags", "skin-editor", "editor",
+        "privacy", "terms", "contact", "about", "login", "register", "upload",
+    }
+    seen: set[str] = set()
+    results: list[dict] = []
+    # Match skin card links pointing to /<slug> with an accompanying card title or download link
+    for m in re.finditer(r'href="(?:https://www\.minecraftskins\.net)?/([a-z0-9][a-z0-9-]{2,60})/download"', html, re.I):
+        slug = m.group(1).lower()
+        if slug in seen or slug in skip_slugs:
+            continue
+        seen.add(slug)
+        results.append({
+            "source": "mcskinsnet",
+            "id": slug,
+            "name": slug.replace("-", " ").title(),
+            "author": "MinecraftSkins.net",
+            "variant": "classic",
+            "skin_url": f"https://www.minecraftskins.net/{slug}/download",
+            "page_url": f"https://www.minecraftskins.net/{slug}",
+        })
+        if len(results) >= limit:
+            break
+
+    if not results:
+        for m in re.finditer(r'class="card-title"[^>]*>\s*<a[^>]+href="/([a-z0-9][a-z0-9-]{2,60})"[^>]*>([^<]+)</a>', html, re.I):
+            slug = m.group(1).lower()
+            title = m.group(2).strip()
+            if slug in seen or slug in skip_slugs:
+                continue
+            seen.add(slug)
+            results.append({
+                "source": "mcskinsnet",
+                "id": slug,
+                "name": title or slug.replace("-", " ").title(),
+                "author": "MinecraftSkins.net",
+                "variant": "classic",
+                "skin_url": f"https://www.minecraftskins.net/{slug}/download",
+                "page_url": f"https://www.minecraftskins.net/{slug}",
+            })
+            if len(results) >= limit:
+                break
+    return results
+
+
+def _browse_skinmc(query: str = "", page: int = 1, limit: int = 20) -> list[dict]:
+    """Browses or searches SkinMC (skinmc.net) community skins."""
+    q = query.strip()
+    p = max(1, int(page))
+    if q:
+        url = f"https://skinmc.net/skins/search?q={urllib.parse.quote(q, safe='')}&page={p}"
+    else:
+        url = f"https://skinmc.net/skins/popular?page={p}"
+
+    html = _fetch_html_page(url)
+    seen: set[str] = set()
+    results: list[dict] = []
+    for m in re.finditer(r'href="/skin/(\d+)/?([^"#?]*)"', html):
+        sid = m.group(1)
+        slug = m.group(2).strip("/")
+        if sid in seen:
+            continue
+        seen.add(sid)
+        title = urllib.parse.unquote(slug).replace("-", " ").strip().title() if slug else f"SkinMC #{sid}"
+        results.append({
+            "source": "skinmc",
+            "id": sid,
+            "name": title,
+            "author": "SkinMC",
+            "variant": "classic",
+            "skin_url": f"https://skinmc.net/skins/{sid}/download",
+            "page_url": f"https://skinmc.net/skin/{sid}",
+        })
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _browse_player_skins(query: str = "", limit: int = 12) -> list[dict]:
+    """
+    Looks up Minecraft Java player skins directly from Mojang's official session servers.
+    Accepts one or more comma/space-separated usernames, or shows iconic community
+    usernames when query is blank.
+    """
+    import base64
+
+    raw_q = query.strip()
+    if raw_q:
+        names = [tok.strip() for tok in re.split(r"[\s,]+", raw_q) if re.fullmatch(r"[A-Za-z0-9_]{3,16}", tok.strip())]
+    else:
+        names = ["Notch", "jeb_", "Dinnerbone", "Technoblade", "Dream", "Grian", "MumboJumbo", "Ph1LzA"]
+
+    results: list[dict] = []
+    for uname in names[:limit]:
+        try:
+            stub = get_json(f"{MOJANG_USERNAME_UUID_URL}/{urllib.parse.quote(uname, safe='')}", quiet=True)
+            uid = stub.get("id")
+            real_name = stub.get("name") or uname
+            if not uid:
+                continue
+            sess = get_json(f"{MOJANG_SESSION_PROFILE_URL}/{uid}", quiet=True)
+            tex_b64 = next(
+                (prop.get("value") for prop in (sess.get("properties") or []) if prop.get("name") == "textures" and prop.get("value")),
+                None,
+            )
+            if not tex_b64:
+                continue
+            tex_obj = json.loads(base64.b64decode(tex_b64).decode("utf-8"))
+            skin_meta = ((tex_obj.get("textures") or {}).get("SKIN")) or {}
+            skin_url = skin_meta.get("url")
+            if not skin_url:
+                continue
+            model = str(((skin_meta.get("metadata") or {}).get("model")) or "classic").lower()
+            results.append({
+                "source": "player",
+                "id": uid,
+                "name": real_name,
+                "author": "Mojang Player",
+                "variant": "slim" if model == "slim" else "classic",
+                "skin_url": skin_url,
+                "page_url": f"https://namemc.com/profile/{urllib.parse.quote(real_name)}",
+            })
+        except Exception:
+            continue
+    return results
+
+
+def search_online_skins(
+    query: str = "",
+    source: str = "all",
+    page: int = 1,
+    limit: int = 20,
+    after: str | None = None,
+) -> tuple[list[dict], list[str], str | None]:
+    """
+    Searches online Minecraft skin repositories in parallel and returns:
+      (results_list, warnings_list, mineskin_next_cursor)
+    """
+    src = (source or "all").strip().lower()
+    if src not in SKIN_BROWSER_SOURCES:
+        raise RuntimeError(
+            f"Unknown skin source '{source}'. Choose from: {', '.join(SKIN_BROWSER_SOURCES)}."
+        )
+
+    targets = ["mineskin", "skindex", "mcskinsnet", "skinmc"] if src == "all" else [src]
+    if src == "all" and query.strip() and re.fullmatch(r"[A-Za-z0-9_]{3,16}", query.strip()):
+        targets.append("player")
+
+    per_src = max(6, int(limit) if len(targets) == 1 else (int(limit) // max(1, len(targets)) + 4))
+    results: list[dict] = []
+    warnings: list[str] = []
+    next_cursor: str | None = None
+
+    def _run_one(name: str):
+        if name == "mineskin":
+            return name, _browse_mineskin(query=query, limit=per_src, after=after)
+        if name == "skindex":
+            return name, (_browse_skindex(query=query, page=page, limit=per_src), None)
+        if name == "mcskinsnet":
+            return name, (_browse_mcskinsnet(query=query, page=page, limit=per_src), None)
+        if name == "skinmc":
+            return name, (_browse_skinmc(query=query, page=page, limit=per_src), None)
+        if name == "player":
+            return name, (_browse_player_skins(query=query, limit=per_src), None)
+        return name, ([], None)
+
+    buckets: dict[str, list[dict]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        futs = [pool.submit(_run_one, t) for t in targets]
+        for fut in concurrent.futures.as_completed(futs):
+            try:
+                tname, (items, cur) = fut.result()
+                buckets[tname] = items
+                if tname == "mineskin" and cur:
+                    next_cursor = cur
+            except Exception as exc:
+                warnings.append(str(exc))
+
+    # Interleave results across sources so all repositories are visible together
+    seen_urls: set[str] = set()
+    max_len = max((len(v) for v in buckets.values()), default=0)
+    for i in range(max_len):
+        for t in targets:
+            arr = buckets.get(t) or []
+            if i < len(arr):
+                it = arr[i]
+                u = it.get("skin_url") or ""
+                if u and u not in seen_urls:
+                    seen_urls.add(u)
+                    results.append(it)
+                    if len(results) >= limit:
+                        return results, warnings, next_cursor
+
+    return results, warnings, next_cursor
+
+
+def _browse_skin_png_dialog() -> str | None:
+    """Opens a native PNG file picker via stdlib tkinter (returns None if unavailable)."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        selected = filedialog.askopenfilename(
+            title="Select Minecraft Skin PNG (64x64 or 64x32)",
+            filetypes=[("Minecraft Skin PNG", "*.png"), ("All Files", "*.*")],
+        )
+        root.destroy()
+        return selected or None
+    except Exception:
+        return None
+
+
 
 # ============================================================
 # JAVA RUNTIME MANAGER (LOCAL DISCOVERY + ADOPTIUM TEMURIN)
@@ -3246,6 +4114,64 @@ def expand_arg_entries(entries: list, variables: dict[str, str]) -> list[str]:
     return expanded
 
 
+_ACTIVE_SERVER_LOCK = threading.Lock()
+_ACTIVE_SERVER_PROCS: set[subprocess.Popen] = set()
+
+
+def _terminate_server_proc(proc: subprocess.Popen, graceful_timeout: float = 4.0) -> None:
+    """Gracefully stops a server process (`stop\\n`), then terminates and kills it if still alive."""
+    if proc.poll() is not None:
+        return
+    # 1. Try clean Minecraft server shutdown so worlds save
+    if proc.stdin is not None:
+        try:
+            proc.stdin.write("stop\n")
+            proc.stdin.flush()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=graceful_timeout)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    # 2. Terminate signal
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+            return
+        except Exception:
+            pass
+    # 3. Force kill if still running
+    if proc.poll() is None:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+
+def shutdown_active_servers(graceful_timeout: float = 4.0) -> None:
+    """Stops and kills all tracked Minecraft server processes (never touches clients)."""
+    with _ACTIVE_SERVER_LOCK:
+        procs = [p for p in _ACTIVE_SERVER_PROCS if p.poll() is None]
+    for proc in procs:
+        _terminate_server_proc(proc, graceful_timeout=graceful_timeout)
+    with _ACTIVE_SERVER_LOCK:
+        _ACTIVE_SERVER_PROCS.difference_update(procs)
+
+
+atexit.register(shutdown_active_servers)
+
+
+def _client_detach_kwargs() -> dict:
+    """Returns OS-specific Popen kwargs so client processes stay alive if the UI/terminal closes."""
+    if get_os_name() == "windows":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return {"creationflags": flags} if flags else {}
+    return {"start_new_session": True}
+
+
 def _run_managed_subprocess(
     cmd: list[str],
     cwd: Path,
@@ -3256,18 +4182,28 @@ def _run_managed_subprocess(
 ) -> int:
     """
     Runs a Minecraft client or server subprocess.
-    In CLI/TUI mode (default), delegates directly to `subprocess.run` for native
-    terminal I/O. In GUI mode (`stream_output=True` / `process_callback`), pipes
-    stdout/stderr into the Activity Log and registers the Popen handle so the Stop
-    button can gracefully stop servers (`stop\\n`) or terminate/kill processes.
+    - Server processes are tracked in `_ACTIVE_SERVER_PROCS` so closing any GUI,
+      WebUI, or TUI cleanly stops/kills them.
+    - Client processes are detached into their own process group/session so they
+      stay running even if the GUI, WebUI, or TUI is closed.
     """
     if cancel_event is not None and cancel_event.is_set():
         print("[LAUNCHER] Launch cancelled before process start.")
         return 130
 
+    extra_kwargs = {} if is_server else _client_detach_kwargs()
+
     if not stream_output and process_callback is None:
-        result = subprocess.run(cmd, cwd=str(cwd))
-        return result.returncode
+        proc = subprocess.Popen(cmd, cwd=str(cwd), **extra_kwargs)
+        if is_server:
+            with _ACTIVE_SERVER_LOCK:
+                _ACTIVE_SERVER_PROCS.add(proc)
+        try:
+            return proc.wait()
+        finally:
+            if is_server:
+                with _ACTIVE_SERVER_LOCK:
+                    _ACTIVE_SERVER_PROCS.discard(proc)
 
     proc = subprocess.Popen(
         cmd,
@@ -3279,7 +4215,11 @@ def _run_managed_subprocess(
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        **extra_kwargs,
     )
+    if is_server:
+        with _ACTIVE_SERVER_LOCK:
+            _ACTIVE_SERVER_PROCS.add(proc)
     if process_callback is not None:
         try:
             process_callback(proc, is_server)
@@ -3292,6 +4232,9 @@ def _run_managed_subprocess(
                 print(raw_line.rstrip("\r\n"))
         return proc.wait()
     finally:
+        if is_server:
+            with _ACTIVE_SERVER_LOCK:
+                _ACTIVE_SERVER_PROCS.discard(proc)
         if process_callback is not None:
             try:
                 process_callback(None, is_server)
@@ -10906,6 +11849,7 @@ class LauncherTUI:
                     dirty = True
             return 0
         finally:
+            shutdown_active_servers(graceful_timeout=3.0)
             self.term.exit()
 
 
@@ -11097,6 +12041,17 @@ class _GUIBackgroundRunner:
         except Exception as exc:
             self.log_queue.put(f"[ERROR] Failed to force-kill process: {exc}")
             return f"Force-kill error: {exc}"
+
+    def shutdown_server_on_exit(self, graceful_timeout: float = 4.0) -> None:
+        """Kills any running server owned by this UI on exit, leaving clients running."""
+        with self._lock:
+            proc = self._active_proc
+            is_srv = self._active_is_server
+            if is_srv:
+                self.cancel_event.set()
+        if is_srv and proc is not None and proc.poll() is None:
+            _terminate_server_proc(proc, graceful_timeout=graceful_timeout)
+        shutdown_active_servers(graceful_timeout=graceful_timeout)
 
     def log(self, message: str) -> None:
         self.log_queue.put(str(message))
@@ -12332,6 +13287,11 @@ class LauncherPygameGUI:
             ),
             ("Clear Console Output", "VIEW", self._clear_console),
             ("Install Content by Spec...", "CONTENT", self._open_install_spec_modal),
+            ("Open Skin Picker & Library", "SKINS", self._open_skin_picker_modal),
+            ("Browse Online Skins (MineSkin/Skindex/SkinMC)", "SKINS", lambda: self._open_skin_picker_modal("browse")),
+            ("Upload Skin from File...", "SKINS", lambda: self._pg_skin_upload_file(save_only=False)),
+            ("Upload Skin from URL...", "SKINS", lambda: self._pg_skin_upload_url(save_only=False)),
+            ("Import Skin from Player Username...", "SKINS", self._pg_skin_import_player),
             ("Microsoft Account Sign-In", "AUTH", lambda: self._run_auth(force=False)),
             ("Force Re-Authenticate Microsoft", "AUTH", lambda: self._run_auth(force=True)),
             ("Logout Microsoft Session", "AUTH", self._do_logout),
@@ -14056,6 +15016,17 @@ class LauncherPygameGUI:
             self._refresh_diagnostics,
             register=active,
         )
+        if bx + 230 <= x + w:
+            self._button(
+                screen,
+                pg.Rect(bx + 104, y, 126, 34),
+                "Skins & Library",
+                self._open_skin_picker_modal,
+                bg=self.C_CARD_ACTIVE,
+                fg=self.C_ACCENT,
+                border_color=self.C_ACCENT,
+                register=active,
+            )
 
         card = pg.Rect(x, y + 48, w, max(140, h - 52))
         self._draw_rect(screen, self.C_SURFACE, card, radius=9)
@@ -14087,6 +15058,219 @@ class LauncherPygameGUI:
         if self.runner.start("Microsoft Sign-In", _task, _done):
             self.log_open = True
             self.status_msg = "Check your browser & Dev Console to complete Microsoft sign-in..."
+
+
+    def _get_skin_head_surface(self, png_path: str, size: int = 40):
+        """Extracts the 8x8 Minecraft face (+ hat overlay) from a 64x64/64x32 PNG for crisp display."""
+        key = ("skin_head:" + png_path, str(size))
+        cached = self._icon_cache.get(key)
+        if cached is not None:
+            return cached
+        pg = self.pg
+        try:
+            raw_surf = pg.image.load(png_path).convert_alpha()
+            w, h = raw_surf.get_size()
+            if w >= 64 and h >= 32:
+                head = pg.Surface((8, 8), pg.SRCALPHA)
+                head.blit(raw_surf, (0, 0), pg.Rect(8, 8, 8, 8))
+                head.blit(raw_surf, (0, 0), pg.Rect(40, 8, 8, 8))
+                scaled = pg.transform.scale(head, (size, size))
+                self._draw_rect(scaled, self.C_BORDER_HI, pg.Rect(0, 0, size, size), radius=6, border=1)
+                self._icon_cache[key] = scaled
+                return scaled
+        except Exception:
+            pass
+        return None
+
+
+    def _get_skin_head_from_url(self, url: str, size: int = 40):
+        """Extracts a crisp 8x8 Minecraft face+hat surface from a remote skin URL (async cached)."""
+        if not url:
+            return None
+        key = ("skin_head_url:" + url, str(size))
+        if key in self._icon_cache:
+            return self._icon_cache[key]
+        raw = self.icon_mgr.get_raw_bytes(url)
+        if raw is None:
+            return None
+        pg = self.pg
+        try:
+            raw_surf = pg.image.load(io.BytesIO(raw)).convert_alpha()
+            w, h = raw_surf.get_size()
+            if w >= 64 and h >= 32:
+                head = pg.Surface((8, 8), pg.SRCALPHA)
+                head.blit(raw_surf, (0, 0), pg.Rect(8, 8, 8, 8))
+                head.blit(raw_surf, (0, 0), pg.Rect(40, 8, 8, 8))
+                scaled = pg.transform.scale(head, (size, size))
+                self._draw_rect(scaled, self.C_BORDER_HI, pg.Rect(0, 0, size, size), radius=6, border=1)
+                self._icon_cache[key] = scaled
+                return scaled
+        except Exception:
+            self._icon_cache[key] = None
+        return None
+
+    def _pg_skin_browse_search(self) -> None:
+        if not self.modal or self.modal.get("kind") != "skin_picker":
+            return
+        q = str(self.modal.get("browse_query") or "")
+        src = str(self.modal.get("browse_source") or "all")
+        pg_num = int(self.modal.get("browse_page") or 1)
+
+        def _task():
+            return search_online_skins(query=q, source=src, page=pg_num, limit=24)
+
+        def _done(res, err):
+            if err:
+                self.status_msg = f"Skin browser error: {err}"
+                return
+            items, warns, _cur = res
+            if self.modal and self.modal.get("kind") == "skin_picker":
+                self.modal["browse_results"] = items
+                self.modal["browse_warnings"] = warns
+                self.modal["browse_idx"] = 0
+                self.modal["browse_scroll"] = 0
+            self.status_msg = f"Found {len(items)} online skin(s)."
+
+        if self.runner.start("Browse Online Skins", _task, _done):
+            self.status_msg = f'Browsing online skins ({src}) for "{q or "popular"}"...'
+
+    def _pg_skin_save_online(self, item: dict, apply_now: bool = False) -> None:
+        url = str(item.get("skin_url") or "")
+        nm = str(item.get("name") or "Online Skin")
+        var = str(item.get("variant") or (self.modal.get("variant") if self.modal else "classic"))
+        if apply_now:
+            def _task():
+                return apply_skin_from_url(self.meta_dir, url, variant=var, save_to_library=True, name=nm)
+            def _done(_r, err):
+                self._refresh_skin_picker_modal()
+                self.status_msg = f"Apply failed: {err}" if err else f"Applied & saved '{nm}'!"
+            if self.runner.start(f"Apply Skin ({nm})", _task, _done):
+                self.log_open = True
+                self.status_msg = f"Applying '{nm}'..."
+        else:
+            def _task():
+                return add_skin_from_url(self.meta_dir, url, name=nm, variant=var)
+            def _done(_r, err):
+                self._refresh_skin_picker_modal()
+                self.status_msg = f"Save failed: {err}" if err else f"Saved '{nm}' to skin library!"
+            if self.runner.start(f"Save Skin ({nm})", _task, _done):
+                self.status_msg = f"Downloading '{nm}' to library..."
+
+    def _open_skin_picker_modal(self, initial_mode: str = "library") -> None:
+        skins = load_skin_library(self.meta_dir)
+        self.modal = {
+            "kind": "skin_picker",
+            "mode": initial_mode,
+            "skins": skins,
+            "idx": 0,
+            "scroll": 0,
+            "variant": "classic",
+            "active_skin": None,
+            "browse_query": "",
+            "browse_source": "all",
+            "browse_page": 1,
+            "browse_results": [],
+            "browse_warnings": [],
+            "browse_idx": 0,
+            "browse_scroll": 0,
+        }
+        self.focused_input = "modal:skin_query" if initial_mode == "browse" else None
+        def _fetch():
+            return fetch_active_mc_skin(self.meta_dir, allow_interactive=False)
+        def _done(res, _err):
+            if self.modal and self.modal.get("kind") == "skin_picker":
+                self.modal["active_skin"] = res
+        self.runner.start("Load Active Skin", _fetch, _done)
+
+
+    def _refresh_skin_picker_modal(self) -> None:
+        if self.modal and self.modal.get("kind") == "skin_picker":
+            self.modal["skins"] = load_skin_library(self.meta_dir)
+            if self.modal["skins"]:
+                self.modal["idx"] = min(self.modal["idx"], len(self.modal["skins"]) - 1)
+            else:
+                self.modal["idx"] = 0
+
+    def _pg_skin_upload_file(self, save_only: bool = False) -> None:
+        variant = (self.modal.get("variant") if self.modal else None) or "classic"
+        chosen = _browse_skin_png_dialog()
+        if not chosen:
+            self.status_msg = "Skin file selection cancelled."
+            return
+        if save_only:
+            try:
+                entry = add_skin_from_file(self.meta_dir, chosen, variant=variant)
+                self._refresh_skin_picker_modal()
+                self.status_msg = f"Added '{entry['name']}' to skin library."
+            except Exception as exc:
+                self.status_msg = f"Skin add failed: {exc}"
+            return
+
+        def _task():
+            return apply_skin_from_file(self.meta_dir, chosen, variant=variant, save_to_library=True)
+        def _done(_r, err):
+            self._refresh_skin_picker_modal()
+            self.status_msg = f"Skin upload failed: {err}" if err else "Uploaded skin from file & saved to library!"
+        if self.runner.start("Upload Skin File", _task, _done):
+            self.log_open = True
+            self.status_msg = "Uploading skin file to Mojang..."
+
+    def _pg_skin_upload_url(self, save_only: bool = False) -> None:
+        variant = (self.modal.get("variant") if self.modal else None) or "classic"
+        title = "Add Skin to Library from PNG URL" if save_only else "Upload & Apply Skin from PNG URL"
+
+        def _submit(url: str) -> None:
+            if not url:
+                return
+            if save_only:
+                def _task():
+                    return add_skin_from_url(self.meta_dir, url, variant=variant)
+                def _done(entry, err):
+                    self._open_skin_picker_modal()
+                    self.status_msg = f"Skin URL error: {err}" if err else f"Saved '{entry['name']}' to library."
+                self.runner.start("Save Skin URL", _task, _done)
+            else:
+                def _task():
+                    return apply_skin_from_url(self.meta_dir, url, variant=variant, save_to_library=True)
+                def _done(_r, err):
+                    self._open_skin_picker_modal()
+                    self.status_msg = f"Skin URL upload failed: {err}" if err else "Applied skin from URL!"
+                if self.runner.start("Upload Skin URL", _task, _done):
+                    self.log_open = True
+                    self.status_msg = "Applying skin from URL..."
+
+        self._open_text_input_modal(title, "", _submit)
+
+    def _pg_skin_import_player(self) -> None:
+        def _submit(uname: str) -> None:
+            if not uname:
+                return
+            def _task():
+                return add_skin_from_player(self.meta_dir, uname)
+            def _done(entry, err):
+                self._open_skin_picker_modal()
+                self.status_msg = f"Player import failed: {err}" if err else f"Imported skin for '{entry['name']}'."
+            self.runner.start(f"Import Skin ({uname})", _task, _done)
+
+        self._open_text_input_modal("Import Skin from Minecraft Username", "", _submit)
+
+    def _pg_skin_apply_selected(self, skin_id: str, skin_name: str) -> None:
+        def _task():
+            return apply_library_skin(self.meta_dir, skin_id)
+        def _done(_r, err):
+            self.status_msg = f"Apply skin failed: {err}" if err else f"Applied skin '{skin_name}' to your account!"
+        if self.runner.start(f"Apply Skin ({skin_name})", _task, _done):
+            self.log_open = True
+            self.status_msg = f"Uploading '{skin_name}' to Mojang..."
+
+    def _pg_skin_reset(self) -> None:
+        def _task():
+            return reset_mc_skin(self.meta_dir)
+        def _done(_r, err):
+            self.status_msg = f"Reset skin failed: {err}" if err else "Reset skin to Mojang default."
+        if self.runner.start("Reset Skin", _task, _done):
+            self.log_open = True
+            self.status_msg = "Resetting skin to default..."
 
     def _do_logout(self) -> None:
         auth_file = self.meta_dir / "auth_cache.json"
@@ -14175,6 +15359,339 @@ class LauncherPygameGUI:
                 screen.blit(b_img, (row_r.right - b_img.get_width() - 10, row_r.y + 9))
                 self._hitboxes.append((row_r, lambda fn=cb: (self._close_modal(), fn())))
             return
+
+
+        if kind == "skin_picker":
+            mode = self.modal.get("mode", "library")
+            skins = self.modal["skins"]
+            bw = min(880, self.width - 50)
+            bh = min(620, self.height - 50)
+            box = self._draw_modal_frame(screen, bw, bh, self.C_ACCENT)
+            self._draw_text(screen, self.f_title, "Skin Picker, Library & Online Browser", box.x + 20, box.y + 14, self.C_TEXT)
+
+            # Mode Switcher Pills: My Library | Browse Online
+            self._button(
+                screen,
+                pg.Rect(box.right - 292, box.y + 12, 126, 28),
+                f"My Library ({len(skins)})",
+                lambda: (self.modal.__setitem__("mode", "library"), setattr(self, "focused_input", None)),
+                bg=self.C_CARD_ACTIVE if mode == "library" else self.C_CARD,
+                fg=self.C_ACCENT if mode == "library" else self.C_MUTED,
+                border_color=self.C_ACCENT if mode == "library" else self.C_BORDER,
+                font=self.f_small_b,
+            )
+            self._button(
+                screen,
+                pg.Rect(box.right - 158, box.y + 12, 138, 28),
+                "Browse Online",
+                lambda: (self.modal.__setitem__("mode", "browse"), setattr(self, "focused_input", "modal:skin_query")),
+                bg=self.C_CARD_ACTIVE if mode == "browse" else self.C_CARD,
+                fg=self.C_ACCENT if mode == "browse" else self.C_MUTED,
+                border_color=self.C_ACCENT if mode == "browse" else self.C_BORDER,
+                font=self.f_small_b,
+            )
+
+            act = self.modal.get("active_skin")
+            act_txt = (
+                f"Active Mojang Account: {act['username']}  (model: {act['variant']})"
+                if act
+                else "Sign in with Microsoft to apply skins directly to your Minecraft account."
+            )
+            self._draw_text(screen, self.f_mono_sm, act_txt, box.x + 20, box.y + 42, self.C_CYAN, max_px=bw - 40)
+
+            if mode == "browse":
+                # Online Skin Browser toolbar
+                ay = box.y + 66
+                q_w = max(160, bw - 350)
+                self._input_box(
+                    screen,
+                    pg.Rect(box.x + 20, ay, q_w, 32),
+                    "modal:skin_query",
+                    self.modal.get("browse_query", ""),
+                    "Search skins (e.g. knight, cat, cyberpunk, or player name)...",
+                    prefix="/",
+                )
+                cur_src = self.modal.get("browse_source", "all")
+                self._button(
+                    screen,
+                    pg.Rect(box.x + 28 + q_w, ay, 130, 32),
+                    f"Src: {cur_src}",
+                    lambda s=cur_src: self.modal.__setitem__(
+                        "browse_source",
+                        SKIN_BROWSER_SOURCES[(SKIN_BROWSER_SOURCES.index(s) + 1) % len(SKIN_BROWSER_SOURCES)],
+                    ),
+                    font=self.f_mono_sm,
+                )
+                self._button(
+                    screen,
+                    pg.Rect(box.x + 166 + q_w, ay, 82, 32),
+                    "Search",
+                    lambda: (self.modal.__setitem__("browse_page", 1), self._pg_skin_browse_search()),
+                    bg=self.C_ACCENT,
+                    hover_bg=self.C_ACCENT_HOVER,
+                    fg=(10, 20, 14),
+                    border_color=None,
+                    font=self.f_small_b,
+                    enabled=not self.runner.busy,
+                )
+                self._button(
+                    screen,
+                    pg.Rect(box.x + 256 + q_w, ay, 28, 32),
+                    "<",
+                    lambda: (self.modal.__setitem__("browse_page", max(1, int(self.modal.get("browse_page", 1)) - 1)), self._pg_skin_browse_search()),
+                    font=self.f_mono_b,
+                    enabled=(int(self.modal.get("browse_page", 1)) > 1 and not self.runner.busy),
+                )
+                self._button(
+                    screen,
+                    pg.Rect(box.x + 290 + q_w, ay, 28, 32),
+                    ">",
+                    lambda: (self.modal.__setitem__("browse_page", int(self.modal.get("browse_page", 1)) + 1), self._pg_skin_browse_search()),
+                    font=self.f_mono_b,
+                    enabled=not self.runner.busy,
+                )
+
+                view_rect = pg.Rect(box.x + 20, box.y + 108, bw - 40, bh - 170)
+                self._draw_rect(screen, self.C_INPUT_BG, view_rect, radius=7)
+                self._draw_rect(screen, self.C_BORDER, view_rect, radius=7, border=1)
+
+                results = self.modal.get("browse_results") or []
+                if not results:
+                    warns = self.modal.get("browse_warnings") or []
+                    msg = warns[0] if warns else "Type a search term (or leave blank for popular skins) and click Search."
+                    self._draw_text(screen, self.f_body, msg, view_rect.x + 16, view_rect.y + 20, self.C_AMBER if warns else self.C_MUTED, max_px=view_rect.w - 32)
+                else:
+                    row_h = 58
+                    vis = max(1, (view_rect.h - 14) // row_h)
+                    max_sc = max(0, len(results) - vis)
+                    sc = max(0, min(int(self.modal.get("browse_scroll", 0)), max_sc))
+                    self.modal["browse_scroll"] = sc
+                    self._scroll_zones.append(
+                        (view_rect, lambda d, ms=max_sc: self.modal.__setitem__("browse_scroll", max(0, min(ms, int(self.modal.get("browse_scroll", 0)) - d))))
+                    )
+                    old_clip = screen.get_clip()
+                    screen.set_clip(pg.Rect(view_rect.x + 2, view_rect.y + 2, view_rect.w - 4, view_rect.h - 4))
+                    for i in range(sc, min(len(results), sc + vis)):
+                        it = results[i]
+                        ry = view_rect.y + 8 + (i - sc) * row_h
+                        sr = pg.Rect(view_rect.x + 10, ry, view_rect.w - 24, row_h - 6)
+                        is_s = i == self.modal.get("browse_idx", 0)
+                        self._draw_rect(screen, self.C_CARD_ACTIVE if is_s else self.C_CARD, sr, radius=7)
+                        self._draw_rect(screen, self.C_ACCENT if is_s else self.C_BORDER, sr, radius=7, border=1)
+                        self._hitboxes.append((sr, lambda idx=i: self.modal.__setitem__("browse_idx", idx)))
+
+                        head_surf = self._get_skin_head_from_url(it.get("skin_url") or "", 40)
+                        if head_surf is not None:
+                            screen.blit(head_surf, (sr.x + 8, sr.y + 6))
+                        self._draw_text(screen, self.f_bold, it.get("name", "?"), sr.x + 58, sr.y + 7, self.C_TEXT, max_px=sr.w - 310)
+                        self._draw_text(
+                            screen,
+                            self.f_mono_sm,
+                            f"[{it.get('source', '?')}]  {it.get('variant', 'classic')}  |  {it.get('author', '')}",
+                            sr.x + 58,
+                            sr.y + 27,
+                            self.C_DIM,
+                            max_px=sr.w - 310,
+                        )
+                        self._button(
+                            screen,
+                            pg.Rect(sr.right - 238, sr.y + 11, 74, 30),
+                            "Save",
+                            lambda item=it: self._pg_skin_save_online(item, apply_now=False),
+                            font=self.f_small_b,
+                            enabled=not self.runner.busy,
+                        )
+                        self._button(
+                            screen,
+                            pg.Rect(sr.right - 158, sr.y + 11, 74, 30),
+                            "Apply",
+                            lambda item=it: self._pg_skin_save_online(item, apply_now=True),
+                            bg=self.C_ACCENT,
+                            hover_bg=self.C_ACCENT_HOVER,
+                            fg=(10, 20, 14),
+                            border_color=None,
+                            font=self.f_small_b,
+                            enabled=not self.runner.busy,
+                        )
+                        self._button(
+                            screen,
+                            pg.Rect(sr.right - 78, sr.y + 11, 68, 30),
+                            "Page",
+                            lambda u=it.get("page_url", ""): webbrowser.open(u) if u else None,
+                            font=self.f_small_b,
+                        )
+                    screen.set_clip(old_clip)
+                    self._draw_scrollbar(screen, view_rect, len(results), vis, sc)
+
+                self._button(
+                    screen,
+                    pg.Rect(box.x + 20, box.bottom - 48, 126, 34),
+                    "Open NameMC",
+                    lambda: webbrowser.open("https://namemc.com/minecraft-skins"),
+                    font=self.f_small_b,
+                )
+                self._button(
+                    screen,
+                    pg.Rect(box.x + 154, box.bottom - 48, 156, 34),
+                    "Open PlanetMC",
+                    lambda: webbrowser.open("https://www.planetminecraft.com/skins/"),
+                    font=self.f_small_b,
+                )
+                self._button(screen, pg.Rect(box.right - 102, box.bottom - 48, 82, 34), "Close", self._close_modal)
+                return
+
+            # Action bar: Variant toggle, Upload File, Upload URL, Add File, Import Player, Reset
+            ay = box.y + 66
+            ax = box.x + 20
+            cur_var = self.modal.get("variant", "classic")
+            self._button(
+                screen,
+                pg.Rect(ax, ay, 118, 30),
+                f"Model: {cur_var}",
+                lambda: self.modal.__setitem__("variant", "slim" if cur_var == "classic" else "classic"),
+                bg=self.C_CARD_ACTIVE,
+                fg=self.C_ACCENT,
+                font=self.f_mono_sm,
+            )
+            ax += 126
+            self._button(
+                screen,
+                pg.Rect(ax, ay, 134, 30),
+                "Upload File...",
+                lambda: self._pg_skin_upload_file(save_only=False),
+                bg=self.C_ACCENT,
+                hover_bg=self.C_ACCENT_HOVER,
+                fg=(10, 20, 14),
+                border_color=None,
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+            )
+            ax += 142
+            self._button(
+                screen,
+                pg.Rect(ax, ay, 122, 30),
+                "Upload URL...",
+                lambda: self._pg_skin_upload_url(save_only=False),
+                bg=self.C_BLUE,
+                hover_bg=self.C_BLUE_HOVER,
+                border_color=None,
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+            )
+            ax += 130
+            self._button(
+                screen,
+                pg.Rect(ax, ay, 112, 30),
+                "+ Save File",
+                lambda: self._pg_skin_upload_file(save_only=True),
+                font=self.f_small_b,
+            )
+            ax += 120
+            self._button(
+                screen,
+                pg.Rect(ax, ay, 122, 30),
+                "+ Player Skin",
+                self._pg_skin_import_player,
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+            )
+            if ax + 130 <= box.right - 20:
+                self._button(
+                    screen,
+                    pg.Rect(box.right - 98, ay, 78, 30),
+                    "Reset",
+                    self._pg_skin_reset,
+                    bg=(52, 24, 28),
+                    hover_bg=self.C_DANGER,
+                    fg=self.C_DANGER_HOVER,
+                    border_color=(110, 42, 46),
+                    font=self.f_small_b,
+                    enabled=not self.runner.busy,
+                )
+
+            # Library List
+            view_rect = pg.Rect(box.x + 20, box.y + 108, bw - 40, bh - 170)
+            self._draw_rect(screen, self.C_INPUT_BG, view_rect, radius=7)
+            self._draw_rect(screen, self.C_BORDER, view_rect, radius=7, border=1)
+
+            if not skins:
+                self._draw_text(
+                    screen,
+                    self.f_body,
+                    "Your skin library is empty. Switch to 'Browse Online' or upload a file/URL above.",
+                    view_rect.x + 16,
+                    view_rect.y + 20,
+                    self.C_MUTED,
+                    max_px=view_rect.w - 32,
+                )
+            else:
+                row_h = 58
+                vis = max(1, (view_rect.h - 14) // row_h)
+                max_sc = max(0, len(skins) - vis)
+                self.modal["scroll"] = max(0, min(self.modal["scroll"], max_sc))
+                self._scroll_zones.append(
+                    (view_rect, lambda d, ms=max_sc: self.modal.__setitem__("scroll", max(0, min(ms, self.modal["scroll"] - d))))
+                )
+                old_clip = screen.get_clip()
+                screen.set_clip(pg.Rect(view_rect.x + 2, view_rect.y + 2, view_rect.w - 4, view_rect.h - 4))
+                for i in range(self.modal["scroll"], min(len(skins), self.modal["scroll"] + vis)):
+                    sk = skins[i]
+                    ry = view_rect.y + 8 + (i - self.modal["scroll"]) * row_h
+                    sr = pg.Rect(view_rect.x + 10, ry, view_rect.w - 24, row_h - 6)
+                    is_s = i == self.modal["idx"]
+                    self._draw_rect(screen, self.C_CARD_ACTIVE if is_s else self.C_CARD, sr, radius=7)
+                    self._draw_rect(screen, self.C_ACCENT if is_s else self.C_BORDER, sr, radius=7, border=1)
+                    self._hitboxes.append((sr, lambda idx=i: self.modal.__setitem__("idx", idx)))
+
+                    head_surf = self._get_skin_head_surface(str(get_skin_file_path(self.meta_dir, sk)), 40)
+                    if head_surf is not None:
+                        screen.blit(head_surf, (sr.x + 8, sr.y + 6))
+                    self._draw_text(screen, self.f_bold, sk.get("name", "?"), sr.x + 58, sr.y + 7, self.C_TEXT, max_px=sr.w - 300)
+                    self._draw_text(
+                        screen,
+                        self.f_mono_sm,
+                        f"[{sk.get('variant', 'classic')}]  {sk.get('width', 64)}x{sk.get('height', 64)}  |  added {sk.get('added_at', '')}",
+                        sr.x + 58,
+                        sr.y + 27,
+                        self.C_DIM,
+                        max_px=sr.w - 300,
+                    )
+                    self._button(
+                        screen,
+                        pg.Rect(sr.right - 236, sr.y + 11, 74, 30),
+                        sk.get("variant", "classic"),
+                        lambda sid=sk["id"]: (toggle_library_skin_variant(self.meta_dir, sid), self._refresh_skin_picker_modal()),
+                        font=self.f_mono_sm,
+                    )
+                    self._button(
+                        screen,
+                        pg.Rect(sr.right - 156, sr.y + 11, 74, 30),
+                        "Apply",
+                        lambda sid=sk["id"], sn=sk.get("name", "skin"): self._pg_skin_apply_selected(sid, sn),
+                        bg=self.C_ACCENT,
+                        hover_bg=self.C_ACCENT_HOVER,
+                        fg=(10, 20, 14),
+                        border_color=None,
+                        font=self.f_small_b,
+                        enabled=not self.runner.busy,
+                    )
+                    self._button(
+                        screen,
+                        pg.Rect(sr.right - 76, sr.y + 11, 66, 30),
+                        "Delete",
+                        lambda sid=sk["id"]: (delete_skin_from_library(self.meta_dir, sid), self._refresh_skin_picker_modal()),
+                        bg=(52, 24, 28),
+                        hover_bg=self.C_DANGER,
+                        fg=self.C_DANGER_HOVER,
+                        border_color=(110, 42, 46),
+                        font=self.f_small_b,
+                    )
+                screen.set_clip(old_clip)
+                self._draw_scrollbar(screen, view_rect, len(skins), vis, self.modal["scroll"])
+
+            self._button(screen, pg.Rect(box.right - 102, box.bottom - 48, 82, 34), "Close", self._close_modal)
+            return
+
 
         if kind == "help":
             box = self._draw_modal_frame(screen, 580, 410, self.C_CYAN)
@@ -14582,6 +16099,8 @@ class LauncherPygameGUI:
                 return self.modal["query"]
             if self.modal["kind"] == "text_input" and subk == "value":
                 return self.modal["value"]
+            if self.modal["kind"] == "skin_picker" and subk == "skin_query":
+                return self.modal.get("browse_query", "")
             if self.modal["kind"] == "profile_form" and subk in self.modal["fields"]:
                 return self.modal["fields"][subk]
         return ""
@@ -14600,6 +16119,8 @@ class LauncherPygameGUI:
                 self.modal["idx"] = 0
             elif self.modal["kind"] == "text_input" and subk == "value":
                 self.modal["value"] = new_val
+            elif self.modal["kind"] == "skin_picker" and subk == "skin_query":
+                self.modal["browse_query"] = new_val
             elif self.modal["kind"] == "profile_form" and subk in self.modal["fields"]:
                 self.modal["fields"][subk] = new_val
 
@@ -14649,6 +16170,9 @@ class LauncherPygameGUI:
                     self._accept_eula_modal()
                 elif self.modal["kind"] == "help":
                     self._close_modal()
+                elif self.modal["kind"] == "skin_picker" and self.modal.get("mode") == "browse":
+                    self.modal["browse_page"] = 1
+                    self._pg_skin_browse_search()
                 return
             if self.focused_input == "search_query":
                 self.search_page = 1
@@ -14871,6 +16395,7 @@ class LauncherPygameGUI:
                 clock.tick(30)
             return 0
         finally:
+            self.runner.shutdown_server_on_exit()
             self.icon_mgr.shutdown()
             try:
                 pg.quit()
@@ -15158,6 +16683,7 @@ class LauncherTkGUI:
         self._build_installed_tab()
         self._build_modpacks_tab()
         self._build_account_tab()
+        self._build_skins_tab()
 
         # Resizable Activity Log + Interactive Server Console (bottom pane)
         self.log_frame = ttk.LabelFrame(self.paned, text="Activity Log & Server Console", padding=4)
@@ -15873,12 +17399,266 @@ class LauncherTkGUI:
         for k, v in rows:
             self.diag_text.insert("end", f"{k:<18}: {v}\n")
         self.diag_text.configure(state="disabled")
+    def _build_skins_tab(self) -> None:
+        tk, ttk = self.tk, self.ttk
+        tab = ttk.Frame(self.notebook, padding=6)
+        self.notebook.add(tab, text="6. Skins")
+
+        sub_nb = ttk.Notebook(tab)
+        sub_nb.pack(fill="both", expand=True)
+
+        # Sub-tab A: My Skin Library
+        lib_tab = ttk.Frame(sub_nb, padding=8)
+        sub_nb.add(lib_tab, text="My Library")
+
+        top = ttk.Frame(lib_tab)
+        top.pack(fill="x", pady=(0, 6))
+        self.tk_skin_variant = tk.StringVar(value="classic")
+        ttk.Label(top, text="Model:").pack(side="left")
+        ttk.Combobox(top, textvariable=self.tk_skin_variant, values=SKIN_VARIANTS, width=9, state="readonly").pack(side="left", padx=(4, 10))
+        ttk.Button(top, text="Upload File...", command=lambda: self._tk_skin_upload_file(False)).pack(side="left", padx=2)
+        ttk.Button(top, text="Upload URL...", command=lambda: self._tk_skin_upload_url(False)).pack(side="left", padx=2)
+        ttk.Button(top, text="+ Save File", command=lambda: self._tk_skin_upload_file(True)).pack(side="left", padx=6)
+        ttk.Button(top, text="+ Save URL", command=lambda: self._tk_skin_upload_url(True)).pack(side="left", padx=2)
+        ttk.Button(top, text="+ Player Skin", command=self._tk_skin_import_player).pack(side="left", padx=2)
+        ttk.Button(top, text="Reset Skin", command=self._tk_skin_reset).pack(side="right", padx=2)
+
+        mid = ttk.Frame(lib_tab)
+        mid.pack(fill="x", pady=(0, 6))
+        self.tk_active_skin_var = tk.StringVar(value="Active Mojang Skin: (click Refresh Active)")
+        ttk.Label(mid, textvariable=self.tk_active_skin_var, font=("", 10, "bold")).pack(side="left")
+        ttk.Button(mid, text="Refresh Active", command=self._tk_refresh_active_skin).pack(side="right", padx=2)
+        ttk.Button(mid, text="Delete Selected", command=self._tk_skin_delete_selected).pack(side="right", padx=2)
+        ttk.Button(mid, text="Toggle Model", command=self._tk_skin_toggle_selected).pack(side="right", padx=2)
+        ttk.Button(mid, text="Apply Selected", command=self._tk_skin_apply_selected).pack(side="right", padx=2)
+
+        cols = ("name", "variant", "size", "added", "id")
+        self.skin_tree = ttk.Treeview(lib_tab, columns=cols, show="headings")
+        for c, txt, w in (
+            ("name", "Skin Name", 240),
+            ("variant", "Model", 90),
+            ("size", "Dimensions", 95),
+            ("added", "Added", 150),
+            ("id", "ID", 110),
+        ):
+            self.skin_tree.heading(c, text=txt)
+            self.skin_tree.column(c, width=w)
+        self.skin_tree.pack(fill="both", expand=True)
+        self.skin_tree.bind("<Double-1>", lambda _e: self._tk_skin_apply_selected())
+        self._refresh_skins_tree()
+
+        # Sub-tab B: Browse Online Skins
+        br_tab = ttk.Frame(sub_nb, padding=8)
+        sub_nb.add(br_tab, text="Browse Online")
+
+        b1 = ttk.Frame(br_tab)
+        b1.pack(fill="x", pady=(0, 6))
+        self.tk_skin_q = tk.StringVar()
+        self.tk_skin_src = tk.StringVar(value="all")
+        self.tk_skin_page = 1
+        self.tk_skin_browse_items: list[dict] = []
+
+        q_ent = ttk.Entry(b1, textvariable=self.tk_skin_q)
+        q_ent.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        q_ent.bind("<Return>", lambda _e: self._tk_skin_browse(1))
+        ttk.Label(b1, text="Source:").pack(side="left")
+        ttk.Combobox(b1, textvariable=self.tk_skin_src, values=SKIN_BROWSER_SOURCES, width=11, state="readonly").pack(side="left", padx=(4, 6))
+        ttk.Button(b1, text="Search", command=lambda: self._tk_skin_browse(1)).pack(side="left", padx=2)
+        ttk.Button(b1, text="<", width=3, command=lambda: self._tk_skin_browse(max(1, self.tk_skin_page - 1))).pack(side="left", padx=2)
+        ttk.Button(b1, text=">", width=3, command=lambda: self._tk_skin_browse(self.tk_skin_page + 1)).pack(side="left", padx=2)
+
+        b2 = ttk.Frame(br_tab)
+        b2.pack(fill="x", pady=(0, 6))
+        ttk.Button(b2, text="Save Selected to Library", command=lambda: self._tk_skin_browse_action(False)).pack(side="left", padx=2)
+        ttk.Button(b2, text="Apply Selected to Account", command=lambda: self._tk_skin_browse_action(True)).pack(side="left", padx=2)
+        ttk.Button(b2, text="Open Skin Page", command=self._tk_skin_browse_open_page).pack(side="left", padx=6)
+        ttk.Button(b2, text="NameMC", command=lambda: webbrowser.open("https://namemc.com/minecraft-skins")).pack(side="right", padx=2)
+        ttk.Button(b2, text="PlanetMC", command=lambda: webbrowser.open("https://www.planetminecraft.com/skins/")).pack(side="right", padx=2)
+
+        bcols = ("src", "name", "variant", "author", "url")
+        self.skin_browse_tree = ttk.Treeview(br_tab, columns=bcols, show="headings")
+        for c, txt, w in (
+            ("src", "Source", 95),
+            ("name", "Skin Name", 240),
+            ("variant", "Model", 75),
+            ("author", "Author", 120),
+            ("url", "Skin PNG URL", 320),
+        ):
+            self.skin_browse_tree.heading(c, text=txt)
+            self.skin_browse_tree.column(c, width=w)
+        self.skin_browse_tree.pack(fill="both", expand=True)
+
+    def _tk_skin_browse(self, page: int = 1) -> None:
+        self.tk_skin_page = max(1, int(page))
+        q = self.tk_skin_q.get().strip()
+        src = self.tk_skin_src.get()
+
+        def _done(res, err):
+            if err:
+                self._set_status(f"Skin search failed: {err}")
+                return
+            items, warns, _cur = res
+            self.tk_skin_browse_items = items
+            for row in self.skin_browse_tree.get_children():
+                self.skin_browse_tree.delete(row)
+            for idx, it in enumerate(items):
+                self.skin_browse_tree.insert(
+                    "", "end", iid=str(idx),
+                    values=(it.get("source"), it.get("name"), it.get("variant"), it.get("author"), it.get("skin_url")),
+                )
+            for w in warns:
+                self._append_log(f"[SKIN-BROWSE WARN] {w}")
+            self._set_status(f"Found {len(items)} online skin(s) (Page {self.tk_skin_page}).")
+
+        if self.runner.start("Browse Online Skins", lambda: search_online_skins(query=q, source=src, page=self.tk_skin_page, limit=25), _done):
+            self._set_status(f"Searching {src} skins...")
+
+    def _tk_skin_browse_action(self, apply_now: bool) -> None:
+        sel = self.skin_browse_tree.selection()
+        if not sel:
+            return
+        it = self.tk_skin_browse_items[int(sel[0])]
+        url, nm, var = it["skin_url"], it["name"], it.get("variant", "classic")
+        if apply_now:
+            self.runner.start(
+                f"Apply Skin ({nm})",
+                lambda: apply_skin_from_url(self.meta_dir, url, variant=var, save_to_library=True, name=nm),
+                lambda _r, e: (self._refresh_skins_tree(), self._set_status(f"Apply failed: {e}" if e else f"Applied & saved '{nm}'!")),
+            )
+        else:
+            self.runner.start(
+                f"Save Skin ({nm})",
+                lambda: add_skin_from_url(self.meta_dir, url, name=nm, variant=var),
+                lambda _r, e: (self._refresh_skins_tree(), self._set_status(f"Save failed: {e}" if e else f"Saved '{nm}' to library!")),
+            )
+
+    def _tk_skin_browse_open_page(self) -> None:
+        sel = self.skin_browse_tree.selection()
+        if not sel:
+            return
+        it = self.tk_skin_browse_items[int(sel[0])]
+        if it.get("page_url"):
+            webbrowser.open(it["page_url"])
+
+
+    def _refresh_skins_tree(self) -> None:
+        if not hasattr(self, "skin_tree"):
+            return
+        for row in self.skin_tree.get_children():
+            self.skin_tree.delete(row)
+        for sk in load_skin_library(self.meta_dir):
+            self.skin_tree.insert(
+                "", "end", iid=sk["id"],
+                values=(sk.get("name", "?"), sk.get("variant", "classic"), f"{sk.get('width', 64)}x{sk.get('height', 64)}", sk.get("added_at", ""), sk["id"]),
+            )
+
+    def _tk_refresh_active_skin(self) -> None:
+        def _done(res, err):
+            if err:
+                self._set_status(f"Active skin check failed: {err}")
+                return
+            if not res:
+                self.tk_active_skin_var.set("Active Mojang Skin: Not signed in to Microsoft")
+            else:
+                self.tk_active_skin_var.set(f"Active Mojang Skin: {res['username']} ({res['variant']}) — {res['url'] or 'default'}")
+        self.runner.start("Check Active Skin", lambda: fetch_active_mc_skin(self.meta_dir, allow_interactive=False), _done)
+
+    def _tk_skin_upload_file(self, save_only: bool) -> None:
+        fp = self.filedialog.askopenfilename(title="Select Minecraft Skin PNG", filetypes=[("PNG Images", "*.png"), ("All Files", "*.*")])
+        if not fp:
+            return
+        var = self.tk_skin_variant.get()
+        if save_only:
+            try:
+                entry = add_skin_from_file(self.meta_dir, fp, variant=var)
+                self._refresh_skins_tree()
+                self._set_status(f"Saved '{entry['name']}' to skin library.")
+            except Exception as exc:
+                self.messagebox.showerror("Skin Error", str(exc))
+            return
+        self.runner.start(
+            "Upload Skin File",
+            lambda: apply_skin_from_file(self.meta_dir, fp, variant=var, save_to_library=True),
+            lambda _r, e: (self._refresh_skins_tree(), self._set_status(f"Upload failed: {e}" if e else "Uploaded skin from file!")),
+        )
+
+    def _tk_skin_upload_url(self, save_only: bool) -> None:
+        url = self.simpledialog.askstring("Skin URL", "Enter direct PNG skin URL (https://...):")
+        if not url:
+            return
+        var = self.tk_skin_variant.get()
+        if save_only:
+            self.runner.start(
+                "Save Skin URL",
+                lambda: add_skin_from_url(self.meta_dir, url, variant=var),
+                lambda r, e: (self._refresh_skins_tree(), self._set_status(f"Error: {e}" if e else f"Saved '{r['name']}' to library.")),
+            )
+            return
+        self.runner.start(
+            "Upload Skin URL",
+            lambda: apply_skin_from_url(self.meta_dir, url, variant=var, save_to_library=True),
+            lambda _r, e: (self._refresh_skins_tree(), self._set_status(f"URL upload failed: {e}" if e else "Applied skin from URL!")),
+        )
+
+    def _tk_skin_import_player(self) -> None:
+        uname = self.simpledialog.askstring("Import Player Skin", "Enter Minecraft Java username:")
+        if not uname:
+            return
+        self.runner.start(
+            f"Import Skin ({uname})",
+            lambda: add_skin_from_player(self.meta_dir, uname),
+            lambda r, e: (self._refresh_skins_tree(), self._set_status(f"Import failed: {e}" if e else f"Imported '{r['name']}' to library.")),
+        )
+
+    def _tk_skin_apply_selected(self) -> None:
+        sel = self.skin_tree.selection()
+        if not sel:
+            return
+        sid = sel[0]
+        self.runner.start(
+            "Apply Skin",
+            lambda: apply_library_skin(self.meta_dir, sid),
+            lambda _r, e: self._set_status(f"Apply failed: {e}" if e else "Applied selected skin to your Minecraft account!"),
+        )
+
+    def _tk_skin_toggle_selected(self) -> None:
+        sel = self.skin_tree.selection()
+        if not sel:
+            return
+        try:
+            entry = toggle_library_skin_variant(self.meta_dir, sel[0])
+            self._refresh_skins_tree()
+            self._set_status(f"Set '{entry['name']}' model to {entry['variant']}.")
+        except Exception as exc:
+            self._set_status(f"Error: {exc}")
+
+    def _tk_skin_delete_selected(self) -> None:
+        sel = self.skin_tree.selection()
+        if not sel:
+            return
+        if self.messagebox.askyesno("Delete Skin", "Remove selected skin from your local library?"):
+            try:
+                delete_skin_from_library(self.meta_dir, sel[0])
+                self._refresh_skins_tree()
+                self._set_status("Deleted skin from library.")
+            except Exception as exc:
+                self._set_status(f"Error: {exc}")
+
+    def _tk_skin_reset(self) -> None:
+        if self.messagebox.askyesno("Reset Skin", "Reset your Minecraft account skin to Mojang's default?"):
+            self.runner.start(
+                "Reset Skin",
+                lambda: reset_mc_skin(self.meta_dir),
+                lambda _r, e: self._set_status(f"Reset failed: {e}" if e else "Reset skin to default."),
+            )
+
 
     def run(self) -> int:
         try:
             self.root.mainloop()
             return 0
         finally:
+            self.runner.shutdown_server_on_exit()
             self.icon_mgr.shutdown()
 
 
@@ -16267,6 +18047,7 @@ WEBUI_HTML = """<!DOCTYPE html>
         <button class="nav-btn" data-tab="library" onclick="switchTab('library')"><span>Library</span><span class="nav-key mono">3</span></button>
         <button class="nav-btn" data-tab="modpacks" onclick="switchTab('modpacks')"><span>Modpacks</span><span class="nav-key mono">4</span></button>
         <button class="nav-btn" data-tab="system" onclick="switchTab('system')"><span>System</span><span class="nav-key mono">5</span></button>
+        <button class="nav-btn" data-tab="skins" onclick="switchTab('skins')"><span>Skins</span><span class="nav-key mono">6</span></button>
       </div>
 
       <div class="active-dock" id="activeDock">
@@ -16382,6 +18163,88 @@ WEBUI_HTML = """<!DOCTYPE html>
           </div>
           <div class="panel" id="diagPanel" style="flex:1;display:flex;flex-direction:column;gap:8px;"></div>
         </section>
+        <!-- View 6: Skins Picker & Library -->
+        <section class="view" id="view-skins">
+          <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:stretch;">
+            <div class="panel" style="display:flex;gap:14px;align-items:center;min-width:280px;">
+              <canvas id="activeSkinCanvas" width="72" height="144" style="image-rendering:pixelated;background:var(--input);border:1px solid var(--border-hi);border-radius:8px;flex-shrink:0;"></canvas>
+              <div style="display:flex;flex-direction:column;gap:6px;">
+                <div class="mono" style="font-size:10px;color:var(--dim);">ACTIVE MOJANG SKIN</div>
+                <div id="activeSkinUser" style="font-weight:700;font-size:15px;">Not signed in</div>
+                <div id="activeSkinMeta" class="mono" style="font-size:11px;color:var(--muted);">Sign in on System tab to apply skins</div>
+                <div style="display:flex;gap:6px;margin-top:4px;flex-wrap:wrap;">
+                  <button class="btn btn-sm" onclick="loadSkins()">Refresh</button>
+                  <button class="btn btn-sm btn-ghost-danger" onclick="resetActiveSkin()">Reset Default</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel" style="flex:1;min-width:320px;display:flex;flex-direction:column;gap:8px;">
+              <div class="mono" style="font-size:10px;color:var(--dim);">UPLOAD OR ADD SKIN</div>
+              <div class="toolbar">
+                <label class="mono" style="font-size:11px;color:var(--muted);">Model:</label>
+                <select id="skinVariantSelect" class="mono">
+                  <option value="classic">Classic (Steve)</option>
+                  <option value="slim">Slim (Alex)</option>
+                </select>
+                <input type="text" id="skinNameInput" placeholder="Optional name..." style="width:150px;" />
+                <input type="file" id="skinFileInput" accept=".png,image/png" style="display:none;" onchange="handleSkinFilePicked()" />
+                <button class="btn btn-primary btn-sm" onclick="triggerSkinFile(false)">Upload File &amp; Apply</button>
+                <button class="btn btn-sm" onclick="triggerSkinFile(true)">+ Save File to Library</button>
+              </div>
+              <div class="toolbar">
+                <input type="text" id="skinUrlInput" class="mono" style="flex:1;" placeholder="Direct PNG skin URL (https://...)..." />
+                <button class="btn btn-blue btn-sm" onclick="uploadSkinUrl(false)">Upload URL &amp; Apply</button>
+                <button class="btn btn-sm" onclick="uploadSkinUrl(true)">+ Save URL</button>
+              </div>
+              <div class="toolbar">
+                <input type="text" id="skinPlayerInput" class="mono" style="flex:1;" placeholder="Import any player's skin by Minecraft username..." onkeydown="if(event.key==='Enter')importPlayerSkin()" />
+                <button class="btn btn-sm" onclick="importPlayerSkin()">+ Import Player Skin</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <button class="btn btn-sm btn-on" id="skinSubLibBtn" onclick="switchSkinSubTab('library')">My Library</button>
+            <button class="btn btn-sm" id="skinSubBrowseBtn" onclick="switchSkinSubTab('browse')">Browse Online Skins</button>
+            <span class="mono" style="margin-left:auto;font-size:11px;color:var(--dim);">
+              External:
+              <a href="https://namemc.com/minecraft-skins" target="_blank" style="color:var(--cyan);">NameMC</a> |
+              <a href="https://www.planetminecraft.com/skins/" target="_blank" style="color:var(--cyan);">PlanetMC</a> |
+              <a href="https://www.minecraftskins.com/" target="_blank" style="color:var(--cyan);">Skindex</a> |
+              <a href="https://skinmc.net/" target="_blank" style="color:var(--cyan);">SkinMC</a>
+            </span>
+          </div>
+
+          <div class="panel" id="skinLibPanel" style="flex:1;min-height:0;overflow:auto;">
+            <div class="mono" style="font-size:10px;color:var(--dim);margin-bottom:10px;" id="skinLibHeader">SKIN LIBRARY</div>
+            <div class="profile-grid" id="skinLibraryGrid"></div>
+          </div>
+
+          <div class="panel" id="skinBrowsePanel" style="display:none;flex:1;min-height:0;flex-direction:column;gap:10px;overflow:hidden;">
+            <div class="toolbar">
+              <input type="text" id="skinBrowseQuery" style="flex:1;" placeholder="Search online skins (e.g. knight, anime, cyberpunk, fox, or a Minecraft username)..." onkeydown="if(event.key==='Enter')browseOnlineSkins(1)" />
+              <select id="skinBrowseSource" class="mono" onchange="browseOnlineSkins(1)">
+                <option value="all">All Sources</option>
+                <option value="mineskin">MineSkin</option>
+                <option value="skindex">The Skindex</option>
+                <option value="mcskinsnet">MinecraftSkins.net</option>
+                <option value="skinmc">SkinMC</option>
+                <option value="player">Player Lookup</option>
+              </select>
+              <button class="btn btn-primary btn-sm" onclick="browseOnlineSkins(1)">Search</button>
+              <button class="btn btn-sm mono" onclick="browseOnlineSkins(Math.max(1, skinBrowsePage - 1))">&lt;</button>
+              <span class="mono" id="skinBrowsePageLbl" style="color:var(--muted);">P1</span>
+              <button class="btn btn-sm mono" onclick="browseOnlineSkins(skinBrowsePage + 1)">&gt;</button>
+            </div>
+            <div id="skinBrowseWarns" class="mono" style="font-size:11px;color:var(--amber);"></div>
+            <div style="flex:1;overflow:auto;">
+              <div class="profile-grid" id="skinBrowseGrid">
+                <div style="color:var(--muted);">Click <b>Search</b> (or leave blank to browse popular community skins from MineSkin, Skindex, MinecraftSkins.net, and SkinMC).</div>
+              </div>
+            </div>
+          </div>
+        </section>
       </main>
 
       <!-- Resizable Bottom Dev Console Drawer -->
@@ -16492,10 +18355,11 @@ function switchTab(tab) {
   curTab = tab;
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + tab));
-  const titles = { profiles: "Profiles", discover: "Discover", library: "Library", modpacks: "Modpacks", system: "System & Account" };
+  const titles = { profiles: "Profiles", discover: "Discover", library: "Library", modpacks: "Modpacks", system: "System & Account", skins: "Skins & Library" };
   document.getElementById("topTitle").textContent = titles[tab] || tab;
   if (tab === "library") loadInstalled();
   if (tab === "system") loadDiagnostics();
+  if (tab === "skins") loadSkins();
 }
 
 function toggleRealIcons() {
@@ -17128,6 +18992,7 @@ function openPalette() {
     { label: "Go to Library (Installed)", tag: "NAV | 3", fn: () => switchTab("library") },
     { label: "Go to Modpacks", tag: "NAV | 4", fn: () => switchTab("modpacks") },
     { label: "Go to System & Account", tag: "NAV | 5", fn: () => switchTab("system") },
+    { label: "Go to Skins & Library", tag: "NAV | 6", fn: () => switchTab("skins") },
   ];
   for (const nm of Object.keys(state.profiles).sort()) {
     cmds.push({ label: "Launch Profile: " + nm, tag: "PROFILE", fn: () => selectAndLaunch(nm) });
@@ -17199,7 +19064,7 @@ document.addEventListener("keydown", e => {
   const tag = (document.activeElement?.tagName || "").toLowerCase();
   if (tag === "input" || tag === "textarea" || tag === "select") return;
   if (e.key === "`") { toggleConsole(); return; }
-  const tabMap = { "1": "profiles", "2": "discover", "3": "library", "4": "modpacks", "5": "system" };
+  const tabMap = { "1": "profiles", "2": "discover", "3": "library", "4": "modpacks", "5": "system", "6": "skins" };
   if (tabMap[e.key]) switchTab(tabMap[e.key]);
 });
 
@@ -17215,6 +19080,258 @@ document.getElementById("consoleInput").addEventListener("keydown", e => {
     e.target.value = cmdHistIdx >= cmdHistory.length ? (cmdHistIdx = -1, "") : cmdHistory[cmdHistIdx];
   }
 });
+
+
+/* ---------- Skins Picker & Library ---------- */
+let skinFileSaveOnly = false;
+
+function drawMcSkinPreview(canvas, imgUrl, variant = "classic") {
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!imgUrl) return;
+  const img = new Image();
+  img.crossOrigin = "anonymous";
+  img.onload = () => {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.imageSmoothingEnabled = false;
+    const is64 = img.height >= 64;
+    const slim = variant === "slim";
+    const armW = slim ? 3 : 4;
+    const s = Math.floor(Math.min(canvas.width / 16, canvas.height / 32));
+    const ox = Math.floor((canvas.width - 16 * s) / 2);
+    const oy = Math.floor((canvas.height - 32 * s) / 2);
+    const p = (sx, sy, sw, sh, dx, dy, dw = sw, dh = sh) =>
+      ctx.drawImage(img, sx, sy, sw, sh, ox + dx * s, oy + dy * s, dw * s, dh * s);
+
+    // Base body layer (front)
+    p(8, 8, 8, 8, 4, 0);                        // Head
+    p(20, 20, 8, 12, 4, 8);                     // Torso
+    p(44, 20, armW, 12, 4 - armW, 8);           // Right arm
+    if (is64) {
+      p(36, 52, armW, 12, 12, 8);               // Left arm
+    } else {
+      p(44, 20, armW, 12, 12, 8);
+    }
+    p(4, 20, 4, 12, 4, 20);                     // Right leg
+    p(is64 ? 20 : 4, is64 ? 52 : 20, 4, 12, 8, 20); // Left leg
+
+    // Overlay layers (hat, jacket, sleeves, pants)
+    p(40, 8, 8, 8, 4, 0);                       // Hat
+    if (is64) {
+      p(20, 36, 8, 12, 4, 8);                   // Jacket
+      p(44, 36, armW, 12, 4 - armW, 8);         // Right sleeve
+      p(52, 52, armW, 12, 12, 8);               // Left sleeve
+      p(4, 36, 4, 12, 4, 20);                   // Right pant
+      p(4, 52, 4, 12, 8, 20);                   // Left pant
+    }
+  };
+  img.src = imgUrl;
+}
+
+async function loadSkins() {
+  try {
+    const res = await api("/api/skins");
+    const act = res.active;
+    const actCanvas = document.getElementById("activeSkinCanvas");
+    if (act && act.username) {
+      document.getElementById("activeSkinUser").textContent = act.username;
+      document.getElementById("activeSkinMeta").textContent =
+        `Model: ${act.variant}` + (act.active_cape ? ` | Cape: ${act.active_cape}` : "");
+      drawMcSkinPreview(actCanvas, act.url || "", act.variant);
+    } else {
+      document.getElementById("activeSkinUser").textContent = "Not signed in";
+      document.getElementById("activeSkinMeta").textContent = "Sign in on System tab to view/apply Mojang skin";
+      drawMcSkinPreview(actCanvas, "");
+    }
+
+    const skins = res.library || [];
+    document.getElementById("skinLibHeader").textContent = `SKIN LIBRARY (${skins.length} saved)`;
+    const grid = document.getElementById("skinLibraryGrid");
+    if (!skins.length) {
+      grid.innerHTML = `<div style="color:var(--muted);">No skins saved yet. Upload a PNG file, paste a PNG URL, or import any Minecraft player's skin above.</div>`;
+      return;
+    }
+    grid.innerHTML = skins.map(sk => `
+      <div class="pcard" style="cursor:default;">
+        <div style="display:flex;gap:12px;align-items:center;">
+          <canvas id="skc_${esc(sk.id)}" width="52" height="104" style="image-rendering:pixelated;background:var(--input);border:1px solid var(--border-hi);border-radius:7px;flex-shrink:0;"></canvas>
+          <div style="min-width:0;flex:1;display:flex;flex-direction:column;gap:5px;">
+            <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(sk.name)}</div>
+            <div class="mono" style="font-size:11px;color:var(--muted);">${esc(sk.variant)} | ${sk.width}x${sk.height}</div>
+            <div class="mono" style="font-size:10px;color:var(--dim);">${esc(sk.added_at || "")}</div>
+            <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:4px;">
+              <button class="btn btn-sm btn-primary" onclick="applyLibrarySkin('${esc(sk.id)}','${esc(sk.name)}')">Apply</button>
+              <button class="btn btn-sm mono" onclick="toggleSkinVariant('${esc(sk.id)}')">${sk.variant === "slim" ? "Slim" : "Classic"}</button>
+              <button class="btn btn-sm btn-ghost-danger" onclick="deleteLibrarySkin('${esc(sk.id)}','${esc(sk.name)}')">Del</button>
+            </div>
+          </div>
+        </div>
+      </div>`).join("");
+
+    const tokQs = authToken ? ("?token=" + encodeURIComponent(authToken)) : "";
+    for (const sk of skins) {
+      drawMcSkinPreview(document.getElementById("skc_" + sk.id), `/api/skins/file/${encodeURIComponent(sk.id)}.png${tokQs}`, sk.variant);
+    }
+  } catch (e) { setStatus("Skins error: " + e.message); }
+}
+
+function triggerSkinFile(saveOnly) {
+  skinFileSaveOnly = !!saveOnly;
+  const inp = document.getElementById("skinFileInput");
+  inp.value = "";
+  inp.click();
+}
+
+function handleSkinFilePicked() {
+  const inp = document.getElementById("skinFileInput");
+  const file = inp.files && inp.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const b64 = String(reader.result || "").split(",")[1] || "";
+    const variant = document.getElementById("skinVariantSelect").value;
+    const name = document.getElementById("skinNameInput").value.trim() || file.name.replace(/\.png$/i, "");
+    try {
+      const endpoint = skinFileSaveOnly ? "/api/skins/add-file" : "/api/skins/upload-file";
+      const res = await api(endpoint, { name, filename: file.name, variant, data_b64: b64, save: true });
+      setStatus(res.message || "Skin processed.");
+      document.getElementById("skinNameInput").value = "";
+      loadSkins();
+    } catch (e) { setStatus("Skin file error: " + e.message); }
+  };
+  reader.readAsDataURL(file);
+}
+
+async function uploadSkinUrl(saveOnly) {
+  const url = document.getElementById("skinUrlInput").value.trim();
+  if (!url) { setStatus("Paste a PNG skin URL first."); return; }
+  const variant = document.getElementById("skinVariantSelect").value;
+  const name = document.getElementById("skinNameInput").value.trim();
+  try {
+    const endpoint = saveOnly ? "/api/skins/add-url" : "/api/skins/upload-url";
+    const res = await api(endpoint, { url, name, variant, save: true });
+    setStatus(res.message || "Skin URL processed.");
+    document.getElementById("skinUrlInput").value = "";
+    loadSkins();
+  } catch (e) { setStatus("Skin URL error: " + e.message); }
+}
+
+async function importPlayerSkin() {
+  const username = document.getElementById("skinPlayerInput").value.trim();
+  if (!username) return;
+  setStatus("Importing skin for " + username + "...");
+  try {
+    const res = await api("/api/skins/add-player", { username });
+    setStatus(res.message || "Imported player skin.");
+    document.getElementById("skinPlayerInput").value = "";
+    loadSkins();
+  } catch (e) { setStatus("Import error: " + e.message); }
+}
+
+async function applyLibrarySkin(id, name) {
+  try {
+    const res = await api("/api/skins/apply", { id });
+    setStatus(res.message || ("Applying " + name + "..."));
+    if (!consoleOpen) toggleConsole();
+    setTimeout(loadSkins, 1500);
+  } catch (e) { setStatus("Apply skin error: " + e.message); }
+}
+
+async function toggleSkinVariant(id) {
+  try {
+    await api("/api/skins/toggle-variant", { id });
+    loadSkins();
+  } catch (e) { setStatus("Variant error: " + e.message); }
+}
+
+function deleteLibrarySkin(id, name) {
+  openConfirmModal("Delete Skin", `Remove '${name}' from your local skin library?`, async () => {
+    await api("/api/skins/delete", { id });
+    loadSkins();
+    setStatus("Deleted skin " + name);
+  });
+}
+
+
+let skinBrowsePage = 1;
+let skinBrowseResults = [];
+
+function switchSkinSubTab(which) {
+  const isLib = which === "library";
+  document.getElementById("skinLibPanel").style.display = isLib ? "block" : "none";
+  document.getElementById("skinBrowsePanel").style.display = isLib ? "flex" : "none";
+  document.getElementById("skinSubLibBtn").classList.toggle("btn-on", isLib);
+  document.getElementById("skinSubBrowseBtn").classList.toggle("btn-on", !isLib);
+  if (!isLib && !skinBrowseResults.length) browseOnlineSkins(1);
+}
+
+async function browseOnlineSkins(page = 1) {
+  skinBrowsePage = Math.max(1, page);
+  document.getElementById("skinBrowsePageLbl").textContent = "P" + skinBrowsePage;
+  const query = document.getElementById("skinBrowseQuery").value.trim();
+  const source = document.getElementById("skinBrowseSource").value;
+  setStatus(`Browsing online skins (${source})...`);
+  try {
+    const res = await api("/api/skins/browse", { query, source, page: skinBrowsePage, limit: 24 });
+    skinBrowseResults = res.results || [];
+    const warns = res.warnings || [];
+    document.getElementById("skinBrowseWarns").textContent = warns.length ? ("Note: " + warns.join(" | ")) : "";
+    const grid = document.getElementById("skinBrowseGrid");
+    if (!skinBrowseResults.length) {
+      grid.innerHTML = `<div style="color:var(--muted);">No online skins matched. Try another source (like MineSkin or Player Lookup) or broader keywords.</div>`;
+      setStatus("Found 0 online skins.");
+      return;
+    }
+    grid.innerHTML = skinBrowseResults.map((it, idx) => `
+      <div class="pcard" style="cursor:default;">
+        <div style="display:flex;gap:12px;align-items:center;">
+          <canvas id="skbr_${idx}" width="52" height="104" style="image-rendering:pixelated;background:var(--input);border:1px solid var(--border-hi);border-radius:7px;flex-shrink:0;"></canvas>
+          <div style="min-width:0;flex:1;display:flex;flex-direction:column;gap:5px;">
+            <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${esc(it.name)}">${esc(it.name)}</div>
+            <div class="mono" style="font-size:11px;color:var(--cyan);">${esc(it.source)} <span style="color:var(--muted);">| ${esc(it.variant || "classic")}</span></div>
+            <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:4px;">
+              <button class="btn btn-sm btn-primary" onclick="useOnlineSkin(${idx}, true)">Apply</button>
+              <button class="btn btn-sm" onclick="useOnlineSkin(${idx}, false)">Save</button>
+              ${it.page_url ? `<a class="btn btn-sm" href="${esc(it.page_url)}" target="_blank">Page</a>` : ""}
+            </div>
+          </div>
+        </div>
+      </div>`).join("");
+
+    const tokQs = authToken ? ("&token=" + encodeURIComponent(authToken)) : "";
+    skinBrowseResults.forEach((it, idx) => {
+      const proxyUrl = `/api/skins/proxy?url=${encodeURIComponent(it.skin_url)}${tokQs}`;
+      drawMcSkinPreview(document.getElementById("skbr_" + idx), proxyUrl, it.variant || "classic");
+    });
+    setStatus(`Found ${skinBrowseResults.length} online skin(s) on page ${skinBrowsePage}.`);
+  } catch (e) { setStatus("Skin browse error: " + e.message); }
+}
+
+async function useOnlineSkin(idx, applyNow) {
+  const it = skinBrowseResults[idx];
+  if (!it) return;
+  try {
+    const endpoint = applyNow ? "/api/skins/upload-url" : "/api/skins/add-url";
+    const res = await api(endpoint, {
+      url: it.skin_url,
+      name: it.name,
+      variant: it.variant || document.getElementById("skinVariantSelect").value || "classic",
+      save: true,
+    });
+    setStatus(res.message || (applyNow ? `Applying ${it.name}...` : `Saved ${it.name} to library.`));
+    if (applyNow && !consoleOpen) toggleConsole();
+    loadSkins();
+  } catch (e) { setStatus("Online skin error: " + e.message); }
+}
+
+function resetActiveSkin() {
+  openConfirmModal("Reset Skin", "Reset your Minecraft account skin to Mojang's default?", async () => {
+    const res = await api("/api/skins/reset", {});
+    setStatus(res.message || "Resetting skin...");
+    setTimeout(loadSkins, 1500);
+  });
+}
 
 initSplitters();
 updateIconsBtn();
@@ -17343,6 +19460,9 @@ def run_webui(
                 return True
             if self.headers.get("X-MCL-Token", "") == state.auth_token:
                 return True
+            qtok = (urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("token") or [""])[0]
+            if qtok == state.auth_token:
+                return True
             self._send_json({"error": "Unauthorized"}, status=401)
             return False
 
@@ -17390,6 +19510,35 @@ def run_webui(
                     self._send_json({
                         "rows": _build_diagnostics_list(state.meta_dir, state.mods_cache_dir),
                     })
+                elif path == "/api/skins":
+                    active = fetch_active_mc_skin(state.meta_dir, allow_interactive=False)
+                    self._send_json({
+                        "active": active,
+                        "library": load_skin_library(state.meta_dir),
+                    })
+                elif path == "/api/skins/proxy":
+                    target_url = (qs.get("url") or [""])[0]
+                    raw_png = fetch_skin_preview_png_bytes(target_url, meta_dir=state.meta_dir)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(raw_png)))
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.end_headers()
+                    self.wfile.write(raw_png)
+                elif path.startswith("/api/skins/file/") and path.endswith(".png"):
+                    sid = sanitize_filename(path[len("/api/skins/file/"):-4], fallback="")
+                    png_p = _skins_dir(state.meta_dir) / f"{sid}.png"
+                    if not sid or not png_p.is_file():
+                        self._send_json({"error": "Skin file not found"}, status=404)
+                        return
+                    raw_png = png_p.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(raw_png)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(raw_png)
+
                 else:
                     self._send_json({"error": "Not found"}, status=404)
             except Exception as exc:
@@ -17680,6 +19829,93 @@ def run_webui(
                     if target in ("installers", "all") and (state.meta_dir / "installers").is_dir():
                         shutil.rmtree(state.meta_dir / "installers", ignore_errors=True)
                     self._send_json({"ok": True, "message": f"Cleared {target} cache."})
+                elif path == "/api/skins/add-file":
+                    import base64
+                    png_bytes = base64.b64decode(str(data.get("data_b64") or ""))
+                    entry = add_skin_bytes_to_library(
+                        state.meta_dir,
+                        png_bytes,
+                        str(data.get("name") or Path(str(data.get("filename") or "skin.png")).stem),
+                        variant=str(data.get("variant") or "classic"),
+                    )
+                    self._send_json({"ok": True, "entry": entry, "message": f"Saved '{entry['name']}' to library."})
+
+                elif path == "/api/skins/upload-file":
+                    import base64
+                    png_bytes = base64.b64decode(str(data.get("data_b64") or ""))
+                    validate_skin_png_bytes(png_bytes)
+                    var = normalize_skin_variant(data.get("variant"))
+                    fname = str(data.get("filename") or "skin.png")
+                    nm = str(data.get("name") or Path(fname).stem)
+                    if data.get("save", True):
+                        add_skin_bytes_to_library(state.meta_dir, png_bytes, nm, variant=var)
+                    if not state.runner.start(
+                        f"Upload Skin ({nm})",
+                        lambda: upload_skin_bytes_to_mojang(state.meta_dir, png_bytes, variant=var, filename=fname),
+                    ):
+                        raise RuntimeError(f"Busy with '{state.runner.current_task}'.")
+                    self._send_json({"ok": True, "message": f"Uploading '{nm}' ({var}) to Mojang..."})
+
+                elif path == "/api/skins/add-url":
+                    entry = add_skin_from_url(
+                        state.meta_dir,
+                        str(data.get("url") or ""),
+                        name=str(data.get("name") or ""),
+                        variant=str(data.get("variant") or "classic"),
+                    )
+                    self._send_json({"ok": True, "entry": entry, "message": f"Saved '{entry['name']}' from URL."})
+
+                elif path == "/api/skins/upload-url":
+                    url = str(data.get("url") or "")
+                    var = normalize_skin_variant(data.get("variant"))
+                    nm = str(data.get("name") or "")
+                    save_lib = bool(data.get("save", True))
+                    if not state.runner.start(
+                        "Upload Skin URL",
+                        lambda: apply_skin_from_url(state.meta_dir, url, variant=var, save_to_library=save_lib, name=nm),
+                    ):
+                        raise RuntimeError(f"Busy with '{state.runner.current_task}'.")
+                    self._send_json({"ok": True, "message": f"Applying skin from URL ({var})..."})
+
+                elif path == "/api/skins/add-player":
+                    entry = add_skin_from_player(state.meta_dir, str(data.get("username") or ""))
+                    self._send_json({"ok": True, "entry": entry, "message": f"Imported skin for '{entry['name']}'."})
+
+                elif path == "/api/skins/apply":
+                    sid = str(data.get("id") or "")
+                    entry = find_library_skin(state.meta_dir, sid)
+                    if not entry:
+                        raise RuntimeError("Skin not found in library.")
+                    if not state.runner.start(
+                        f"Apply Skin ({entry['name']})",
+                        lambda: apply_library_skin(state.meta_dir, sid),
+                    ):
+                        raise RuntimeError(f"Busy with '{state.runner.current_task}'.")
+                    self._send_json({"ok": True, "message": f"Applying '{entry['name']}' to Mojang..."})
+
+                elif path == "/api/skins/toggle-variant":
+                    entry = toggle_library_skin_variant(state.meta_dir, str(data.get("id") or ""))
+                    self._send_json({"ok": True, "entry": entry})
+
+                elif path == "/api/skins/delete":
+                    delete_skin_from_library(state.meta_dir, str(data.get("id") or ""))
+                    self._send_json({"ok": True})
+
+                elif path == "/api/skins/browse":
+                    items, warns, next_cur = search_online_skins(
+                        query=str(data.get("query") or ""),
+                        source=str(data.get("source") or "all"),
+                        page=int(data.get("page") or 1),
+                        limit=int(data.get("limit") or 24),
+                        after=data.get("after") or None,
+                    )
+                    self._send_json({"results": items, "warnings": warns, "next_cursor": next_cur})
+
+                elif path == "/api/skins/reset":
+                    if not state.runner.start("Reset Skin", lambda: reset_mc_skin(state.meta_dir)):
+                        raise RuntimeError(f"Busy with '{state.runner.current_task}'.")
+                    self._send_json({"ok": True, "message": "Resetting Minecraft skin to default..."})
+
 
                 else:
                     self._send_json({"error": "Not found"}, status=404)
@@ -17723,6 +19959,7 @@ def run_webui(
         print("\n[WEBUI] Shutting down WebUI server...")
         return 0
     finally:
+        state.runner.shutdown_server_on_exit()
         server.server_close()
 
 
@@ -17743,6 +19980,8 @@ SUBCOMMANDS = {
     "profile",
     "versions",
     "cache",
+    "skin",
+    "skins",
     "doctor",
     "wizard",
     "shell",
@@ -17987,6 +20226,48 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     c_sub.add_parser("info", help="Show cache directories and sizes.")
     c_clr = c_sub.add_parser("clear", help="Clear cached files.")
     c_clr.add_argument("target", choices=("mods", "installers", "all"), default="mods", nargs="?")
+
+    # skin (picker / library / file & URL upload)
+    sp_skin = sub.add_parser("skin", aliases=["skins"], help="Manage local skin library & upload skins to Mojang.")
+    sk_sub = sp_skin.add_subparsers(dest="skin_cmd", required=True)
+    sk_list = sk_sub.add_parser("list", help="List skins saved in your local library.")
+    sk_list.add_argument("--json", action="store_true", dest="as_json")
+    sk_cur = sk_sub.add_parser("current", help="Show your currently active Mojang skin.")
+    sk_cur.add_argument("--json", action="store_true", dest="as_json")
+    sk_af = sk_sub.add_parser("add-file", help="Add a local PNG skin to your library.")
+    sk_af.add_argument("path", type=str)
+    sk_af.add_argument("--name", type=str, default=None)
+    sk_af.add_argument("--variant", choices=SKIN_VARIANTS, default="classic")
+    sk_au = sk_sub.add_parser("add-url", help="Download a PNG skin from URL into your library.")
+    sk_au.add_argument("url", type=str)
+    sk_au.add_argument("--name", type=str, default=None)
+    sk_au.add_argument("--variant", choices=SKIN_VARIANTS, default="classic")
+    sk_ap = sk_sub.add_parser("add-player", help="Import any Minecraft player's current skin into your library.")
+    sk_ap.add_argument("username", type=str)
+    sk_ap.add_argument("--name", type=str, default=None)
+    sk_uf = sk_sub.add_parser("upload-file", help="Upload & apply a local PNG skin to your Minecraft account.")
+    sk_uf.add_argument("path", type=str)
+    sk_uf.add_argument("--variant", choices=SKIN_VARIANTS, default="classic")
+    sk_uf.add_argument("--save", action="store_true", help="Also save to local skin library.")
+    sk_uf.add_argument("--name", type=str, default=None)
+    sk_uu = sk_sub.add_parser("upload-url", help="Apply a skin from a public PNG URL to your Minecraft account.")
+    sk_uu.add_argument("url", type=str)
+    sk_uu.add_argument("--variant", choices=SKIN_VARIANTS, default="classic")
+    sk_uu.add_argument("--save", action="store_true", help="Also save to local skin library.")
+    sk_uu.add_argument("--name", type=str, default=None)
+    sk_apply = sk_sub.add_parser("apply", help="Apply a saved library skin by ID or name.")
+    sk_apply.add_argument("query", type=str)
+    sk_del = sk_sub.add_parser("delete", help="Delete a saved skin from your local library.")
+    sk_del.add_argument("query", type=str)
+    sk_sub.add_parser("reset", help="Reset your Minecraft account skin to Mojang's default.")
+    sk_br = sk_sub.add_parser("browse", help="Search & browse online skins (MineSkin, Skindex, MinecraftSkins.net, SkinMC, Player).")
+    sk_br.add_argument("query", nargs="*", help="Optional search keywords (leave blank for popular skins).")
+    sk_br.add_argument("-s", "--source", choices=SKIN_BROWSER_SOURCES, default="all")
+    sk_br.add_argument("--page", type=int, default=1)
+    sk_br.add_argument("--limit", type=int, default=20)
+    sk_br.add_argument("--pick", type=int, default=None, help="1-based index of a result to save to library.")
+    sk_br.add_argument("--apply", action="store_true", help="With --pick, also upload & apply to your Minecraft account.")
+    sk_br.add_argument("--json", action="store_true", dest="as_json")
 
     # doctor, wizard, shell, tui, gui
     sub.add_parser("doctor", help="Check Java, Git, tunnels, caches, and local launchers.")
@@ -18274,6 +20555,80 @@ def _dispatch_subcommand(argv: list[str]) -> int:
 
     if cmd == "wizard":
         return run_interactive_wizard(meta_dir, mods_cache_dir, cf_api_key=args.cf_api_key)
+
+    if cmd in ("skin", "skins"):
+        scmd = args.skin_cmd
+        if scmd == "list":
+            items = load_skin_library(meta_dir)
+            if args.as_json:
+                print(json.dumps(items, indent=2))
+                return 0
+            if not items:
+                print("No skins in your local library yet. Use `skin add-file`, `skin add-url`, or `skin add-player`.")
+                return 0
+            print(f"\nSkin Library ({len(items)} saved in {_skins_dir(meta_dir)}):")
+            for s in items:
+                print(f"  - [{s['id']}] {s['name']:<22} ({s['variant']}, {s.get('width', 64)}x{s.get('height', 64)})  added {s.get('added_at', '')}")
+            return 0
+        if scmd == "current":
+            info = fetch_active_mc_skin(meta_dir, allow_interactive=True)
+            if args.as_json:
+                print(json.dumps(info, indent=2))
+                return 0
+            print(f"  Username : {info['username']}")
+            print(f"  Model    : {info['variant']}")
+            print(f"  Skin URL : {info['url'] or '(default)'}")
+            if info.get("active_cape"):
+                print(f"  Cape     : {info['active_cape']}")
+            return 0
+        if scmd == "add-file":
+            add_skin_from_file(meta_dir, args.path, name=args.name, variant=args.variant)
+            return 0
+        if scmd == "add-url":
+            add_skin_from_url(meta_dir, args.url, name=args.name, variant=args.variant)
+            return 0
+        if scmd == "add-player":
+            add_skin_from_player(meta_dir, args.username, name=args.name)
+            return 0
+        if scmd == "upload-file":
+            apply_skin_from_file(meta_dir, args.path, variant=args.variant, save_to_library=args.save, name=args.name)
+            return 0
+        if scmd == "upload-url":
+            apply_skin_from_url(meta_dir, args.url, variant=args.variant, save_to_library=args.save, name=args.name)
+            return 0
+        if scmd == "apply":
+            apply_library_skin(meta_dir, args.query)
+            return 0
+        if scmd == "delete":
+            delete_skin_from_library(meta_dir, args.query)
+            return 0
+        if scmd == "reset":
+            reset_mc_skin(meta_dir)
+            return 0
+        if scmd == "browse":
+            q_str = " ".join(args.query).strip()
+            items, warns, _cur = search_online_skins(query=q_str, source=args.source, page=args.page, limit=args.limit)
+            if args.as_json:
+                print(json.dumps({"results": items, "warnings": warns}, indent=2))
+                return 0
+            for w in warns:
+                print(f"[WARN] {w}")
+            if not items:
+                print("No online skins found. Try another --source or broader keywords.")
+                return 0
+            print(f"\nOnline Skins ({args.source}, page {args.page}):")
+            for idx, it in enumerate(items, 1):
+                print(f"  {idx:>2}. [{it['source']:<10}] {it['name']:<28} ({it['variant']})  {it['skin_url']}")
+            if args.pick is not None:
+                if not (1 <= args.pick <= len(items)):
+                    raise RuntimeError(f"--pick must be between 1 and {len(items)}.")
+                chosen = items[args.pick - 1]
+                if args.apply:
+                    apply_skin_from_url(meta_dir, chosen["skin_url"], variant=chosen.get("variant", "classic"), save_to_library=True, name=chosen["name"])
+                else:
+                    add_skin_from_url(meta_dir, chosen["skin_url"], name=chosen["name"], variant=chosen.get("variant", "classic"))
+            return 0
+        return 0
 
     if cmd == "doctor":
         return run_doctor(meta_dir, mods_cache_dir)
