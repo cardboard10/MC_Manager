@@ -11,11 +11,16 @@ Cross-Platform Custom Minecraft Launcher
             Interactive / Direct Installation from Search Results
   - Step 5: Dedicated CLI with Subcommands, Saved Client/Server Profiles, Auth/Version/Cache
             Management, Environment Diagnostics (`doctor`), and Interactive CLI Shell (`shell`)
+  - Step 6: Interactive Full-Screen TUI (`tui`) using `blessed` if installed, with an automatic
+            zero-dependency pure-stdlib cross-platform ANSI fallback
 
-Uses ONLY the Python standard library (Python 3.8+).
+Uses ONLY the Python standard library (Python 3.8+); optionally uses `blessed` for the TUI if installed.
 Works from Bash (Linux/macOS), Batch/CMD (Windows), and PowerShell.
 
 Examples:
+    # Launch the full-screen TUI (Step 6)
+    python fabric.py tui
+
     # Interactive step-by-step wizard (no arguments)
     python fabric.py
 
@@ -63,9 +68,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -160,7 +167,7 @@ MIN_MEMORY = "512M"
 MAX_MEMORY = "2G"
 DEFAULT_JAVA_MAJOR = 21
 
-LAUNCHER_VERSION = "2.3.0"
+LAUNCHER_VERSION = "2.4.0"
 # PaperMC Fill v3 requires a descriptive User-Agent with contact/project URL
 USER_AGENT = f"CustomMinecraftLauncher/{LAUNCHER_VERSION} (+https://github.com/custom-mc-launcher)"
 HTTP_TIMEOUT = 30
@@ -7261,13 +7268,137 @@ def format_compact_count(num: int | float | None) -> str:
 
 
 def _truncate_text(text: str, width: int) -> str:
-    """Collapses whitespace and truncates text cleanly with '...' if longer than width."""
+    """Collapses whitespace and truncates text cleanly to display width with '...'."""
     cleaned = " ".join(str(text or "").split())
-    if len(cleaned) <= width:
-        return cleaned
+    return _fit_display(cleaned, width, pad=False)
+
+
+def _char_display_width(ch: str) -> int:
+    """Returns terminal column width of a single Unicode character (0, 1, or 2)."""
+    if not ch or ch in ("\r", "\n"):
+        return 0
+    if unicodedata.combining(ch):
+        return 0
+    cat = unicodedata.category(ch)
+    if cat in ("Cc", "Cf", "Mn", "Me"):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def _display_width(text: str) -> int:
+    """Calculates visual terminal column width accounting for wide CJK/emoji chars."""
+    return sum(_char_display_width(ch) for ch in str(text or ""))
+
+
+def _fit_display(text: str, width: int, pad: bool = False) -> str:
+    """
+    Fits text to at most `width` terminal columns while preserving internal spaces,
+    stripping control chars, and accurately handling double-width characters (e.g. CJK).
+    """
+    if width <= 0:
+        return ""
+    raw = str(text or "").replace("\r", "").replace("\n", " ").replace("\t", "    ")
+    s = "".join(ch for ch in raw if unicodedata.category(ch) != "Cc")
+    cur_w = _display_width(s)
+    if cur_w <= width:
+        if pad:
+            return s + (" " * (width - cur_w))
+        return s
+
     if width <= 3:
-        return cleaned[:width]
-    return cleaned[: width - 3].rstrip() + "..."
+        out: list[str] = []
+        used = 0
+        for ch in s:
+            cw = _char_display_width(ch)
+            if used + cw > width:
+                break
+            out.append(ch)
+            used += cw
+        res = "".join(out)
+        return res + (" " * max(0, width - used)) if pad else res
+
+    limit = width - 3
+    out = []
+    used = 0
+    for ch in s:
+        cw = _char_display_width(ch)
+        if used + cw > limit:
+            break
+        out.append(ch)
+        used += cw
+    res = "".join(out).rstrip() + "..."
+    if pad:
+        rem = width - _display_width(res)
+        if rem > 0:
+            res += " " * rem
+    return res
+
+
+def _pad_cell(
+    text: str,
+    width: int,
+    align: str = "left",
+    collapse_ws: bool = True,
+) -> str:
+    """Formats a table cell to exact display column width with left or right alignment."""
+    raw = " ".join(str(text or "").split()) if collapse_ws else str(text or "")
+    fitted = _fit_display(raw, width, pad=False)
+    rem = max(0, width - _display_width(fitted))
+    if align == "right":
+        return (" " * rem) + fitted
+    return fitted + (" " * rem)
+
+
+def _markdown_to_lines(md_text: str, width: int) -> list[str]:
+    """Converts Markdown/HTML project descriptions or changelogs into wrapped plain lines."""
+    width = max(20, int(width))
+    if not md_text or not str(md_text).strip():
+        return ["(No description or changelog provided.)"]
+
+    text = str(md_text).replace("\r\n", "\n").replace("\r", "\n")
+    # Convert line breaks & strip inline HTML tags (badges, images, wrappers)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"</(p|div|li|h[1-6]|tr)>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    # Strip markdown images ![alt](url) and simplify links [label](url) -> label
+    text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", "", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    # Remove bold/italic/code markers lightly
+    text = re.sub(r"(\*\*|__|`)", "", text)
+
+    lines: list[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            if lines and lines[-1] != "":
+                lines.append("")
+            continue
+        if stripped.startswith("#"):
+            heading = stripped.lstrip("#").strip()
+            if heading:
+                if lines and lines[-1] != "":
+                    lines.append("")
+                lines.append(f"=== {heading} ===")
+            continue
+        bullet_prefix = ""
+        body_part = stripped
+        if stripped.startswith(("- ", "* ", "+ ")):
+            bullet_prefix = "  - "
+            body_part = stripped[2:].strip()
+        wrapped = textwrap.wrap(
+            body_part,
+            width=max(12, width - len(bullet_prefix)),
+            replace_whitespace=True,
+        )
+        if not wrapped:
+            continue
+        for idx, wline in enumerate(wrapped):
+            prefix = bullet_prefix if idx == 0 else (" " * len(bullet_prefix))
+            lines.append(prefix + wline)
+
+    return lines or ["(No description or changelog provided.)"]
 
 
 def resolve_search_sources(
@@ -7329,6 +7460,51 @@ def resolve_search_sources(
     return resolved
 
 
+_MODRINTH_ORG_CACHE: dict[str, str] = {}
+
+
+def _resolve_modrinth_org_name(
+    project_id: str | None = None,
+    org_id: str | None = None,
+) -> str:
+    """
+    Resolves the Modrinth organization display name (matching what the Modrinth App
+    displays as the project maker) with in-memory caching.
+    """
+    cache_key = org_id or (f"proj:{project_id}" if project_id else "")
+    if cache_key and cache_key in _MODRINTH_ORG_CACHE:
+        return _MODRINTH_ORG_CACHE[cache_key]
+
+    name = ""
+    if org_id:
+        try:
+            org_data = get_json(
+                f"https://api.modrinth.com/v3/organization/{urllib.parse.quote(org_id, safe='')}",
+                quiet=True,
+            )
+            if isinstance(org_data, dict) and org_data.get("name"):
+                name = str(org_data["name"]).strip()
+        except Exception:
+            pass
+
+    if not name and project_id:
+        try:
+            qs = urllib.parse.urlencode({
+                "facets": json.dumps([[f"project_id:{project_id}"]]),
+                "limit": 1,
+            })
+            sdata = get_json(f"{MODRINTH_API_BASE}/search?{qs}", quiet=True)
+            hits = sdata.get("hits") or []
+            if hits and hits[0].get("organization"):
+                name = str(hits[0]["organization"]).strip()
+        except Exception:
+            pass
+
+    if cache_key and name:
+        _MODRINTH_ORG_CACHE[cache_key] = name
+    return name
+
+
 def _search_modrinth(
     query: str,
     content_type: str = "auto",
@@ -7378,20 +7554,28 @@ def _search_modrinth(
                 "categories:folia",
             ])
     else:
-        # content_type == "auto": apply loader filter if specific
-        if loader and loader not in ("vanilla", "custom"):
-            if loader == "arclight":
-                facets.append([
-                    "categories:fabric",
-                    "categories:neoforge",
-                    "categories:forge",
-                    "categories:paper",
-                    "categories:spigot",
-                ])
-            elif loader == "quilt":
-                facets.append(["categories:quilt", "categories:fabric"])
-            else:
-                facets.append([f"categories:{loader}"])
+        # content_type == "auto": scope to mods/plugins when a specific loader is active
+        # so modpacks are not mixed into mod search results (user can still pick type=modpack)
+        if is_server and loader in PLUGIN_ONLY_LOADERS:
+            facets.append(["project_type:mod"])
+            facets.append([f"categories:{loader}"])
+        elif loader == "arclight":
+            facets.append(["project_type:mod"])
+            facets.append([
+                "categories:fabric",
+                "categories:neoforge",
+                "categories:forge",
+                "categories:paper",
+                "categories:spigot",
+            ])
+        elif loader == "quilt":
+            facets.append(["project_type:mod"])
+            facets.append(["categories:quilt", "categories:fabric"])
+        elif loader in MOD_LOADERS_SET:
+            facets.append(["project_type:mod"])
+            facets.append([f"categories:{loader}"])
+        elif loader and loader not in ("vanilla", "custom"):
+            facets.append([f"categories:{loader}"])
 
     if mc_version:
         facets.append([f"versions:{mc_version}"])
@@ -7481,13 +7665,25 @@ def _search_modrinth(
             "combo": "datapack" if "datapack" in raw_cats else "resourcepack",
         }.get(norm_type, "mod")
 
+        # Match Modrinth App maker display: prefer owning Organization name over individual author
+        org_name = str(hit.get("organization") or "").strip()
+        org_id = hit.get("organization_id")
+        if org_name and org_id:
+            _MODRINTH_ORG_CACHE[str(org_id)] = org_name
+        elif not org_name and org_id:
+            org_name = _resolve_modrinth_org_name(project_id=pid, org_id=str(org_id))
+        lead_author = str(hit.get("author") or "").strip() or "unknown"
+        maker_name = org_name or lead_author
+
         results.append({
             "source": "modrinth",
             "id": pid,
             "slug": slug,
             "install_spec": f"modrinth:{slug}",
             "title": hit.get("title") or slug,
-            "author": hit.get("author") or "unknown",
+            "author": maker_name,
+            "organization": org_name,
+            "lead_author": lead_author,
             "description": hit.get("description") or "",
             "content_type": norm_type,
             "downloads": int(hit.get("downloads") or 0),
@@ -8002,8 +8198,13 @@ def search_content(
     for item in combined:
         if min_downloads and int(item.get("downloads") or 0) < int(min_downloads):
             continue
-        if author_q and author_q not in str(item.get("author") or "").lower():
-            continue
+        if author_q:
+            author_haystack = " ".join(
+                str(item.get(k) or "").lower()
+                for k in ("author", "organization", "lead_author")
+            )
+            if author_q not in author_haystack:
+                continue
         if lic_q:
             item_lic = str(item.get("license") or "").lower()
             if item_lic and lic_q not in item_lic:
@@ -8093,8 +8294,8 @@ def print_search_results(
         )
         print(
             f"  {idx:>2}. {item['source']:<10} {item['content_type']:<12} "
-            f"{_truncate_text(item['title'], 28):<28} "
-            f"{_truncate_text(item['author'], 14):<14} "
+            f"{_pad_cell(item['title'], 28)} "
+            f"{_pad_cell(item['author'], 14)} "
             f"{dl_label:>7}  {item['updated_str']:<10}"
         )
         desc = _truncate_text(item.get("description") or "", 88)
@@ -8159,31 +8360,91 @@ def inspect_content_info(
     if source == "modrinth":
         proj = get_json(f"{MODRINTH_API_BASE}/project/{urllib.parse.quote(ident, safe='')}", quiet=True)
         vers = get_json(f"{MODRINTH_API_BASE}/project/{proj['id']}/version", quiet=True)
+
+        creators: list[str] = []
+        org_name = ""
+        if proj.get("organization"):
+            org_name = _resolve_modrinth_org_name(
+                project_id=proj.get("id"),
+                org_id=str(proj["organization"]),
+            )
+            if org_name:
+                creators.append(f"{org_name} (Organization)")
+
+        lead_member = ""
+        try:
+            members = get_json(
+                f"{MODRINTH_API_BASE}/project/{proj['id']}/members", quiet=True
+            )
+            if isinstance(members, list):
+                members.sort(key=lambda m: int(m.get("ordering") or 0))
+                for m in members[:8]:
+                    uname = (m.get("user") or {}).get("username") or "?"
+                    if not lead_member and uname != "?":
+                        lead_member = uname
+                    role = m.get("role") or ""
+                    creators.append(f"{uname} ({role})" if role else uname)
+        except Exception:
+            pass
+
+        links: dict[str, str] = {}
+        for k, lbl in (
+            ("source_url", "Source"),
+            ("issues_url", "Issues"),
+            ("wiki_url", "Wiki"),
+            ("discord_url", "Discord"),
+        ):
+            if proj.get(k):
+                links[lbl] = str(proj[k])
+        for don in (proj.get("donation_urls") or [])[:2]:
+            if don.get("url"):
+                links[str(don.get("platform") or "Donate")] = str(don["url"])
+
+        lic_obj = proj.get("license") or {}
+        lic_str = lic_obj.get("name") or lic_obj.get("id") or ""
+        if lic_str == "LicenseRef-All-Rights-Reserved":
+            lic_str = "All Rights Reserved"
+
+        all_game_vers = list(proj.get("game_versions") or [])
         info.update({
             "title": proj.get("title"),
             "slug": proj.get("slug"),
             "id": proj.get("id"),
+            "author": org_name or lead_member or "unknown",
+            "organization": org_name,
             "project_type": proj.get("project_type"),
             "description": proj.get("description"),
+            "body": proj.get("body") or "",
             "downloads": proj.get("downloads"),
             "follows": proj.get("followers"),
             "client_side": proj.get("client_side"),
             "server_side": proj.get("server_side"),
             "loaders": proj.get("loaders") or [],
-            "game_versions": (proj.get("game_versions") or [])[-12:],
+            "game_versions": all_game_vers[-16:],
+            "all_game_versions": all_game_vers,
             "categories": proj.get("categories") or [],
-            "license": (proj.get("license") or {}).get("id") or "",
+            "creators": creators,
+            "links": links,
+            "license": lic_str,
+            "published": format_timestamp_date(parse_iso_timestamp(proj.get("published"))),
+            "updated": format_timestamp_date(parse_iso_timestamp(proj.get("updated"))),
             "source_url": proj.get("source_url") or "",
             "url": f"https://modrinth.com/{proj.get('project_type', 'mod')}/{proj.get('slug', ident)}",
             "install_spec": f"modrinth:{proj.get('slug') or proj.get('id')}",
             "recent_versions": [
                 {
+                    "id": v.get("id"),
                     "version": v.get("version_number"),
+                    "name": v.get("name") or v.get("version_number"),
+                    "version_type": v.get("version_type") or "release",
+                    "downloads": int(v.get("downloads") or 0),
                     "loaders": v.get("loaders") or [],
-                    "mc": (v.get("game_versions") or [])[:5],
+                    "mc": list(v.get("game_versions") or []),
                     "date": format_timestamp_date(parse_iso_timestamp(v.get("date_published"))),
+                    "changelog": v.get("changelog") or "",
+                    "install_spec": f"modrinth:{proj.get('slug') or proj.get('id')}@{v.get('id')}",
                 }
-                for v in (vers or [])[:5]
+                for v in (vers or [])[:30]
             ],
         })
     elif source == "hangar":
@@ -8193,18 +8454,56 @@ def inspect_content_info(
         owner = ns.get("owner") or ""
         pslug = ns.get("slug") or slug
         stats = proj.get("stats") or {}
+        vers_list: list[dict] = []
+        try:
+            vresp = get_json(
+                f"{HANGAR_API_BASE}/projects/{urllib.parse.quote(pslug, safe='')}/versions?limit=20",
+                quiet=True,
+            )
+            for v in (vresp.get("result") or []):
+                vname = v.get("name") or "?"
+                pdeps = v.get("platformDependencies") or {}
+                v_loaders = [k.lower() for k in pdeps.keys()]
+                v_mc: list[str] = []
+                for mcs in pdeps.values():
+                    if isinstance(mcs, list):
+                        for m in mcs:
+                            if str(m) not in v_mc:
+                                v_mc.append(str(m))
+                vers_list.append({
+                    "id": vname,
+                    "version": vname,
+                    "name": vname,
+                    "version_type": str((v.get("channel") or {}).get("name") or "release").lower(),
+                    "downloads": int((v.get("stats") or {}).get("totalDownloads") or 0),
+                    "loaders": v_loaders,
+                    "mc": v_mc,
+                    "date": format_timestamp_date(parse_iso_timestamp(v.get("createdAt"))),
+                    "changelog": v.get("description") or "",
+                    "install_spec": f"hangar:{owner}/{pslug}@{vname}",
+                })
+        except Exception:
+            pass
         info.update({
             "title": proj.get("name"),
             "slug": pslug,
             "id": f"{owner}/{pslug}",
             "project_type": "plugin",
             "description": proj.get("description"),
+            "body": proj.get("description") or "",
             "downloads": stats.get("downloads"),
             "follows": stats.get("stars"),
-            "loaders": list((proj.get("supportedPlatforms") or {}).keys()),
+            "client_side": "unsupported",
+            "server_side": "required",
+            "loaders": [k.lower() for k in (proj.get("supportedPlatforms") or {}).keys()],
             "categories": [proj.get("category")] if proj.get("category") else [],
+            "creators": [owner] if owner else [],
+            "published": format_timestamp_date(parse_iso_timestamp(proj.get("createdAt"))),
+            "updated": format_timestamp_date(parse_iso_timestamp(proj.get("lastUpdated"))),
+            "license": str(((proj.get("settings") or {}).get("license") or {}).get("type") or ""),
             "url": f"https://hangar.papermc.io/{owner}/{pslug}",
             "install_spec": f"hangar:{owner}/{pslug}",
+            "recent_versions": vers_list,
         })
     elif source == "spiget":
         if not ident.isdigit():
@@ -8265,72 +8564,99 @@ def inspect_content_info(
             })
     elif source == "github":
         repo = get_json(f"{GITHUB_API_BASE}/repos/{ident}", quiet=True)
-        rels = get_json(f"{GITHUB_API_BASE}/repos/{ident}/releases?per_page=5", quiet=True)
+        rels = get_json(f"{GITHUB_API_BASE}/repos/{ident}/releases?per_page=15", quiet=True)
         info.update({
             "title": repo.get("full_name"),
             "id": repo.get("full_name"),
             "project_type": "github",
             "description": repo.get("description"),
+            "body": repo.get("description") or "",
             "downloads": repo.get("stargazers_count"),
             "follows": repo.get("stargazers_count"),
             "categories": repo.get("topics") or [],
+            "creators": [(repo.get("owner") or {}).get("login")] if (repo.get("owner") or {}).get("login") else [],
             "license": (repo.get("license") or {}).get("spdx_id") or "",
-            "url": repo.get("html_url"),
-            "install_spec": f"github:{repo.get('full_name')}",
+            "published": format_timestamp_date(parse_iso_timestamp(repo.get("created_at"))),
+            "updated": format_timestamp_date(parse_iso_timestamp(repo.get("pushed_at") or repo.get("updated_at"))),
+            "url": repo.get("html_url") or f"https://github.com/{ident}",
+            "install_spec": f"github:{ident}",
             "recent_versions": [
                 {
+                    "id": r.get("tag_name"),
                     "version": r.get("tag_name"),
+                    "name": r.get("name") or r.get("tag_name"),
+                    "version_type": "prerelease" if r.get("prerelease") else "release",
+                    "downloads": sum(int(a.get("download_count") or 0) for a in (r.get("assets") or [])),
                     "loaders": [],
-                    "mc": [a.get("name") for a in (r.get("assets") or [])[:3]],
+                    "mc": [],
                     "date": format_timestamp_date(parse_iso_timestamp(r.get("published_at"))),
+                    "changelog": r.get("body") or "",
+                    "install_spec": f"github:{ident}@{r.get('tag_name')}",
                 }
-                for r in (rels if isinstance(rels, list) else [])[:5]
+                for r in (rels if isinstance(rels, list) else [])[:15]
             ],
         })
     else:
-        raise RuntimeError(f"--info is supported for modrinth, curseforge, hangar, spiget, and github (got '{source}').")
+        raise RuntimeError(f"Detailed --info inspection is not supported for source '{source}'.")
 
     return info
 
 
 def print_content_info(info: dict) -> None:
-    """Prints a formatted details panel for a project returned by inspect_content_info()."""
+    """Prints a formatted summary card for an inspected project."""
     print()
-    print("=" * 76)
-    print(f" {info.get('title', 'Unknown')}  [{info.get('source', '?')} / {info.get('project_type', '?')}]")
-    print("=" * 76)
+    print("=" * 78)
+    print(f" {info.get('title', 'Unknown')}  [{info.get('source', '?')}:{info.get('id', '?')}]")
+    print("=" * 78)
     if info.get("description"):
         print(f"  Summary      : {info['description']}")
     print(f"  Install Spec : {info.get('install_spec', '-')}")
-    if info.get("url"):
-        print(f"  URL          : {info['url']}")
+    print(f"  Type         : {info.get('project_type', '-')}")
+    if info.get("creators"):
+        print(f"  Creators     : {', '.join(info['creators'][:6])}")
+    elif info.get("author"):
+        print(f"  Author       : {info['author']}")
     if info.get("downloads") is not None:
-        lbl = "Stars" if info.get("source") == "github" else "Downloads"
-        print(f"  {lbl:<12} : {int(info['downloads']):,}")
+        metric = "Stars" if info.get("source") == "github" else "Downloads"
+        print(f"  {metric:<12} : {format_compact_count(info['downloads'])}")
     if info.get("follows") is not None and info.get("source") != "github":
-        print(f"  Follows/★    : {int(info['follows']):,}")
-    if info.get("client_side") or info.get("server_side"):
-        print(f"  Sides        : client={info.get('client_side', '?')} | server={info.get('server_side', '?')}")
+        print(f"  Follows/Likes: {format_compact_count(info['follows'])}")
     if info.get("loaders"):
-        print(f"  Loaders      : {', '.join(str(x) for x in info['loaders'])}")
+        print(f"  Loaders      : {', '.join(info['loaders'])}")
     if info.get("game_versions"):
-        print(f"  MC Versions  : {', '.join(str(x) for x in info['game_versions'])}")
+        print(f"  MC Versions  : {', '.join(info['game_versions'][-10:])}")
     if info.get("categories"):
-        print(f"  Categories   : {', '.join(str(x) for x in info['categories'])}")
+        print(f"  Categories   : {', '.join(str(c) for c in info['categories'][:10])}")
+    if info.get("client_side") or info.get("server_side"):
+        print(
+            f"  Environment  : client={info.get('client_side', '?')}, "
+            f"server={info.get('server_side', '?')}"
+        )
     if info.get("license"):
         print(f"  License      : {info['license']}")
-    if info.get("recent_versions"):
-        print("  Recent Releases:")
-        for rv in info["recent_versions"]:
-            extra = ", ".join(str(x) for x in (rv.get("loaders") or rv.get("mc") or [])[:4])
-            print(f"    - {rv.get('version', '?')} ({rv.get('date', '-')})" + (f" [{extra}]" if extra else ""))
-    print("=" * 76)
+    if info.get("updated"):
+        print(f"  Updated      : {info['updated']}")
+    if info.get("url"):
+        print(f"  URL          : {info['url']}")
+
+    recent = info.get("recent_versions") or []
+    if recent:
+        print()
+        print("  Recent Versions:")
+        for v in recent[:8]:
+            v_ld = ",".join(v.get("loaders") or []) or "-"
+            v_mc = ",".join((v.get("mc") or [])[-3:]) or "-"
+            print(
+                f"    - {str(v.get('version') or '?'):<24} [{v.get('version_type', 'release')}] "
+                f"loaders={v_ld}  mc={v_mc}  ({v.get('date', '-')})"
+            )
+    print("=" * 78)
 
 
-def interactive_search_browser(
-    initial_query: str,
+def run_interactive_search(
+    query: str,
     instance_dir: Path,
-    sources_spec: str | list[str] | None = "auto",
+    sources_spec: str = "auto",
     content_type: str = "auto",
     mc_version: str | None = None,
     loader: str | None = None,
@@ -8351,30 +8677,25 @@ def interactive_search_browser(
     force_reinstall: bool = False,
     mods_cache_dir: Path | None = None,
     cf_api_key: str | None = None,
-) -> list[Path]:
-    """
-    Interactive terminal search browser: view results, paginate, re-sort, adjust filters,
-    inspect individual entries, and install one or more items directly by index.
-    """
-    query = initial_query
-    cur_sources = sources_spec
-    cur_type = normalize_content_type(content_type)
-    cur_mc = mc_version
-    cur_loader = loader
-    cur_cats = list(categories or [])
+) -> int:
+    """Interactive terminal search browser with paging, re-sorting, inspection, and install."""
+    cur_query = query
+    cur_page = max(1, page)
     cur_sort = sort_by
     cur_order = sort_order
-    cur_page = max(1, int(page))
-    installed_all: list[Path] = []
+    cur_type = content_type
+    cur_sources = sources_spec
+    cur_mc = mc_version
+    cur_loader = loader
 
     while True:
         results, warnings = search_content(
-            query=query,
+            query=cur_query,
             sources_spec=cur_sources,
             content_type=cur_type,
             mc_version=cur_mc,
             loader=cur_loader,
-            categories=cur_cats,
+            categories=categories,
             author=author,
             min_downloads=min_downloads,
             side_filter=side_filter,
@@ -8388,72 +8709,75 @@ def interactive_search_browser(
             is_server=is_server,
             cf_api_key=cf_api_key,
         )
-        print_search_results(results, query, cur_page, cur_sort, cur_order, warnings)
-        print(
-            "  Commands: <1,3,5 or 1-3> install | i <#> info | n next | p prev | "
-            "s <sort> | q <query> | f filters | Enter/0 quit"
-        )
+        print_search_results(results, cur_query, cur_page, cur_sort, cur_order, warnings)
+
+        if not sys.stdin.isatty():
+            return 0
+
+        print("  Commands: <# or 1,3-5> install | i <#> info | n/p next/prev page | "
+              "s <sort> | q <query> | f filters | Enter quit")
         try:
-            raw_cmd = input("  search> ").strip()
-        except EOFError:
-            break
+            raw = input("  search> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
 
-        if not raw_cmd or raw_cmd.lower() in ("0", "quit", "exit", "done"):
-            break
+        if not raw or raw.lower() in ("quit", "exit"):
+            return 0
 
-        parts = raw_cmd.split(None, 1)
-        head = parts[0].lower()
-        rest = parts[1].strip() if len(parts) > 1 else ""
+        parts = raw.split(None, 1)
+        cmd = parts[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
 
-        if head in ("n", "next"):
+        if cmd == "n":
             cur_page += 1
-            continue
-        if head in ("p", "prev", "back"):
+        elif cmd == "p":
             cur_page = max(1, cur_page - 1)
-            continue
-        if head in ("q", "query", "search"):
-            query = rest if rest else (prompt_value("New search query (blank = browse)", "") or "")
+        elif cmd == "q":
+            cur_query = arg
             cur_page = 1
-            continue
-        if head in ("s", "sort"):
-            new_sort = (rest or prompt_value(f"Sort ({'/'.join(SEARCH_SORT_OPTIONS)})", cur_sort) or cur_sort).lower()
-            if new_sort in SEARCH_SORT_OPTIONS:
-                cur_sort = new_sort
+        elif cmd == "s":
+            if arg.lower() in SEARCH_SORT_OPTIONS:
+                cur_sort = arg.lower()
                 cur_page = 1
             else:
-                print(f"  Invalid sort '{new_sort}'. Choose from: {', '.join(SEARCH_SORT_OPTIONS)}")
-            continue
-        if head in ("f", "filter", "filters"):
-            new_type = prompt_value(f"Content type ({'/'.join(CONTENT_TYPES)})", cur_type) or cur_type
-            try:
-                cur_type = normalize_content_type(new_type)
-            except RuntimeError as exc:
-                print(f"  {exc}")
-            cur_sources = prompt_value(
-                f"Sources ({'/'.join(SEARCH_SOURCES)}, comma-separated)",
-                cur_sources if isinstance(cur_sources, str) else ",".join(cur_sources or ["auto"]),
-            ) or "auto"
-            mc_in = prompt_value("MC version (type 'any' to clear)", cur_mc or "any")
-            cur_mc = None if (not mc_in or mc_in.lower() == "any") else mc_in
-            ld_in = prompt_value("Loader (type 'any' to clear)", cur_loader or "any")
-            cur_loader = None if (not ld_in or ld_in.lower() == "any") else ld_in.lower()
-            cat_in = prompt_value("Categories (comma-separated, 'any' to clear)", ",".join(cur_cats) or "any")
-            cur_cats = [] if (not cat_in or cat_in.lower() == "any") else [c.strip() for c in cat_in.split(",") if c.strip()]
+                print(f"  Sort options: {', '.join(SEARCH_SORT_OPTIONS)}")
+        elif cmd == "f":
+            cur_type = prompt_value("Content type", cur_type) or cur_type
+            cur_sources = prompt_value("Sources (auto/all/modrinth,curseforge,hangar,spiget,github)", cur_sources) or cur_sources
+            cur_mc = prompt_value("Minecraft version (or 'none')", cur_mc or "none")
+            if cur_mc and cur_mc.lower() == "none":
+                cur_mc = None
+            cur_loader = prompt_value("Loader (or 'none')", cur_loader or "none")
+            if cur_loader and cur_loader.lower() == "none":
+                cur_loader = None
             cur_page = 1
-            continue
-        if head in ("i", "info"):
-            if not rest.isdigit() or not (1 <= int(rest) <= len(results)):
-                print(f"  Provide a result number between 1 and {len(results)}.")
+        elif cmd == "i":
+            if not arg.isdigit() or not (1 <= int(arg) <= len(results)):
+                print(f"  Usage: i <1..{len(results)}>")
                 continue
-            target = results[int(rest) - 1]
+            item = results[int(arg) - 1]
             try:
-                details = inspect_content_info(target["install_spec"], cf_api_key=cf_api_key)
-                print_content_info(details)
-                if prompt_yes_no(f"Install '{target['title']}' now?", default=False):
-                    paths = install_content_spec(
-                        raw_spec=target["install_spec"],
+                info = inspect_content_info(item["install_spec"], cf_api_key=cf_api_key)
+                print_content_info(info)
+            except Exception as exc:
+                print(f"  [ERROR] Could not inspect {item['install_spec']}: {exc}")
+        else:
+            if not results:
+                print("  No results to install.")
+                continue
+            try:
+                picks = parse_pick_selection(raw, len(results))
+            except ValueError as exc:
+                print(f"  [ERROR] {exc}")
+                continue
+            for idx in picks:
+                item = results[idx - 1]
+                try:
+                    install_content_spec(
+                        raw_spec=item["install_spec"],
                         instance_dir=instance_dir,
-                        content_type=cur_type if cur_type != "auto" else target["content_type"],
+                        content_type=item.get("content_type") or cur_type,
                         mc_version=cur_mc,
                         loader=cur_loader,
                         is_server=is_server,
@@ -8463,652 +8787,90 @@ def interactive_search_browser(
                         mods_cache_dir=mods_cache_dir,
                         cf_api_key=cf_api_key,
                     )
-                    installed_all.extend(paths)
-            except Exception as exc:
-                print(f"  [ERROR] {exc}")
-            continue
-
-        # Otherwise treat input as numeric install selection (e.g., "1", "1,3", "1-3")
-        if not results:
-            print("  No results to install.")
-            continue
-        try:
-            indices = parse_pick_selection(raw_cmd, len(results))
-        except ValueError as exc:
-            print(f"  {exc}")
-            continue
-
-        for idx in indices:
-            target = results[idx - 1]
-            try:
-                paths = install_content_spec(
-                    raw_spec=target["install_spec"],
-                    instance_dir=instance_dir,
-                    content_type=cur_type if cur_type != "auto" else target["content_type"],
-                    mc_version=cur_mc,
-                    loader=cur_loader,
-                    is_server=is_server,
-                    world=world,
-                    resolve_deps=resolve_deps,
-                    force_reinstall=force_reinstall,
-                    mods_cache_dir=mods_cache_dir,
-                    cf_api_key=cf_api_key,
-                )
-                installed_all.extend(paths)
-            except Exception as exc:
-                print(f"  [ERROR] Failed to install '{target['title']}': {exc}")
-
-        if not prompt_yes_no("Continue searching?", default=False):
-            break
-
-    return installed_all
+                except Exception as exc:
+                    print(f"  [ERROR] Failed to install {item['title']}: {exc}")
 
 
 # ============================================================
-# INTERACTIVE PROMPT MODE (WHEN RUN WITH NO ARGUMENTS)
+# INTERACTIVE PROMPT HELPERS (USED BY WIZARD, EULA & CLI)
 # ============================================================
 
-def prompt_value(label: str, default: str | None = None, required: bool = False) -> str | None:
-    """Prompts the user for a single option, accepting Enter for the default."""
-    suffix = f" [{default}]" if default else " [none]"
-    while True:
-        try:
-            raw = input(f"  {label}{suffix}: ").strip()
-        except EOFError:
-            raw = ""
-        if raw:
-            return raw
-        if default is not None:
-            return default
-        if not required:
-            return None
-        print("  (This value is required.)")
+def prompt_value(label: str, default: str | None = None) -> str | None:
+    """Prompts for a string value in the terminal, returning default on empty Enter."""
+    shown = default if (default is not None and default != "") else "none"
+    try:
+        raw = input(f"  {label} [{shown}]: ").strip()
+    except EOFError:
+        return default
+    if not raw:
+        return default
+    return strip_quotes(raw)
 
 
 def prompt_yes_no(label: str, default: bool = False) -> bool:
-    """Prompts for a yes/no boolean option."""
+    """Prompts for a yes/no confirmation with a clear [Y/n] or [y/N] indicator."""
     hint = "Y/n" if default else "y/N"
     try:
         raw = input(f"  {label} [{hint}]: ").strip().lower()
     except EOFError:
-        raw = ""
+        return default
     if not raw:
         return default
     return raw in ("y", "yes", "1", "true")
 
 
-def prompt_args_interactively() -> argparse.Namespace:
-    """Walks the user through client launch, server launch, content install, or search."""
-    print()
-    print("=" * 60)
-    print(" Interactive Minecraft Launcher Setup (Enter = default)")
-    print("=" * 60)
-
+def prompt_choice(label: str, choices: tuple[str, ...], default: str) -> str:
+    """Prompts until the user enters one of choices (or Enter for default)."""
+    opts = "/".join(choices)
     while True:
-        mode = (
-            prompt_value("Action (client / server / install / search)", "client") or "client"
-        ).lower()
-        if mode in ("client", "server", "install", "search"):
-            break
-        print("  Invalid choice. Enter 'client', 'server', 'install', or 'search'.")
+        val = (prompt_value(f"{label} ({opts})", default) or default).lower()
+        if val in choices:
+            return val
+        print(f"  Invalid choice '{val}'. Choose one of: {', '.join(choices)}.")
 
-    if mode == "search":
-        target_side = (prompt_value("Target type (client / server)", "client") or "client").lower()
-        is_server = target_side == "server"
-        default_dir = str(DEFAULT_SERVER_DIR if is_server else DEFAULT_MC_DIR)
-        target_dir = prompt_value(
-            "Server directory" if is_server else "Profile/instance directory",
-            default_dir,
-        )
-        query = prompt_value("Search query (Enter = browse popular)", "") or ""
-        ctype_choices = "/".join(CONTENT_TYPES)
-        while True:
-            ctype = (prompt_value(f"Content type ({ctype_choices})", "auto") or "auto").lower()
-            try:
-                ctype = normalize_content_type(ctype)
-                break
-            except RuntimeError as exc:
-                print(f"  {exc}")
 
-        search_src = (
-            prompt_value(f"Sources ({'/'.join(SEARCH_SOURCES)}, comma-separated)", "auto")
-            or "auto"
-        ).lower()
-        mc_version = prompt_value("Minecraft version filter (Enter = any)", DEFAULT_MC_VERSION)
-        default_ld = DEFAULT_SERVER_LOADER if is_server else DEFAULT_CLIENT_LOADER
-        loader = prompt_value("Loader filter (Enter = any)", default_ld)
-        sort_by = (
-            prompt_value(f"Sort by ({'/'.join(SEARCH_SORT_OPTIONS)})", "relevance")
-            or "relevance"
-        ).lower()
-        world = None
-        if ctype in ("datapack", "combo", "auto"):
-            world = prompt_value("World name/path for datapacks (Enter = auto)", None)
+# ============================================================
+# CLI COLOR STYLING & SAVED PROFILES STORE (STEP 5)
+# ============================================================
 
-        return argparse.Namespace(
-            server=is_server,
-            mode="server" if is_server else "client",
-            gamedir=None if is_server else target_dir,
-            meta=str(DEFAULT_MC_DIR),
-            profile=None if is_server else target_dir,
-            server_dir=target_dir if is_server else None,
-            mods_cache=str(DEFAULT_MODS_CACHE_DIR),
-            modpack=None,
-            mrpack=None,
-            cf_api_key=DEFAULT_CF_API_KEY,
-            _cached_pack_archive=None,
-            _cached_pack_is_temp=False,
-            loader=loader,
-            mc_version=mc_version,
-            loader_version=None,
-            fabric_loader=None,
-            arclight_loader=None,
-            custom_path=None,
-            custom_main_class=None,
-            java_path=None,
-            min_mem=MIN_MEMORY,
-            max_mem=MAX_MEMORY,
-            extra_jvm_args=None,
-            extra_game_args=None,
-            extra_server_args=None,
-            client_id=DEFAULT_MS_CLIENT_ID,
-            reauth=False,
-            offline=None,
-            accept_eula=False,
-            server_port=None,
-            gui=False,
-            port_forward=False,
-            keep_port_forward=False,
-            tunnel=None,
-            tunnel_target=None,
-            tunnel_cmd=None,
-            install=[],
-            content_type=ctype,
-            install_source="auto",
-            world=world,
-            no_deps=False,
-            force_reinstall=False,
-            launch=False,
-            list_installed=False,
-            uninstall=None,
-            search=query,
-            search_source=search_src,
-            sort=sort_by if sort_by in SEARCH_SORT_OPTIONS else "relevance",
-            sort_order="desc",
-            limit=15,
-            page=1,
-            category=[],
-            author=None,
-            min_downloads=0,
-            side_filter="any",
-            open_source=False,
-            license_filter=None,
-            include_premium=False,
-            pick=None,
-            info=None,
-            no_prompt=False,
-            json_output=False,
-            debug=False,
-        )
+_COLOR_ENABLED = False
 
-    if mode == "install":
-        target_side = (prompt_value("Target type (client / server)", "client") or "client").lower()
-        is_server = target_side == "server"
-        default_dir = str(DEFAULT_SERVER_DIR if is_server else DEFAULT_MC_DIR)
-        target_dir = prompt_value(
-            "Server directory" if is_server else "Profile/instance directory",
-            default_dir,
-        )
-        ctype_choices = "/".join(CONTENT_TYPES)
-        while True:
-            ctype = (prompt_value(f"Content type ({ctype_choices})", "auto") or "auto").lower()
-            try:
-                ctype = normalize_content_type(ctype)
-                break
-            except RuntimeError as exc:
-                print(f"  {exc}")
 
-        src_choices = "/".join(INSTALL_SOURCES)
-        install_source = (
-            prompt_value(f"Default source ({src_choices})", "auto") or "auto"
-        ).lower()
-
-        mc_version = prompt_value("Minecraft version (--mc-version, Enter = any)", DEFAULT_MC_VERSION)
-        default_ld = DEFAULT_SERVER_LOADER if is_server else DEFAULT_CLIENT_LOADER
-        loader = prompt_value("Loader (--loader, Enter = default)", default_ld)
-        world = None
-        if ctype in ("datapack", "combo", "auto"):
-            world = prompt_value(
-                "World name/path for datapacks (--world, Enter = auto)",
-                None,
-            )
-
-        specs: list[str] = []
-        print("  Enter item(s) to install (e.g. modrinth:sodium, hangar:ViaVersion, spiget:9089,")
-        print("  curseforge:jei, github:Owner/Repo, URL, or local file). Blank line to finish:")
-        while True:
-            item = prompt_value(f"Item #{len(specs) + 1}", None, required=(len(specs) == 0))
-            if not item:
-                break
-            specs.append(item)
-
-        resolve_deps = prompt_yes_no("Automatically install required dependencies?", default=True)
-        return argparse.Namespace(
-            server=is_server,
-            mode="server" if is_server else "client",
-            gamedir=None if is_server else target_dir,
-            meta=str(DEFAULT_MC_DIR),
-            profile=None if is_server else target_dir,
-            server_dir=target_dir if is_server else None,
-            mods_cache=str(DEFAULT_MODS_CACHE_DIR),
-            modpack=None,
-            mrpack=None,
-            cf_api_key=DEFAULT_CF_API_KEY,
-            _cached_pack_archive=None,
-            _cached_pack_is_temp=False,
-            loader=loader,
-            mc_version=mc_version,
-            loader_version=None,
-            fabric_loader=None,
-            arclight_loader=None,
-            custom_path=None,
-            custom_main_class=None,
-            java_path=None,
-            min_mem=MIN_MEMORY,
-            max_mem=MAX_MEMORY,
-            extra_jvm_args=None,
-            extra_game_args=None,
-            extra_server_args=None,
-            client_id=DEFAULT_MS_CLIENT_ID,
-            reauth=False,
-            offline=None,
-            accept_eula=False,
-            server_port=None,
-            gui=False,
-            port_forward=False,
-            keep_port_forward=False,
-            tunnel=None,
-            tunnel_target=None,
-            tunnel_cmd=None,
-            install=specs,
-            content_type=ctype,
-            install_source=install_source,
-            world=world,
-            no_deps=not resolve_deps,
-            force_reinstall=False,
-            launch=False,
-            list_installed=False,
-            uninstall=None,
-            search=None,
-            search_source="auto",
-            sort="relevance",
-            sort_order="desc",
-            limit=15,
-            page=1,
-            category=[],
-            author=None,
-            min_downloads=0,
-            side_filter="any",
-            open_source=False,
-            license_filter=None,
-            include_premium=False,
-            pick=None,
-            info=None,
-            no_prompt=False,
-            json_output=False,
-            debug=False,
-        )
-
-    is_server = mode == "server"
-
-    if is_server:
-        server_dir = prompt_value("Server directory (--server-dir)", str(DEFAULT_SERVER_DIR))
-        meta = prompt_value("Shared meta directory (--meta)", str(DEFAULT_MC_DIR))
-        gamedir = None
-        profile = server_dir
-    else:
-        gamedir = prompt_value("Game directory (--gamedir)", str(DEFAULT_MC_DIR))
-        meta = prompt_value("Shared meta directory (--meta)", gamedir)
-        profile = prompt_value("Profile/instance directory (--profile)", gamedir)
-        server_dir = None
-
-    # Prompt for modpack (.mrpack, CurseForge .zip, Prism/MultiMC .zip, ATLauncher .zip, Technic .zip)
-    # and immediately inspect it to extract Minecraft version, loader, and loader version.
-    modpack: str | None = None
-    pack_info: dict | None = None
-    cached_pack_archive: Path | None = None
-    cached_pack_is_temp = False
-
-    while True:
-        modpack = prompt_value(
-            "Modpack path or URL (.mrpack / CurseForge / Prism / ATLauncher / Technic) (--modpack)",
-            None,
-        )
-        if not modpack:
-            break
+def init_cli_color(no_color: bool = False) -> bool:
+    """Enables ANSI terminal colors when stdout is a TTY (including Windows VT100)."""
+    global _COLOR_ENABLED
+    if no_color or os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+        _COLOR_ENABLED = False
+        return False
+    if get_os_name() == "windows":
         try:
-            print("[MODPACK] Inspecting modpack metadata...")
-            pack_info, cached_pack_archive, cached_pack_is_temp = inspect_modpack_source(modpack)
-            loader_label = pack_info.get("loader") or "unknown"
-            if pack_info.get("loader_version"):
-                loader_label += f" {pack_info['loader_version']}"
-            print(
-                f"  -> Detected {pack_info['format_label']}: {pack_info['name']} "
-                f"{pack_info.get('version_id', '')}".strip()
-            )
-            print(
-                f"  -> Extracted Minecraft: {pack_info.get('mc_version') or 'unknown'} | "
-                f"Loader: {loader_label}"
-            )
-            break
-        except Exception as exc:
-            print(f"  [ERROR] {exc}")
-            print("  Please re-enter a valid modpack path/URL or press Enter to skip.")
-            modpack = None
-            pack_info = None
-
-    cf_api_key = DEFAULT_CF_API_KEY
-    if pack_info and pack_info.get("format") == "curseforge" and not cf_api_key:
-        cf_api_key = prompt_value(
-            "CurseForge API key (--cf-api-key, Enter = use public CDN fallback)",
-            None,
-        )
-
-    valid_loaders = SERVER_LOADERS if is_server else CLIENT_LOADERS
-    default_fallback_loader = DEFAULT_SERVER_LOADER if is_server else DEFAULT_CLIENT_LOADER
-
-    use_extracted = False
-    if (
-        pack_info
-        and pack_info.get("loader") in valid_loaders
-        and pack_info.get("mc_version")
-    ):
-        summary = f"{pack_info['loader']}"
-        if pack_info.get("loader_version"):
-            summary += f" {pack_info['loader_version']}"
-        summary += f" for Minecraft {pack_info['mc_version']}"
-        use_extracted = prompt_yes_no(
-            f"Use extracted loader & version ({summary})?",
-            default=True,
-        )
-
-    custom_path = None
-    custom_main_class = None
-    arclight_loader = None
-
-    if use_extracted and pack_info:
-        loader = pack_info["loader"]
-        mc_version = pack_info["mc_version"]
-        loader_version = pack_info.get("loader_version")
-    else:
-        default_loader = (
-            pack_info["loader"]
-            if (pack_info and pack_info.get("loader") in valid_loaders)
-            else default_fallback_loader
-        )
-        loader_choices = "/".join(valid_loaders)
-        role_label = "Server loader" if is_server else "Client loader"
-        while True:
-            loader = (
-                prompt_value(f"{role_label} ({loader_choices})", default_loader)
-                or default_loader
-            ).lower()
-            if loader in valid_loaders:
-                break
-            print(f"  Invalid loader '{loader}'. Choose from: {', '.join(valid_loaders)}")
-
-        if loader == "custom":
-            custom_prompt = (
-                "Custom server .jar, args .txt, startup script, or directory (--custom-path)"
-                if is_server
-                else "Custom profile .json, version folder, or .jar path (--custom-path)"
-            )
-            custom_path = prompt_value(custom_prompt, None, required=True)
-            if not is_server:
-                custom_main_class = prompt_value(
-                    "Override Main-Class (--custom-main-class, optional)",
-                    None,
-                )
-
-        if is_server and loader == "arclight":
-            arclight_loader = prompt_value(
-                "Arclight mod loader flavor (fabric/neoforge/forge, Enter = auto)",
-                None,
-            )
-            if arclight_loader:
-                arclight_loader = arclight_loader.lower()
-
-        extracted_mc = pack_info.get("mc_version") if pack_info else None
-        mc_default = extracted_mc if extracted_mc else (None if loader == "custom" else DEFAULT_MC_VERSION)
-        mc_prompt = (
-            "Minecraft version (--mc-version, Enter = auto/skip)"
-            if mc_default is None
-            else "Minecraft version (--mc-version, or 'latest')"
-        )
-        mc_version = prompt_value(mc_prompt, mc_default)
-
-        loader_version = None
-        if loader not in ("vanilla", "custom", "spigot"):
-            extracted_lv = (
-                pack_info.get("loader_version")
-                if (pack_info and pack_info.get("loader") == loader)
-                else None
-            )
-            lv_prompt = (
-                f"{loader.capitalize()} version/build (--loader-version)"
-                if extracted_lv
-                else f"{loader.capitalize()} version/build (--loader-version, Enter = auto/latest)"
-            )
-            loader_version = prompt_value(lv_prompt, extracted_lv)
-
-    min_mem = prompt_value("Minimum JVM memory (--min-mem)", MIN_MEMORY) or MIN_MEMORY
-    max_mem = prompt_value("Maximum JVM memory (--max-mem)", MAX_MEMORY) or MAX_MEMORY
-    java_path = prompt_value("Custom Java binary path (--java-path, Enter = auto)", None)
-
-    # Server-only vs Client-only prompts
-    offline = None
-    reauth = False
-    accept_eula = False
-    server_port: int | None = None
-    show_gui = False
-    port_forward = False
-    keep_port_forward = False
-    tunnel: str | None = None
-    tunnel_target: str | None = None
-    tunnel_cmd: str | None = None
-
-    if is_server:
-        port_raw = prompt_value(
-            "Server port (--server-port, Enter = keep server.properties / 25565)",
-            None,
-        )
-        if port_raw:
-            try:
-                server_port = int(port_raw)
-            except ValueError:
-                print(f"  Invalid port '{port_raw}', using default.")
-                server_port = None
-
-        accept_eula = prompt_yes_no(
-            "Accept Minecraft Server EULA (https://aka.ms/MinecraftEULA)?",
-            default=False,
-        )
-        port_forward = prompt_yes_no(
-            "Enable automatic router port forwarding (UPnP/NAT-PMP) (--port-forward)?",
-            default=False,
-        )
-        if prompt_yes_no("Enable port tunneling (--tunnel)?", default=False):
-            t_choices = "/".join(TUNNEL_PROVIDERS)
-            while True:
-                t_val = (prompt_value(f"Tunnel provider ({t_choices})", "bore") or "bore").lower()
-                if t_val in TUNNEL_PROVIDERS:
-                    tunnel = t_val
-                    break
-                print(f"  Invalid provider '{t_val}'. Choose from: {', '.join(TUNNEL_PROVIDERS)}")
-            if tunnel == "ssh":
-                tunnel_target = prompt_value(
-                    "SSH tunnel target (e.g. user@vps.example.com or serveo.net)",
-                    None,
-                    required=True,
-                )
-            elif tunnel == "bore":
-                tunnel_target = prompt_value("Bore server host (--tunnel-target)", "bore.pub")
-            elif tunnel == "custom":
-                tunnel_cmd = prompt_value(
-                    "Custom tunnel command (use {port} placeholder)",
-                    None,
-                    required=True,
-                )
-    else:
-        offline = prompt_value("Offline username (--offline, Enter = Microsoft login)", None)
-        reauth = False if offline else prompt_yes_no("Force fresh Microsoft sign-in (--reauth)?", False)
-
-    return argparse.Namespace(
-        server=is_server,
-        mode=mode,
-        gamedir=gamedir,
-        meta=meta,
-        profile=profile,
-        server_dir=server_dir,
-        mods_cache=str(DEFAULT_MODS_CACHE_DIR),
-        modpack=modpack,
-        mrpack=None,
-        cf_api_key=cf_api_key,
-        _cached_pack_archive=cached_pack_archive,
-        _cached_pack_is_temp=cached_pack_is_temp,
-        loader=loader,
-        mc_version=mc_version,
-        loader_version=loader_version,
-        fabric_loader=None,
-        arclight_loader=arclight_loader,
-        custom_path=custom_path,
-        custom_main_class=custom_main_class,
-        java_path=java_path,
-        min_mem=min_mem,
-        max_mem=max_mem,
-        extra_jvm_args=None,
-        extra_game_args=None,
-        extra_server_args=None,
-        client_id=DEFAULT_MS_CLIENT_ID,
-        reauth=reauth,
-        offline=offline,
-        accept_eula=accept_eula,
-        server_port=server_port,
-        gui=show_gui,
-        port_forward=port_forward,
-        keep_port_forward=keep_port_forward,
-        tunnel=tunnel,
-        tunnel_target=tunnel_target,
-        tunnel_cmd=tunnel_cmd,
-        install=[],
-        content_type="auto",
-        install_source="auto",
-        world=None,
-        no_deps=False,
-        force_reinstall=False,
-        launch=True,
-        list_installed=False,
-        uninstall=None,
-        search=None,
-        search_source="auto",
-        sort="relevance",
-        sort_order="desc",
-        limit=15,
-        page=1,
-        category=[],
-        author=None,
-        min_downloads=0,
-        side_filter="any",
-        open_source=False,
-        license_filter=None,
-        include_premium=False,
-        pick=None,
-        info=None,
-        no_prompt=False,
-        json_output=False,
-        debug=False,
-    )
+            import ctypes
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+            mode = ctypes.c_uint32()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+        except Exception:
+            pass
+    _COLOR_ENABLED = True
+    return True
 
 
-# ============================================================
-# DEDICATED CLI ENGINE (STEP 5)
-# ANSI Styling, Saved Profiles Registry, Subcommands & Shell REPL
-# ============================================================
-
-CLI_COLOR_ENABLED = True
-
-
-def _enable_windows_ansi() -> bool:
-    """Enables VT100 ANSI escape processing on Windows 10/11 consoles using ctypes."""
-    if get_os_name() != "windows":
-        return True
-    try:
-        import ctypes
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
-        mode = ctypes.c_uint32()
-        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-            # ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
-            return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
-    except Exception:
-        pass
-    return False
-
-
-def configure_cli_colors(disable_color: bool = False) -> None:
-    """Configures terminal ANSI styling based on TTY, NO_COLOR, and --no-color."""
-    global CLI_COLOR_ENABLED
-    if disable_color or os.environ.get("NO_COLOR") or not sys.stdout.isatty():
-        CLI_COLOR_ENABLED = False
-        return
-    CLI_COLOR_ENABLED = _enable_windows_ansi()
-
-
-def cli_style(text: str, code: str) -> str:
-    """Wraps text in an ANSI color/style sequence if CLI colors are enabled."""
-    if not CLI_COLOR_ENABLED:
+def style_text(text: str, code: str) -> str:
+    """Wraps text in an ANSI SGR escape code if CLI colors are enabled."""
+    if not _COLOR_ENABLED:
         return text
     return f"\033[{code}m{text}\033[0m"
 
 
-def format_bytes(num_bytes: int) -> str:
-    """Formats byte sizes cleanly (e.g., 1536 -> '1.5 KB')."""
-    size = float(max(0, int(num_bytes)))
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if size < 1024.0 or unit == "TB":
-            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
-        size /= 1024.0
-    return f"{int(num_bytes)} B"
-
-
-def _dir_stats(directory: Path) -> tuple[int, int]:
-    """Returns (file_count, total_bytes) recursively for directory (0, 0 if missing)."""
-    if not directory.is_dir():
-        return 0, 0
-    count = 0
-    total = 0
-    for root, _, files in os.walk(directory):
-        for fname in files:
-            try:
-                total += (Path(root) / fname).stat().st_size
-                count += 1
-            except OSError:
-                continue
-    return count, total
-
-
-# ------------------------------------------------------------
-# Saved Client / Server Profiles Registry (<meta_dir>/launcher_profiles_cli.json)
-# ------------------------------------------------------------
-
-def _profiles_registry_path(meta_dir: Path) -> Path:
-    """Uses a dedicated registry file so we never collide with Mojang's launcher_profiles.json."""
+def _profiles_store_path(meta_dir: Path) -> Path:
+    """Uses a dedicated JSON file so Mojang's launcher_profiles.json is never touched."""
     return meta_dir / "launcher_profiles_cli.json"
 
 
 def load_saved_profiles(meta_dir: Path) -> dict[str, dict]:
-    """Loads saved named client/server profiles from `<meta_dir>/launcher_profiles_cli.json`."""
-    path = _profiles_registry_path(meta_dir)
+    """Loads named client/server instance profiles from `<meta_dir>/launcher_profiles_cli.json`."""
+    path = _profiles_store_path(meta_dir)
     if not path.is_file():
         return {}
     try:
@@ -9119,2290 +8881,2780 @@ def load_saved_profiles(meta_dir: Path) -> dict[str, dict]:
 
 
 def save_saved_profiles(meta_dir: Path, profiles: dict[str, dict]) -> None:
-    """Persists saved named client/server profiles."""
+    """Persists named client/server instance profiles atomically."""
     meta_dir.mkdir(parents=True, exist_ok=True)
-    _profiles_registry_path(meta_dir).write_text(
-        json.dumps(profiles, indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
+    path = _profiles_store_path(meta_dir)
+    tmp = path.with_suffix(".json.part")
+    tmp.write_text(json.dumps(profiles, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def get_saved_profile(meta_dir: Path, name: str) -> dict | None:
-    """Looks up a saved profile by exact name (or case-insensitive match)."""
+    """Looks up a saved profile by exact or case-insensitive name."""
     profiles = load_saved_profiles(meta_dir)
     if name in profiles:
         return profiles[name]
-    lower = name.strip().lower()
-    for k, val in profiles.items():
-        if k.lower() == lower:
-            return val
+    low = name.lower()
+    for k, v in profiles.items():
+        if k.lower() == low:
+            return v
     return None
 
 
-def _resolve_profile_context(
-    args: argparse.Namespace,
-    meta_dir: Path,
-    default_is_server: bool = False,
-) -> dict:
-    """
-    Resolves effective instance directory, mode (client/server), loader, MC version,
-    loader version, and memory settings by merging an optional saved profile/instance
-    with explicit CLI flags (CLI flags always take precedence).
-    """
-    inst_name = getattr(args, "instance", None) or getattr(args, "profile_name", None)
-    saved: dict | None = None
-    if inst_name:
-        saved = get_saved_profile(meta_dir, inst_name)
-        if saved is None:
-            # For `play`/`server`, if the user passed an existing directory path positionally, allow it
-            cand = resolve_path(inst_name)
-            if cand.is_dir():
-                saved = {"dir": str(cand), "mode": "server" if default_is_server else "client"}
-            else:
-                raise RuntimeError(
-                    f"Saved profile '{inst_name}' not found in {_profiles_registry_path(meta_dir)}.\n"
-                    f"Run `profile list` to view saved profiles or `profile create {inst_name}` to create one."
-                )
-
-    explicit_server = bool(getattr(args, "server", False))
-    if explicit_server:
-        is_server = True
-    elif saved and saved.get("mode"):
-        is_server = saved["mode"] == "server"
-    else:
-        is_server = default_is_server
-
-    loader = getattr(args, "loader", None) or (saved.get("loader") if saved else None)
-    if not is_server and loader in ("spigot", "paper", "arclight"):
-        is_server = True
-
-    mc_version = getattr(args, "mc_version", None) or (saved.get("mc_version") if saved else None)
-    loader_version = (
-        getattr(args, "loader_version", None)
-        or (saved.get("loader_version") if saved else None)
-    )
-
-    if is_server:
-        explicit_dir = getattr(args, "server_dir", None) or getattr(args, "profile", None)
-        if explicit_dir:
-            target_dir = resolve_path(explicit_dir)
-        elif saved and saved.get("dir"):
-            target_dir = resolve_path(saved["dir"])
-        else:
-            target_dir = DEFAULT_SERVER_DIR.resolve()
-    else:
-        explicit_dir = getattr(args, "profile", None) or getattr(args, "gamedir", None)
-        if explicit_dir:
-            target_dir = resolve_path(explicit_dir)
-        elif saved and saved.get("dir"):
-            target_dir = resolve_path(saved["dir"])
-        else:
-            target_dir = DEFAULT_MC_DIR.resolve()
-
-    return {
-        "saved": saved,
-        "is_server": is_server,
-        "target_dir": target_dir,
-        "loader": loader,
-        "mc_version": mc_version,
-        "loader_version": loader_version,
-        "arclight_loader": (
-            getattr(args, "arclight_loader", None)
-            or (saved.get("arclight_loader") if saved else None)
-        ),
-        "custom_path": (
-            getattr(args, "custom_path", None)
-            or (saved.get("custom_path") if saved else None)
-        ),
-        "custom_main_class": (
-            getattr(args, "custom_main_class", None)
-            or (saved.get("custom_main_class") if saved else None)
-        ),
-        "java_path": (
-            getattr(args, "java_path", None)
-            or (saved.get("java_path") if saved else None)
-        ),
-        "min_mem": getattr(args, "min_mem", None) or (saved.get("min_mem") if saved else None) or MIN_MEMORY,
-        "max_mem": getattr(args, "max_mem", None) or (saved.get("max_mem") if saved else None) or MAX_MEMORY,
-        "server_port": (
-            getattr(args, "server_port", None)
-            if getattr(args, "server_port", None) is not None
-            else (saved.get("server_port") if saved else None)
-        ),
-        "offline": getattr(args, "offline", None) or (saved.get("offline") if saved else None),
-        "extra_jvm_args": (
-            getattr(args, "extra_jvm_args", None)
-            or (saved.get("extra_jvm_args") if saved else None)
-        ),
-        "extra_game_args": (
-            getattr(args, "extra_game_args", None)
-            or (saved.get("extra_game_args") if saved else None)
-        ),
-        "extra_server_args": (
-            getattr(args, "extra_server_args", None)
-            or (saved.get("extra_server_args") if saved else None)
-        ),
-    }
+def _dir_size_and_count(root: Path) -> tuple[int, int]:
+    """Returns (total_bytes, file_count) for a directory tree safely."""
+    total = 0
+    count = 0
+    if not root.is_dir():
+        return 0, 0
+    for p in root.rglob("*"):
+        if p.is_file():
+            count += 1
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total, count
 
 
-# ------------------------------------------------------------
-# Subcommand Handlers
-# ------------------------------------------------------------
+def format_bytes(num: int) -> str:
+    """Formats a byte count into human-readable units."""
+    val = float(max(0, num))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{val:.1f} TB"
 
-def _cmd_play(args: argparse.Namespace, meta_dir: Path, mods_cache_dir: Path) -> int:
-    """Handler for `play` / `client` / `launch` / `run`."""
-    if getattr(args, "gamedir", None) and not getattr(args, "meta_explicit", False):
-        meta_dir = resolve_path(args.gamedir)
 
-    ctx = _resolve_profile_context(args, meta_dir, default_is_server=False)
-    profile_dir = ctx["target_dir"]
-    loader = ctx["loader"]
-    mc_version = ctx["mc_version"]
-    loader_version = ctx["loader_version"]
+# ============================================================
+# STEP 5 CLI SUBCOMMAND HANDLERS
+# ============================================================
 
-    modpack_source = getattr(args, "modpack", None)
-    if modpack_source:
-        pack_info = install_modpack(
-            modpack_source,
-            profile_dir,
-            cf_api_key=args.cf_api_key,
-            mods_cache_dir=mods_cache_dir,
-            side="client",
-        )
-        mc_version = mc_version or pack_info.get("mc_version")
-        loader = loader or pack_info.get("loader")
-        loader_version = loader_version or pack_info.get("loader_version")
+def _fetch_loader_versions(kind: str, mc_version: str | None = None, limit: int = 20) -> list[str]:
+    """Fetches recent available versions for mc, fabric, quilt, forge, neoforge, or paper."""
+    kind = kind.lower()
+    if kind in ("mc", "minecraft", "vanilla"):
+        manifest = get_json(MOJANG_MANIFEST_URL, quiet=True)
+        vers = [
+            f"{v['id']} ({v.get('type', '?')})"
+            for v in (manifest.get("versions") or [])
+            if v.get("type") == "release"
+        ]
+        return vers[:limit]
 
-    if not loader and ctx["custom_path"]:
-        loader = "custom"
-    loader = loader or DEFAULT_CLIENT_LOADER
+    if kind == "fabric":
+        mc = resolve_mc_version(mc_version)
+        entries = get_json(f"{FABRIC_META_URL}/{mc}", quiet=True)
+        return [
+            f"{e['loader']['version']}" + (" [stable]" if e["loader"].get("stable") else "")
+            for e in entries[:limit]
+            if e.get("loader")
+        ]
 
-    if loader not in CLIENT_LOADERS:
-        raise RuntimeError(
-            f"Loader '{loader}' is not a valid client loader. "
-            f"Choose one of: {', '.join(CLIENT_LOADERS)}."
-        )
+    if kind == "quilt":
+        mc = resolve_mc_version(mc_version)
+        entries = get_json(f"{QUILT_META_URL}/{mc}", quiet=True)
+        return [str(e["loader"]["version"]) for e in entries[:limit] if e.get("loader")]
 
-    if ctx["offline"]:
-        auth = {
-            "username": ctx["offline"],
-            "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{ctx['offline']}").hex,
-            "access_token": "0",
-            "user_type": "legacy",
-        }
-    else:
-        auth = authenticate(meta_dir, client_id=args.client_id, force_reauth=args.reauth)
+    if kind == "forge":
+        promos = (get_json(FORGE_PROMOS_URL, quiet=True).get("promos") or {})
+        if mc_version:
+            return [f"{k}: {v}" for k, v in promos.items() if k.startswith(f"{mc_version}-")]
+        items = sorted(promos.items(), reverse=True)
+        return [f"{k}: {v}" for k, v in items[:limit]]
 
-    extra_jvm = shlex.split(ctx["extra_jvm_args"]) if ctx["extra_jvm_args"] else []
-    extra_game = shlex.split(ctx["extra_game_args"]) if ctx["extra_game_args"] else []
+    if kind == "neoforge":
+        vers = list((get_json(NEOFORGE_VERSIONS_URL, quiet=True).get("versions") or []))
+        if mc_version:
+            parts = mc_version.split(".")
+            pref = f"{parts[1]}.{parts[2] if len(parts) > 2 else '0'}." if len(parts) >= 2 and parts[0] == "1" else f"{mc_version}."
+            vers = [v for v in vers if v.startswith(pref)]
+        vers.sort(key=version_sort_key, reverse=True)
+        return vers[:limit]
 
-    return build_and_launch_client(
-        meta_dir=meta_dir,
-        profile_dir=profile_dir,
-        loader=loader,
-        mc_version=mc_version,
-        loader_version=loader_version,
-        custom_path=ctx["custom_path"],
-        custom_main_class=ctx["custom_main_class"],
-        java_path=ctx["java_path"],
-        username=auth["username"],
-        player_uuid=auth["uuid"],
-        access_token=auth["access_token"],
-        user_type=auth.get("user_type", "msa"),
-        min_memory=ctx["min_mem"],
-        max_memory=ctx["max_mem"],
-        extra_jvm_args=extra_jvm,
-        extra_game_args=extra_game,
-        debug=args.debug,
+    if kind == "paper":
+        if mc_version:
+            try:
+                builds = get_json(f"{PAPER_FILL_V3_URL}/versions/{mc_version}/builds", quiet=True)
+                if isinstance(builds, list):
+                    builds.sort(key=lambda b: int(b.get("id", 0)), reverse=True)
+                    return [
+                        f"build {b['id']} ({b.get('channel', 'DEFAULT')})"
+                        for b in builds[:limit]
+                    ]
+            except Exception:
+                v2 = get_json(f"{PAPER_API_V2_URL}/versions/{mc_version}/builds", quiet=True)
+                blds = list(reversed(v2.get("builds") or []))
+                return [f"build {b['build']} ({b.get('channel', 'default')})" for b in blds[:limit]]
+        v2_proj = get_json(PAPER_API_V2_URL, quiet=True)
+        vers = list(reversed(v2_proj.get("versions") or []))
+        return vers[:limit]
+
+    raise RuntimeError(
+        f"Unsupported versions target '{kind}'. "
+        "Choose one of: mc, fabric, quilt, forge, neoforge, paper."
     )
 
 
-def _cmd_server(args: argparse.Namespace, meta_dir: Path, mods_cache_dir: Path) -> int:
-    """Handler for `server` / `srv` / `host`."""
-    ctx = _resolve_profile_context(args, meta_dir, default_is_server=True)
-    server_dir = ctx["target_dir"]
-    loader = ctx["loader"]
-    mc_version = ctx["mc_version"]
-    loader_version = ctx["loader_version"]
-
-    modpack_source = getattr(args, "modpack", None)
-    if modpack_source:
-        pack_info = install_modpack(
-            modpack_source,
-            server_dir,
-            cf_api_key=args.cf_api_key,
-            mods_cache_dir=mods_cache_dir,
-            side="server",
-        )
-        mc_version = mc_version or pack_info.get("mc_version")
-        loader = loader or pack_info.get("loader")
-        loader_version = loader_version or pack_info.get("loader_version")
-
-    if not loader and ctx["custom_path"]:
-        loader = "custom"
-    loader = loader or DEFAULT_SERVER_LOADER
-
-    if loader not in SERVER_LOADERS:
-        raise RuntimeError(
-            f"Loader '{loader}' is not a valid server loader. "
-            f"Choose one of: {', '.join(SERVER_LOADERS)}."
-        )
-
-    extra_jvm = shlex.split(ctx["extra_jvm_args"]) if ctx["extra_jvm_args"] else []
-    extra_server = shlex.split(ctx["extra_server_args"]) if ctx["extra_server_args"] else []
-
-    return build_and_launch_server(
-        meta_dir=meta_dir,
-        server_dir=server_dir,
-        loader=loader,
-        mc_version=mc_version,
-        loader_version=loader_version,
-        arclight_loader=ctx["arclight_loader"],
-        custom_path=ctx["custom_path"],
-        java_path=ctx["java_path"],
-        min_memory=ctx["min_mem"],
-        max_memory=ctx["max_mem"],
-        extra_jvm_args=extra_jvm,
-        extra_server_args=extra_server,
-        accept_eula=args.accept_eula,
-        server_port=ctx["server_port"],
-        show_gui=args.gui,
-        port_forward=args.port_forward,
-        keep_port_forward=args.keep_port_forward,
-        tunnel=args.tunnel,
-        tunnel_target=args.tunnel_target,
-        tunnel_cmd=args.tunnel_cmd,
-        debug=args.debug,
-    )
-
-
-def _cmd_install(args: argparse.Namespace, meta_dir: Path, mods_cache_dir: Path) -> int:
-    """Handler for `install` / `add` / `i`."""
-    ctx = _resolve_profile_context(args, meta_dir, default_is_server=bool(args.server))
-    is_server = ctx["is_server"]
-    target_dir = ctx["target_dir"]
-    resolved_mc = resolve_mc_version(ctx["mc_version"]) if ctx["mc_version"] else None
-    install_loader = ctx["loader"] or (
-        DEFAULT_SERVER_LOADER if is_server else DEFAULT_CLIENT_LOADER
-    )
-
+def run_doctor(meta_dir: Path, mods_cache_dir: Path) -> int:
+    """Prints a diagnostic summary of Python, OS, Java runtimes, Git, tunnels, and caches."""
     print()
-    print(cli_style("=" * 60, "36"))
-    print(cli_style(f" Installing {len(args.specs)} Content Item(s) -> {target_dir}", "1;36"))
-    print(cli_style("=" * 60, "36"))
+    print(style_text("=" * 64, "1;36"))
+    print(style_text(f" Minecraft Launcher Doctor (v{LAUNCHER_VERSION})", "1;36"))
+    print(style_text("=" * 64, "1;36"))
+    print(f"  Python         : {sys.version.split()[0]} ({sys.executable})")
+    print(f"  Platform       : {platform.system()} {platform.release()} ({get_os_name()}/{get_os_arch()})")
+    print(f"  Meta Dir       : {meta_dir} ({'exists' if meta_dir.is_dir() else 'will create'})")
+    print(f"  Mods Cache     : {mods_cache_dir} ({'exists' if mods_cache_dir.is_dir() else 'empty'})")
 
-    for spec in args.specs:
-        install_content_spec(
-            raw_spec=spec,
-            instance_dir=target_dir,
-            content_type=args.content_type,
-            default_source=args.install_source,
-            mc_version=resolved_mc,
-            loader=install_loader,
-            is_server=is_server,
-            world=args.world,
-            resolve_deps=not args.no_deps,
-            force_reinstall=args.force_reinstall,
-            mods_cache_dir=mods_cache_dir,
-            cf_api_key=args.cf_api_key,
-        )
+    # Check Java 8, 17, 21
+    for jver in (21, 17, 8):
+        found = find_existing_java(meta_dir, jver)
+        if found:
+            print(f"  Java {jver:<2}        : {style_text('OK', '32')} ({found[1]} -> {found[0]})")
+        else:
+            print(f"  Java {jver:<2}        : {style_text('Not installed', '33')} (auto-downloads Adoptium when needed)")
 
-    print(cli_style("\n[INSTALL] All requested content installed successfully.", "32"))
-    if args.launch:
-        launch_args = argparse.Namespace(
-            profile_name=getattr(args, "instance", None),
-            instance=getattr(args, "instance", None),
-            gamedir=None,
-            meta_explicit=True,
-            profile=None if is_server else str(target_dir),
-            server_dir=str(target_dir) if is_server else None,
-            server=is_server,
-            loader=install_loader,
-            mc_version=resolved_mc,
-            loader_version=ctx["loader_version"],
-            arclight_loader=ctx["arclight_loader"],
-            custom_path=ctx["custom_path"],
-            custom_main_class=ctx["custom_main_class"],
-            java_path=ctx["java_path"],
-            min_mem=ctx["min_mem"],
-            max_mem=ctx["max_mem"],
-            extra_jvm_args=ctx["extra_jvm_args"],
-            extra_game_args=ctx["extra_game_args"],
-            extra_server_args=ctx["extra_server_args"],
-            client_id=DEFAULT_MS_CLIENT_ID,
-            reauth=False,
-            offline=ctx["offline"],
-            modpack=None,
-            cf_api_key=args.cf_api_key,
-            accept_eula=False,
-            server_port=ctx["server_port"],
-            gui=False,
-            port_forward=False,
-            keep_port_forward=False,
-            tunnel=None,
-            tunnel_target=None,
-            tunnel_cmd=None,
-            debug=args.debug,
-        )
-        return (
-            _cmd_server(launch_args, meta_dir, mods_cache_dir)
-            if is_server
-            else _cmd_play(launch_args, meta_dir, mods_cache_dir)
-        )
+    # Check optional TUI library
+    try:
+        import blessed  # type: ignore[import-not-found]
+        print(f"  TUI (blessed)  : {style_text('Installed', '32')} ({getattr(blessed, '__version__', 'ok')})")
+    except Exception:
+        print(f"  TUI (blessed)  : {style_text('Not installed', '33')} (pure-stdlib ANSI fallback ready)")
+
+    # Check Git & Tunnel tools
+    git_exe = _find_git_executable()
+    print(f"  Git (Spigot)   : {style_text('OK', '32') + f' ({git_exe})' if git_exe else style_text('Not found', '33')}")
+    for tool in ("bore", "playit", "ngrok", "cloudflared", "ssh"):
+        found_t = shutil.which(tool)
+        if not found_t and tool in ("bore", "playit"):
+            local_t = meta_dir / "tools" / tool
+            if local_t.is_dir() and any(local_t.rglob(f"{tool}*")):
+                found_t = str(local_t)
+        status = style_text(f"OK ({found_t})", "32") if found_t else "not on PATH"
+        print(f"  Tunnel {tool:<11}: {status}")
+
+    # Auth cache status
+    auth_file = meta_dir / "auth_cache.json"
+    if auth_file.is_file():
+        try:
+            adata = json.loads(auth_file.read_text(encoding="utf-8"))
+            valid = adata.get("expires_at", 0) > time.time() + 60
+            st = style_text("valid", "32") if valid else style_text("expired (will auto-refresh)", "33")
+            print(f"  MS Auth Cache  : {adata.get('username', '?')} ({st})")
+        except Exception:
+            print("  MS Auth Cache  : unreadable")
+    else:
+        print("  MS Auth Cache  : not signed in")
+
+    # Local launcher meta dirs
+    meta_dirs = get_launcher_meta_search_dirs(meta_dir)
+    print(f"  Local Meta Dirs: {len(meta_dirs)} detected")
+    for lbl, p in meta_dirs:
+        print(f"    - {lbl}: {p}")
+
+    # Saved profiles count
+    profs = load_saved_profiles(meta_dir)
+    print(f"  Saved Profiles : {len(profs)}")
+    print("=" * 64)
     return 0
 
 
-def _cmd_search(args: argparse.Namespace, meta_dir: Path, mods_cache_dir: Path) -> int:
-    """Handler for `search` / `find` / `s`."""
-    ctx = _resolve_profile_context(args, meta_dir, default_is_server=bool(args.server))
-    is_server = ctx["is_server"]
-    target_dir = ctx["target_dir"]
-    resolved_mc = resolve_mc_version(ctx["mc_version"]) if ctx["mc_version"] else None
-    loader = ctx["loader"]
-    query = " ".join(args.query).strip() if args.query else ""
-
-    flat_categories: list[str] = []
-    for raw_cat in args.category or []:
-        flat_categories.extend(c.strip() for c in str(raw_cat).split(",") if c.strip())
-
-    if (
-        not args.pick
-        and not args.json_output
-        and not args.no_prompt
-        and sys.stdin.isatty()
-    ):
-        interactive_search_browser(
-            initial_query=query,
-            instance_dir=target_dir,
-            sources_spec=args.search_source,
-            content_type=args.content_type,
-            mc_version=resolved_mc,
-            loader=loader,
-            categories=flat_categories,
-            author=args.author,
-            min_downloads=args.min_downloads,
-            side_filter=args.side_filter,
-            open_source=args.open_source,
-            license_filter=args.license_filter,
-            include_premium=args.include_premium,
-            sort_by=args.sort,
-            sort_order=args.sort_order,
-            limit=args.limit,
-            page=args.page,
-            is_server=is_server,
-            world=args.world,
-            resolve_deps=not args.no_deps,
-            force_reinstall=args.force_reinstall,
-            mods_cache_dir=mods_cache_dir,
-            cf_api_key=args.cf_api_key,
-        )
-        return 0
-
-    results, warnings = search_content(
-        query=query,
-        sources_spec=args.search_source,
-        content_type=args.content_type,
-        mc_version=resolved_mc,
-        loader=loader,
-        categories=flat_categories,
-        author=args.author,
-        min_downloads=args.min_downloads,
-        side_filter=args.side_filter,
-        open_source=args.open_source,
-        license_filter=args.license_filter,
-        include_premium=args.include_premium,
-        sort_by=args.sort,
-        sort_order=args.sort_order,
-        limit=args.limit,
-        page=args.page,
-        is_server=is_server,
-        cf_api_key=args.cf_api_key,
+def run_interactive_wizard(
+    meta_dir: Path,
+    mods_cache_dir: Path,
+    cf_api_key: str | None = None,
+) -> int:
+    """No-args step-by-step interactive wizard for client, server, search, or TUI."""
+    print()
+    print("=" * 60)
+    print(f" Interactive Minecraft Launcher Wizard (v{LAUNCHER_VERSION})")
+    print("=" * 60)
+    action = prompt_choice(
+        "Action",
+        ("client", "server", "search", "tui"),
+        "client",
     )
-    if args.json_output:
-        print(json.dumps({"results": results, "warnings": warnings}, indent=2))
-    else:
-        print_search_results(results, query, args.page, args.sort, args.sort_order, warnings)
+    if action == "tui":
+        return run_tui(meta_dir=meta_dir, mods_cache_dir=mods_cache_dir, cf_api_key=cf_api_key)
 
-    if args.pick:
-        if not results:
-            raise RuntimeError("No search results available to install with --pick.")
-        indices = parse_pick_selection(args.pick, len(results))
-        install_loader = loader or (
+    if action == "search":
+        q = prompt_value("Search query (blank to browse)", "") or ""
+        is_srv = prompt_yes_no("Search for a server?", default=False)
+        inst_dir = resolve_path(
+            prompt_value(
+                "Target instance directory",
+                str(DEFAULT_SERVER_DIR if is_srv else DEFAULT_MC_DIR),
+            )
+            or str(DEFAULT_SERVER_DIR if is_srv else DEFAULT_MC_DIR)
+        )
+        ctype = prompt_choice("Content type", CONTENT_TYPES, "plugin" if is_srv else "auto")
+        mc_v = prompt_value("Minecraft version (or 'none')", DEFAULT_MC_VERSION)
+        if mc_v and mc_v.lower() == "none":
+            mc_v = None
+        ld = prompt_value("Loader (or 'none')", DEFAULT_SERVER_LOADER if is_srv else DEFAULT_CLIENT_LOADER)
+        if ld and ld.lower() == "none":
+            ld = None
+        return run_interactive_search(
+            query=q,
+            instance_dir=inst_dir,
+            content_type=ctype,
+            mc_version=mc_v,
+            loader=ld,
+            is_server=is_srv,
+            mods_cache_dir=mods_cache_dir,
+            cf_api_key=cf_api_key,
+        )
+
+    is_server = action == "server"
+    base_default = str(DEFAULT_SERVER_DIR if is_server else DEFAULT_MC_DIR)
+    target_dir = resolve_path(
+        prompt_value("Server directory" if is_server else "Game/profile directory", base_default)
+        or base_default
+    )
+    chosen_meta = resolve_path(
+        prompt_value("Shared meta directory", str(meta_dir)) or str(meta_dir)
+    )
+
+    modpack_src = prompt_value("Modpack path or URL (.mrpack/.zip, optional)", "none")
+    if modpack_src and modpack_src.lower() == "none":
+        modpack_src = None
+
+    extracted_mc: str | None = None
+    extracted_loader: str | None = None
+    extracted_loader_ver: str | None = None
+    cached_pack_path: Path | None = None
+    cached_pack_temp = False
+
+    if modpack_src:
+        try:
+            pack_info, cached_pack_path, cached_pack_temp = inspect_modpack_source(modpack_src)
+            print(f"  Detected {pack_info['format_label']}: {pack_info['name']}")
+            print(
+                f"    MC: {pack_info.get('mc_version') or '?'} | "
+                f"Loader: {pack_info.get('loader') or '?'} "
+                f"({pack_info.get('loader_version') or 'latest'})"
+            )
+            if prompt_yes_no("Use extracted modpack version & loader?", default=True):
+                extracted_mc = pack_info.get("mc_version")
+                extracted_loader = pack_info.get("loader")
+                extracted_loader_ver = pack_info.get("loader_version")
+        except Exception as exc:
+            print(f"  [WARN] Could not pre-inspect modpack: {exc}")
+
+    try:
+        loaders_tuple = SERVER_LOADERS if is_server else CLIENT_LOADERS
+        default_ld = extracted_loader if (extracted_loader in loaders_tuple) else (
             DEFAULT_SERVER_LOADER if is_server else DEFAULT_CLIENT_LOADER
         )
-        for idx in indices:
-            target = results[idx - 1]
+        loader = extracted_loader if (extracted_loader in loaders_tuple) else prompt_choice(
+            "Server loader" if is_server else "Client loader",
+            loaders_tuple,
+            default_ld,
+        )
+        mc_ver = extracted_mc or prompt_value("Minecraft version", DEFAULT_MC_VERSION) or DEFAULT_MC_VERSION
+        loader_ver = extracted_loader_ver
+        if not loader_ver and loader not in ("vanilla", "spigot", "custom"):
+            lv_in = prompt_value(f"{loader} version (Enter = latest)", "latest")
+            loader_ver = None if (not lv_in or lv_in.lower() == "latest") else lv_in
+
+        custom_path: str | None = None
+        if loader == "custom":
+            custom_path = prompt_value("Custom file/directory path", "")
+
+        arclight_ld: str | None = None
+        if is_server and loader == "arclight":
+            arclight_ld = prompt_choice("Arclight mod loader flavor", ARCLIGHT_MOD_LOADERS, "fabric")
+
+        min_mem = prompt_value("Min memory (-Xms)", MIN_MEMORY) or MIN_MEMORY
+        max_mem = prompt_value("Max memory (-Xmx)", MAX_MEMORY) or MAX_MEMORY
+
+        if modpack_src:
+            install_modpack(
+                modpack_src,
+                target_dir,
+                cf_api_key=cf_api_key,
+                cached_archive=cached_pack_path,
+                mods_cache_dir=mods_cache_dir,
+                side="server" if is_server else "client",
+            )
+
+        if is_server:
+            port_str = prompt_value("Server port", str(DEFAULT_SERVER_PORT)) or str(DEFAULT_SERVER_PORT)
+            srv_port = int(port_str) if port_str.isdigit() else DEFAULT_SERVER_PORT
+            do_pf = prompt_yes_no("Enable automatic UPnP/NAT-PMP port forwarding?", default=False)
+            do_tun = prompt_yes_no("Enable port tunneling?", default=False)
+            tun_prov = (
+                prompt_choice("Tunnel provider", TUNNEL_PROVIDERS, "playit") if do_tun else None
+            )
+            tun_target = (
+                prompt_value("Tunnel target (optional)", "none") if tun_prov in ("ssh", "bore") else None
+            )
+            if tun_target and tun_target.lower() == "none":
+                tun_target = None
+            return build_and_launch_server(
+                meta_dir=chosen_meta,
+                server_dir=target_dir,
+                loader=loader,
+                mc_version=mc_ver,
+                loader_version=loader_ver,
+                arclight_loader=arclight_ld,
+                custom_path=custom_path,
+                java_path=None,
+                min_memory=min_mem,
+                max_memory=max_mem,
+                extra_jvm_args=[],
+                extra_server_args=[],
+                accept_eula=False,
+                server_port=srv_port,
+                port_forward=do_pf,
+                tunnel=tun_prov,
+                tunnel_target=tun_target,
+            )
+
+        offline_name = prompt_value("Offline username (Enter = Microsoft sign-in)", "none")
+        if offline_name and offline_name.lower() != "none":
+            auth = {
+                "username": offline_name,
+                "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{offline_name}").hex,
+                "access_token": "0",
+                "user_type": "legacy",
+            }
+        else:
+            auth = authenticate(chosen_meta, client_id=DEFAULT_MS_CLIENT_ID)
+
+        return build_and_launch_client(
+            meta_dir=chosen_meta,
+            profile_dir=target_dir,
+            loader=loader,
+            mc_version=mc_ver,
+            loader_version=loader_ver,
+            custom_path=custom_path,
+            custom_main_class=None,
+            java_path=None,
+            username=auth["username"],
+            player_uuid=auth["uuid"],
+            access_token=auth["access_token"],
+            user_type=auth.get("user_type", "msa"),
+            min_memory=min_mem,
+            max_memory=max_mem,
+            extra_jvm_args=[],
+            extra_game_args=[],
+        )
+    finally:
+        if cached_pack_temp and cached_pack_path and cached_pack_path.exists():
+            cached_pack_path.unlink(missing_ok=True)
+
+
+# ============================================================
+# STEP 6: INTERACTIVE FULL-SCREEN TUI (blessed + STDLIB FALLBACK)
+# ============================================================
+
+class _KeyEvent:
+    """Normalized keystroke event shared between blessed and pure-stdlib backends."""
+
+    def __init__(self, text: str = "", name: str | None = None) -> None:
+        self.text = text
+        self.name = name
+
+    @property
+    def is_sequence(self) -> bool:
+        return self.name is not None
+
+    def __str__(self) -> str:
+        return self.text
+
+
+class _StdlibTerminal:
+    """
+    Zero-dependency cross-platform terminal backend for the TUI:
+      - Windows: msvcrt + VT100 console mode via ctypes
+      - macOS/Linux: termios + tty + select
+    """
+
+    backend_name = "stdlib"
+
+    def __init__(self) -> None:
+        self._is_win = get_os_name() == "windows"
+        self._orig_termios = None
+        self._fd = None
+
+    @property
+    def width(self) -> int:
+        try:
+            return max(40, shutil.get_terminal_size((100, 30)).columns)
+        except OSError:
+            return 100
+
+    @property
+    def height(self) -> int:
+        try:
+            return max(16, shutil.get_terminal_size((100, 30)).lines)
+        except OSError:
+            return 30
+
+    def enter(self) -> None:
+        if self._is_win:
+            init_cli_color(no_color=False)
+        else:
+            import termios
+            import tty
+            self._fd = sys.stdin.fileno()
+            self._orig_termios = termios.tcgetattr(self._fd)
+            tty.setcbreak(self._fd)
+        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
+        sys.stdout.flush()
+
+    def exit(self) -> None:
+        sys.stdout.write("\x1b[0m\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+        if not self._is_win and self._orig_termios is not None and self._fd is not None:
+            import termios
+            try:
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._orig_termios)
+            except Exception:
+                pass
+            self._orig_termios = None
+
+    def read_key(self, timeout: float | None = 0.25) -> _KeyEvent | None:
+        if self._is_win:
+            import msvcrt
+            deadline = None if timeout is None else (time.monotonic() + timeout)
+            while True:
+                if msvcrt.kbhit():
+                    ch = msvcrt.getwch()
+                    if ch in ("\x00", "\xe0"):
+                        code = msvcrt.getwch()
+                        mapping = {
+                            "H": "KEY_UP",
+                            "P": "KEY_DOWN",
+                            "K": "KEY_LEFT",
+                            "M": "KEY_RIGHT",
+                            "I": "KEY_PGUP",
+                            "Q": "KEY_PGDOWN",
+                            "G": "KEY_HOME",
+                            "O": "KEY_END",
+                            "S": "KEY_DELETE",
+                        }
+                        return _KeyEvent("", mapping.get(code, f"KEY_EXT_{ord(code)}"))
+                    if ch in ("\r", "\n"):
+                        return _KeyEvent("\n", "KEY_ENTER")
+                    if ch == "\x08":
+                        return _KeyEvent("", "KEY_BACKSPACE")
+                    if ch == "\t":
+                        return _KeyEvent("\t", "KEY_TAB")
+                    if ch == "\x1b":
+                        return _KeyEvent("", "KEY_ESCAPE")
+                    if ch == "\x03":
+                        raise KeyboardInterrupt
+                    return _KeyEvent(ch, None)
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.015)
+
+        import select
+        assert self._fd is not None
+        rlist, _, _ = select.select([self._fd], [], [], timeout)
+        if not rlist:
+            return None
+        b = os.read(self._fd, 1)
+        if not b:
+            return None
+        if b == b"\x03":
+            raise KeyboardInterrupt
+        if b in (b"\r", b"\n"):
+            return _KeyEvent("\n", "KEY_ENTER")
+        if b in (b"\x7f", b"\x08"):
+            return _KeyEvent("", "KEY_BACKSPACE")
+        if b == b"\t":
+            return _KeyEvent("\t", "KEY_TAB")
+        if b == b"\x1b":
+            # Read escape sequence if more bytes follow immediately
+            seq = b""
+            while True:
+                r2, _, _ = select.select([self._fd], [], [], 0.02)
+                if not r2:
+                    break
+                seq += os.read(self._fd, 1)
+                if len(seq) >= 6:
+                    break
+            seq_map = {
+                b"[A": "KEY_UP",
+                b"[B": "KEY_DOWN",
+                b"[C": "KEY_RIGHT",
+                b"[D": "KEY_LEFT",
+                b"[Z": "KEY_BTAB",
+                b"[5~": "KEY_PGUP",
+                b"[6~": "KEY_PGDOWN",
+                b"[3~": "KEY_DELETE",
+                b"[H": "KEY_HOME",
+                b"[F": "KEY_END",
+                b"OA": "KEY_UP",
+                b"OB": "KEY_DOWN",
+                b"OC": "KEY_RIGHT",
+                b"OD": "KEY_LEFT",
+            }
+            if not seq:
+                return _KeyEvent("", "KEY_ESCAPE")
+            return _KeyEvent("", seq_map.get(seq, "KEY_UNKNOWN"))
+
+        # Decode UTF-8 multi-byte character if needed
+        raw = b
+        if raw[0] >= 0xC0:
+            needed = 1 if raw[0] < 0xE0 else (2 if raw[0] < 0xF0 else 3)
+            for _ in range(needed):
+                r3, _, _ = select.select([self._fd], [], [], 0.02)
+                if not r3:
+                    break
+                raw += os.read(self._fd, 1)
+        return _KeyEvent(raw.decode("utf-8", errors="replace"), None)
+
+
+class _BlessedTerminalAdapter:
+    """Thin adapter around `blessed.Terminal` exposing the same interface as _StdlibTerminal."""
+
+    backend_name = "blessed"
+
+    def __init__(self, term) -> None:
+        self._term = term
+        self._ctx_stack: list = []
+
+    @property
+    def width(self) -> int:
+        return max(40, int(self._term.width or 100))
+
+    @property
+    def height(self) -> int:
+        return max(16, int(self._term.height or 30))
+
+    def enter(self) -> None:
+        if get_os_name() == "windows":
+            init_cli_color(no_color=False)
+        for ctx in (self._term.fullscreen(), self._term.cbreak(), self._term.hidden_cursor()):
+            ctx.__enter__()
+            self._ctx_stack.append(ctx)
+        sys.stdout.write("\x1b[2J\x1b[H")
+        sys.stdout.flush()
+
+    def exit(self) -> None:
+        sys.stdout.write("\x1b[0m")
+        sys.stdout.flush()
+        while self._ctx_stack:
+            ctx = self._ctx_stack.pop()
+            try:
+                ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+
+    def read_key(self, timeout: float | None = 0.25) -> _KeyEvent | None:
+        k = self._term.inkey(timeout=timeout)
+        if not k:
+            return None
+        if k.name:
+            return _KeyEvent(str(k), k.name)
+        s = str(k)
+        if s in ("\r", "\n"):
+            return _KeyEvent("\n", "KEY_ENTER")
+        if s == "\t":
+            return _KeyEvent("\t", "KEY_TAB")
+        if s == "\x1b":
+            return _KeyEvent("", "KEY_ESCAPE")
+        if s in ("\x7f", "\x08"):
+            return _KeyEvent("", "KEY_BACKSPACE")
+        return _KeyEvent(s, None)
+
+
+def _create_tui_backend(force_stdlib: bool = False):
+    """Creates a blessed backend if available (unless force_stdlib), else pure-stdlib."""
+    if not force_stdlib:
+        try:
+            import blessed  # type: ignore[import-not-found]
+            return _BlessedTerminalAdapter(blessed.Terminal())
+        except Exception:
+            pass
+    return _StdlibTerminal()
+
+
+class LauncherTUI:
+    """
+    Full-screen interactive Terminal UI with 5 tabs:
+      1: Profiles        - Create/edit/delete/launch saved client & server instances
+      2: Search          - Multi-source search, filters, Modrinth-style Info modal & install
+      3: Installed       - Manage tracked content in active profile
+      4: Modpacks        - Inspect, install, or create profiles from modpacks
+      5: Account & Tools - Microsoft auth, cache cleanup, and environment diagnostics
+
+    Uses flicker-free atomic ANSI line rendering with a 1-column right-edge margin so
+    Windows PowerShell / Windows Terminal never auto-wrap and merge adjacent rows.
+    """
+
+    TABS = ("1:Profiles", "2:Search", "3:Installed", "4:Modpacks", "5:Account & Tools")
+
+    def __init__(
+        self,
+        backend,
+        meta_dir: Path,
+        mods_cache_dir: Path,
+        cf_api_key: str | None = None,
+    ) -> None:
+        self.term = backend
+        self.meta_dir = meta_dir
+        self.mods_cache_dir = mods_cache_dir
+        self.cf_api_key = cf_api_key
+
+        self.tab = 0
+        self.status_msg = "Welcome! Use 1-5 or Tab to switch views, ? for help, q to quit."
+        self.running = True
+
+        # Profiles state
+        self.profiles: dict[str, dict] = load_saved_profiles(meta_dir)
+        self.profile_names: list[str] = sorted(self.profiles.keys())
+        self.profile_idx = 0
+        self.active_profile_name: str | None = self.profile_names[0] if self.profile_names else None
+
+        # Search state
+        self.search_query = ""
+        self.search_type = "auto"
+        self.search_source = "auto"
+        self.search_sort = "downloads"
+        self.search_mc: str | None = None
+        self.search_loader: str | None = None
+        self.search_page = 1
+        self.search_results: list[dict] = []
+        self.search_warnings: list[str] = []
+        self.search_idx = 0
+        self._sync_search_context_from_active()
+
+        # Installed tab state
+        self.installed_items: list[dict] = []
+        self.installed_idx = 0
+
+        # Modpack tab state
+        self.modpack_source: str | None = None
+        self.modpack_info: dict | None = None
+
+        # Diagnostics cache
+        self.diag_lines: list[str] = []
+        self._refresh_installed()
+        self._refresh_diagnostics()
+
+    def _active_profile(self) -> dict | None:
+        if self.active_profile_name and self.active_profile_name in self.profiles:
+            return self.profiles[self.active_profile_name]
+        if self.profile_names:
+            self.active_profile_name = self.profile_names[0]
+            return self.profiles[self.active_profile_name]
+        return None
+
+    def _active_instance_dir(self) -> Path:
+        prof = self._active_profile()
+        if prof and prof.get("dir"):
+            return resolve_path(prof["dir"])
+        return self.meta_dir
+
+    def _sync_search_context_from_active(self) -> None:
+        prof = self._active_profile()
+        if prof:
+            self.search_mc = prof.get("mc_version") or DEFAULT_MC_VERSION
+            self.search_loader = prof.get("loader") or DEFAULT_CLIENT_LOADER
+        else:
+            self.search_mc = DEFAULT_MC_VERSION
+            self.search_loader = DEFAULT_CLIENT_LOADER
+
+    def _reload_profiles(self, select_name: str | None = None) -> None:
+        self.profiles = load_saved_profiles(self.meta_dir)
+        self.profile_names = sorted(self.profiles.keys())
+        if select_name and select_name in self.profiles:
+            self.active_profile_name = select_name
+            self.profile_idx = self.profile_names.index(select_name)
+        elif self.active_profile_name in self.profiles:
+            self.profile_idx = self.profile_names.index(self.active_profile_name)
+        elif self.profile_names:
+            self.profile_idx = min(self.profile_idx, len(self.profile_names) - 1)
+            self.active_profile_name = self.profile_names[self.profile_idx]
+        else:
+            self.profile_idx = 0
+            self.active_profile_name = None
+        self._sync_search_context_from_active()
+        self._refresh_installed()
+
+    def _refresh_installed(self) -> None:
+        self.installed_items = load_installed_manifest(self._active_instance_dir())
+        if self.installed_items:
+            self.installed_idx = min(self.installed_idx, len(self.installed_items) - 1)
+        else:
+            self.installed_idx = 0
+
+    def _refresh_diagnostics(self) -> None:
+        lines: list[str] = []
+        auth_file = self.meta_dir / "auth_cache.json"
+        if auth_file.is_file():
+            try:
+                ad = json.loads(auth_file.read_text(encoding="utf-8"))
+                valid = ad.get("expires_at", 0) > time.time() + 60
+                lines.append(
+                    f"Microsoft Account : {ad.get('username', '?')} "
+                    f"({'Active' if valid else 'Expired - will auto-refresh'})"
+                )
+            except Exception:
+                lines.append("Microsoft Account : Cache unreadable")
+        else:
+            lines.append("Microsoft Account : Not signed in (press 'l' to sign in)")
+
+        mc_sz, mc_cnt = _dir_size_and_count(self.mods_cache_dir)
+        lines.append(
+            f"Mods Cache        : {self.mods_cache_dir} ({mc_cnt} files, {format_bytes(mc_sz)})"
+        )
+        lines.append(f"Meta Directory    : {self.meta_dir}")
+        for jv in (21, 17, 8):
+            found = find_existing_java(self.meta_dir, jv)
+            lines.append(
+                f"Java {jv:<2}           : "
+                + (f"Found ({found[1]} -> {found[0]})" if found else "Auto-download on demand")
+            )
+        git_exe = _find_git_executable()
+        lines.append(f"Git (Spigot)      : {git_exe or 'Not found'}")
+        lines.append(
+            f"Platform / Python : {get_os_name()}/{get_os_arch()} | Python {sys.version.split()[0]}"
+        )
+        self.diag_lines = lines
+
+    # ---- Atomic flicker-free rendering engine ----
+
+    def _draw_frame(self, overlay: list[tuple[int, int, str, str]] | None = None) -> None:
+        """
+        Renders the entire screen (plus optional modal overlay) into one buffered ANSI
+        write using exact 1-based cursor positioning and a 1-column right-edge margin
+        so lines never auto-wrap on Windows terminals.
+        """
+        w = self.term.width
+        h = self.term.height
+        # Keep 1 column spare at the right edge to prevent Windows terminal pending-wrap
+        safe_w = max(20, w - 1)
+
+        # Each row is (text, ansi_style)
+        rows: list[tuple[str, str]] = [("", "0") for _ in range(h)]
+
+        # Row 0: Header banner
+        prof = self._active_profile()
+        active_desc = (
+            f"Active: {self.active_profile_name} ({prof.get('loader', '?')}/{prof.get('mc_version', '?')})"
+            if prof
+            else "Active: (none - press 'n' to create)"
+        )
+        header_txt = f" MINECRAFT LAUNCHER TUI v{LAUNCHER_VERSION} [{self.term.backend_name}]  |  {active_desc}"
+        rows[0] = (_fit_display(header_txt, safe_w, pad=True), "1;97;44")
+
+        # Row 1: Tab bar (rendered specially with per-tab highlight)
+        tab_bar_ansi = self._build_tab_bar_ansi(safe_w)
+
+        # Row 2: Divider
+        rows[2] = ("-" * safe_w, "90")
+
+        # Body area: rows 3 .. h-3
+        body_top = 3
+        body_bottom = max(body_top + 1, h - 2)
+        body_rows = self._render_active_tab_rows(safe_w, body_bottom - body_top)
+        for i in range(body_bottom - body_top):
+            if i < len(body_rows):
+                txt, st = body_rows[i]
+                rows[body_top + i] = (_fit_display(txt, safe_w, pad=True), st)
+            else:
+                rows[body_top + i] = (" " * safe_w, "0")
+
+        # Status bar & footer hints
+        if h >= 5:
+            rows[h - 2] = (_fit_display(f" {self.status_msg}", safe_w, pad=True), "30;47")
+            rows[h - 1] = (_fit_display(f" {self._footer_hints()}", safe_w, pad=True), "96")
+
+        # Build single atomic write buffer with synchronized-update markers
+        buf: list[str] = ["\x1b[?2026h\x1b[?25l"]
+        for r_idx in range(h):
+            buf.append(f"\x1b[{r_idx + 1};1H")
+            if r_idx == 1:
+                buf.append(tab_bar_ansi)
+                buf.append("\x1b[0m\x1b[K")
+            else:
+                txt, st = rows[r_idx]
+                buf.append(f"\x1b[{st}m{txt}\x1b[0m\x1b[K")
+
+        # Apply optional modal overlay entries: (row, col, text, ansi_style)
+        if overlay:
+            for r_idx, c_idx, o_txt, o_st in overlay:
+                if 0 <= r_idx < h and 0 <= c_idx < safe_w:
+                    clipped = _fit_display(o_txt, safe_w - c_idx, pad=False)
+                    buf.append(f"\x1b[{r_idx + 1};{c_idx + 1}H\x1b[{o_st}m{clipped}\x1b[0m")
+
+        buf.append("\x1b[?2026l")
+        sys.stdout.write("".join(buf))
+        sys.stdout.flush()
+
+    def _build_tab_bar_ansi(self, safe_w: int) -> str:
+        parts: list[str] = []
+        used = 0
+        for idx, label in enumerate(self.TABS):
+            chunk = f"  {label}  "
+            cw = _display_width(chunk)
+            if used + cw > safe_w:
+                break
+            if idx == self.tab:
+                parts.append(f"\x1b[1;30;46m{chunk}\x1b[0m")
+            else:
+                parts.append(f"\x1b[37m{chunk}\x1b[0m")
+            used += cw
+        if used < safe_w:
+            parts.append(" " * (safe_w - used))
+        return "".join(parts)
+
+    def _footer_hints(self) -> str:
+        if self.tab == 0:
+            return "Enter:Launch | n:New | e:Edit | d:Delete | p:PortFwd | t:Tunnel | a:EULA | o:Offline | ?:Help | q:Quit"
+        if self.tab == 1:
+            return "/:Query | Enter:Install | i:Info | t:Type | s:Source | o:Sort | v:MC | L:Loader | [/]:Page | q:Quit"
+        if self.tab == 2:
+            return "a:Install Spec | d:Uninstall | r:Refresh | Tab:Switch Tab | ?:Help | q:Quit"
+        if self.tab == 3:
+            return "m:Inspect Modpack | i:Install into Active | c:Create Profile from Pack | q:Quit"
+        return "l:MS Login | R:Re-auth | x:Logout | c:Clear Mods Cache | C:Clear Installers | r:Refresh | q:Quit"
+
+    def _render_active_tab_rows(self, safe_w: int, body_h: int) -> list[tuple[str, str]]:
+        if self.tab == 0:
+            return self._render_profiles_tab(safe_w, body_h)
+        if self.tab == 1:
+            return self._render_search_tab(safe_w, body_h)
+        if self.tab == 2:
+            return self._render_installed_tab(safe_w, body_h)
+        if self.tab == 3:
+            return self._render_modpacks_tab(safe_w, body_h)
+        return self._render_account_tab(safe_w, body_h)
+
+    def _render_profiles_tab(self, safe_w: int, body_h: int) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        hdr = (
+            f"  {_pad_cell('Name', 18)} {_pad_cell('Side', 7)} {_pad_cell('Loader', 10)} "
+            f"{_pad_cell('MC Ver', 10)} {_pad_cell('Memory', 11)} Directory"
+        )
+        out.append((hdr, "1;33"))
+        out.append(("-" * safe_w, "90"))
+
+        if not self.profile_names:
+            out.append(("  No saved profiles yet. Press 'n' to create a client or server profile.", "37"))
+            return out
+
+        list_h = max(3, body_h - 6)
+        start = max(0, self.profile_idx - list_h // 2)
+        end = min(len(self.profile_names), start + list_h)
+
+        for idx in range(start, end):
+            name = self.profile_names[idx]
+            p = self.profiles[name]
+            side = "server" if p.get("server") else "client"
+            mem = f"{p.get('min_mem', MIN_MEMORY)}-{p.get('max_mem', MAX_MEMORY)}"
+            prefix = "> " if idx == self.profile_idx else "  "
+            line = (
+                f"{prefix}{_pad_cell(name, 18)} {_pad_cell(side, 7)} "
+                f"{_pad_cell(p.get('loader', '?'), 10)} {_pad_cell(p.get('mc_version', '?'), 10)} "
+                f"{_pad_cell(mem, 11)} {p.get('dir', '')}"
+            )
+            st = "1;30;42" if idx == self.profile_idx else "0"
+            out.append((line, st))
+
+        # Detail footer for selected profile
+        while len(out) < max(0, body_h - 4):
+            out.append(("", "0"))
+        sel = self.profiles[self.profile_names[self.profile_idx]]
+        out.append(("-" * safe_w, "90"))
+        if sel.get("server"):
+            out.append((
+                f"  Server Options: Port={sel.get('server_port', DEFAULT_SERVER_PORT)} | "
+                f"EULA={'Auto' if sel.get('accept_eula') else 'Prompt'} | "
+                f"PortFwd={'ON' if sel.get('port_forward') else 'OFF'} | "
+                f"Tunnel={sel.get('tunnel') or 'OFF'}",
+                "36",
+            ))
+        else:
+            out.append((
+                f"  Client Options: Auth={'Offline (' + sel['offline'] + ')' if sel.get('offline') else 'Microsoft Account'} | "
+                f"Loader Ver={sel.get('loader_version') or 'latest'}",
+                "36",
+            ))
+        if sel.get("custom_path"):
+            out.append((f"  Custom Path   : {sel['custom_path']}", "37"))
+        return out[:body_h]
+
+    def _render_search_tab(self, safe_w: int, body_h: int) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        bar = (
+            f' Query: "{self.search_query}" | Type(t): {self.search_type} | '
+            f"Src(s): {self.search_source} | Sort(o): {self.search_sort} | "
+            f"MC(v): {self.search_mc or 'any'} | Loader(L): {self.search_loader or 'any'} | "
+            f"Pg: {self.search_page}"
+        )
+        out.append((bar, "1;36"))
+
+        # Adaptive column widths that ALWAYS fit inside safe_w
+        fixed_cols = 2 + 3 + 1 + 9 + 1 + 11 + 1 + 16 + 1 + 8 + 1 + 10
+        title_w = max(14, safe_w - fixed_cols - 2)
+        hdr = (
+            f"  {_pad_cell('#', 3, 'right')} {_pad_cell('Source', 9)} {_pad_cell('Type', 11)} "
+            f"{_pad_cell('Title', title_w)} {_pad_cell('Author', 16)} "
+            f"{_pad_cell('DL/★', 8, 'right')} {_pad_cell('Updated', 10)}"
+        )
+        out.append((hdr, "1;33"))
+
+        for warn in self.search_warnings[:2]:
+            out.append((f"  [WARN] {warn}", "33"))
+
+        detail_h = 4
+        list_h = max(3, body_h - len(out) - detail_h)
+
+        if not self.search_results:
+            out.append(("  Press '/' to search (or leave blank to browse popular content).", "37"))
+        else:
+            start = max(0, self.search_idx - list_h // 2)
+            end = min(len(self.search_results), start + list_h)
+            for idx in range(start, end):
+                it = self.search_results[idx]
+                dl_lbl = (
+                    f"★{format_compact_count(it['follows'])}"
+                    if it["source"] == "github"
+                    else format_compact_count(it["downloads"])
+                )
+                prefix = "> " if idx == self.search_idx else "  "
+                line = (
+                    f"{prefix}{_pad_cell(str(idx + 1), 3, 'right')} "
+                    f"{_pad_cell(it['source'], 9)} {_pad_cell(it['content_type'], 11)} "
+                    f"{_pad_cell(it['title'], title_w)} {_pad_cell(it['author'], 16)} "
+                    f"{_pad_cell(dl_lbl, 8, 'right')} {_pad_cell(it['updated_str'], 10)}"
+                )
+                st = "1;30;42" if idx == self.search_idx else "0"
+                out.append((line, st))
+
+        while len(out) < max(0, body_h - detail_h):
+            out.append(("", "0"))
+
+        out.append(("-" * safe_w, "90"))
+        if self.search_results and 0 <= self.search_idx < len(self.search_results):
+            sel = self.search_results[self.search_idx]
+            out.append((f"  Spec: {sel['install_spec']}  |  {sel.get('url', '')}", "36"))
+            out.append((f"  Desc: {sel.get('description', '')}", "37"))
+        else:
+            out.append(("  No result selected.", "90"))
+            out.append(("", "0"))
+        return out[:body_h]
+
+    def _render_installed_tab(self, safe_w: int, body_h: int) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        out.append((f"  Instance Directory: {self._active_instance_dir()}", "1;36"))
+        hdr = (
+            f"  {_pad_cell('#', 3, 'right')} {_pad_cell('Type', 12)} "
+            f"{_pad_cell('Title', 28)} {_pad_cell('Source:ID', 24)} Version"
+        )
+        out.append((hdr, "1;33"))
+        out.append(("-" * safe_w, "90"))
+
+        if not self.installed_items:
+            out.append(("  No tracked content installed in this profile. Press 'a' or use Search.", "37"))
+            return out
+
+        list_h = max(3, body_h - 6)
+        start = max(0, self.installed_idx - list_h // 2)
+        end = min(len(self.installed_items), start + list_h)
+        for idx in range(start, end):
+            e = self.installed_items[idx]
+            prefix = "> " if idx == self.installed_idx else "  "
+            line = (
+                f"{prefix}{_pad_cell(str(idx + 1), 3, 'right')} "
+                f"{_pad_cell(e.get('content_type', '?'), 12)} "
+                f"{_pad_cell(e.get('title', '?'), 28)} "
+                f"{_pad_cell(e.get('key', '?'), 24)} {e.get('version', '?')}"
+            )
+            st = "1;30;42" if idx == self.installed_idx else "0"
+            out.append((line, st))
+
+        while len(out) < max(0, body_h - 3):
+            out.append(("", "0"))
+        sel = self.installed_items[self.installed_idx]
+        out.append(("-" * safe_w, "90"))
+        out.append((f"  Files: {', '.join(sel.get('files') or [])}", "36"))
+        return out[:body_h]
+
+    def _render_modpacks_tab(self, safe_w: int, body_h: int) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = [
+            ("  Supported Modpack Formats: " + ", ".join(SUPPORTED_MODPACK_FORMATS), "1;36"),
+            ("-" * safe_w, "90"),
+        ]
+        if not self.modpack_info:
+            out.append(("  No modpack loaded yet.", "37"))
+            out.append(("  Press 'm' to inspect a local .mrpack/.zip path or URL.", "37"))
+            return out
+
+        info = self.modpack_info
+        out.append((f"  Source         : {self.modpack_source}", "37"))
+        out.append((f"  Format         : {info.get('format_label', '?')}", "32"))
+        out.append((f"  Name           : {info.get('name', '?')} {info.get('version_id', '')}", "1;37"))
+        out.append((f"  Minecraft Ver  : {info.get('mc_version') or 'unknown'}", "36"))
+        out.append((
+            f"  Loader         : {info.get('loader') or 'unknown'} "
+            f"({info.get('loader_version') or 'latest'})",
+            "36",
+        ))
+        out.append(("", "0"))
+        out.append(("  Actions: [i] Install into active profile  |  [c] Create new profile & install", "33"))
+        return out[:body_h]
+
+    def _render_account_tab(self, safe_w: int, body_h: int) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = [
+            ("  Account, Cache & Environment Diagnostics", "1;36"),
+            ("-" * safe_w, "90"),
+        ]
+        for line in self.diag_lines:
+            out.append((f"  {line}", "37"))
+        out.append(("", "0"))
+        out.append(("  [l] Sign in with Microsoft   [R] Force re-auth   [x] Logout", "33"))
+        out.append(("  [c] Clear ~/.mcmodscache     [C] Clear installers cache   [r] Refresh", "33"))
+        return out[:body_h]
+
+    # ---- Flicker-free modal dialogs (redraw ONLY on keystroke or resize) ----
+
+    def _build_box_overlay(
+        self,
+        title: str,
+        body_lines: list[tuple[str, str]],
+        box_w: int | None = None,
+    ) -> list[tuple[int, int, str, str]]:
+        safe_w = max(24, self.term.width - 1)
+        h = self.term.height
+        bw = min(safe_w - 4, box_w or min(76, safe_w - 6))
+        bw = max(24, bw)
+        inner_w = bw - 2
+        bh = min(h - 2, len(body_lines) + 2)
+        top = max(1, (h - bh) // 2)
+        left = max(1, (safe_w - bw) // 2)
+
+        overlay: list[tuple[int, int, str, str]] = []
+        title_str = _fit_display(f" {title} ", inner_w - 2, pad=False)
+        top_border = "+" + "-" + title_str + "-" * max(0, inner_w - 1 - _display_width(title_str)) + "+"
+        overlay.append((top, left, top_border, "1;36;40"))
+
+        max_body = bh - 2
+        for i in range(max_body):
+            txt, st = body_lines[i] if i < len(body_lines) else ("", "37;40")
+            padded = _fit_display(txt, inner_w, pad=True)
+            overlay.append((top + 1 + i, left, f"|{padded}|", st))
+
+        overlay.append((top + bh - 1, left, "+" + ("-" * inner_w) + "+", "1;36;40"))
+        return overlay
+
+    def _prompt_input(self, title: str, initial: str = "", hint: str = "Enter:OK | Esc:Cancel") -> str | None:
+        buf = initial
+        last_size = (self.term.width, self.term.height)
+        dirty = True
+        while True:
+            cur_size = (self.term.width, self.term.height)
+            if cur_size != last_size:
+                last_size = cur_size
+                dirty = True
+            if dirty:
+                safe_w = max(24, cur_size[0] - 1)
+                bw = min(74, safe_w - 4)
+                vis_w = max(12, bw - 6)
+                shown = buf if _display_width(buf) <= vis_w else ("..." + buf[-(vis_w - 3):])
+                ov = self._build_box_overlay(
+                    title,
+                    [
+                        ("", "37;40"),
+                        (f"  > {shown}_", "1;97;40"),
+                        ("", "37;40"),
+                        (f"  {hint}", "90;40"),
+                    ],
+                    box_w=bw,
+                )
+                self._draw_frame(overlay=ov)
+                dirty = False
+
+            ev = self.term.read_key(timeout=0.25)
+            if ev is None:
+                continue
+            if ev.name == "KEY_ESCAPE":
+                return None
+            if ev.name == "KEY_ENTER":
+                return strip_quotes(buf)
+            if ev.name == "KEY_BACKSPACE":
+                if buf:
+                    buf = buf[:-1]
+                    dirty = True
+            elif not ev.is_sequence and ev.text and ev.text.isprintable():
+                buf += ev.text
+                dirty = True
+
+    def _prompt_confirm(self, title: str, message: str) -> bool:
+        last_size = (self.term.width, self.term.height)
+        dirty = True
+        while True:
+            cur_size = (self.term.width, self.term.height)
+            if cur_size != last_size:
+                last_size = cur_size
+                dirty = True
+            if dirty:
+                ov = self._build_box_overlay(
+                    title,
+                    [
+                        ("", "37;40"),
+                        (f"  {message}", "1;97;40"),
+                        ("", "37;40"),
+                        ("  [y] Yes   [n / Esc] No", "33;40"),
+                    ],
+                )
+                self._draw_frame(overlay=ov)
+                dirty = False
+
+            ev = self.term.read_key(timeout=0.25)
+            if ev is None:
+                continue
+            if ev.name == "KEY_ESCAPE" or ev.text.lower() == "n":
+                return False
+            if ev.text.lower() == "y" or ev.name == "KEY_ENTER":
+                return True
+
+    def _prompt_choice(self, title: str, options: tuple[str, ...], current: str) -> str | None:
+        idx = options.index(current) if current in options else 0
+        last_size = (self.term.width, self.term.height)
+        dirty = True
+        while True:
+            cur_size = (self.term.width, self.term.height)
+            if cur_size != last_size:
+                last_size = cur_size
+                dirty = True
+            if dirty:
+                lines: list[tuple[str, str]] = []
+                for i, opt in enumerate(options):
+                    mark = "> " if i == idx else "  "
+                    st = "1;30;46" if i == idx else "37;40"
+                    lines.append((f"  {mark}{opt}", st))
+                lines.append(("  Up/Down:Select | Enter:OK | Esc:Cancel", "90;40"))
+                ov = self._build_box_overlay(title, lines, box_w=46)
+                self._draw_frame(overlay=ov)
+                dirty = False
+
+            ev = self.term.read_key(timeout=0.25)
+            if ev is None:
+                continue
+            if ev.name == "KEY_ESCAPE":
+                return None
+            if ev.name == "KEY_ENTER":
+                return options[idx]
+            if ev.name == "KEY_UP" or ev.text == "k":
+                idx = (idx - 1) % len(options)
+                dirty = True
+            elif ev.name == "KEY_DOWN" or ev.text == "j":
+                idx = (idx + 1) % len(options)
+                dirty = True
+
+    def _show_text_modal(self, title: str, lines: list[str]) -> None:
+        scroll = 0
+        last_size = (self.term.width, self.term.height)
+        dirty = True
+        while True:
+            cur_size = (self.term.width, self.term.height)
+            if cur_size != last_size:
+                last_size = cur_size
+                dirty = True
+            view_h = max(6, cur_size[1] - 7)
+            max_scroll = max(0, len(lines) - view_h)
+            scroll = min(scroll, max_scroll)
+            if dirty:
+                chunk = [(f"  {ln}", "37;40") for ln in lines[scroll : scroll + view_h]]
+                chunk.append((f"  Up/Down/PgUp/PgDn:Scroll ({scroll + 1}/{max(1, len(lines))}) | Esc/Enter:Close", "90;40"))
+                ov = self._build_box_overlay(title, chunk, box_w=min(88, cur_size[0] - 5))
+                self._draw_frame(overlay=ov)
+                dirty = False
+
+            ev = self.term.read_key(timeout=0.25)
+            if ev is None:
+                continue
+            if ev.name in ("KEY_ESCAPE", "KEY_ENTER") or ev.text.lower() == "q":
+                return
+            if ev.name == "KEY_UP" or ev.text == "k":
+                if scroll > 0:
+                    scroll -= 1
+                    dirty = True
+            elif ev.name == "KEY_DOWN" or ev.text == "j":
+                if scroll < max_scroll:
+                    scroll += 1
+                    dirty = True
+            elif ev.name == "KEY_PGUP":
+                scroll = max(0, scroll - view_h)
+                dirty = True
+            elif ev.name == "KEY_PGDOWN":
+                scroll = min(max_scroll, scroll + view_h)
+                dirty = True
+
+    def _show_project_info_modal(self, info: dict) -> str | None:
+        """
+        Modrinth-style interactive project modal with 3 sub-tabs:
+          1: Description  |  2: Versions (Enter to install chosen version)  |  3: Links & Details
+        Returns an install_spec if the user chooses to install a specific version, else None.
+        """
+        sub_tab = 0
+        scroll = 0
+        ver_idx = 0
+        versions = info.get("recent_versions") or []
+        last_size = (self.term.width, self.term.height)
+        dirty = True
+
+        while True:
+            cur_size = (self.term.width, self.term.height)
+            if cur_size != last_size:
+                last_size = cur_size
+                dirty = True
+            bw = min(96, max(44, cur_size[0] - 5))
+            view_h = max(8, cur_size[1] - 9)
+
+            if dirty:
+                header_lines: list[tuple[str, str]] = [
+                    (
+                        f"  {info.get('title', '?')}  |  by {info.get('author') or (info.get('creators') or ['?'])[0]}  |  "
+                        f"DL: {format_compact_count(info.get('downloads'))}  |  Follows: {format_compact_count(info.get('follows'))}",
+                        "1;97;40",
+                    ),
+                    (
+                        "  " + "   ".join(
+                            f"[{lbl}]" if i == sub_tab else f" {lbl} "
+                            for i, lbl in enumerate(("1:Description", f"2:Versions ({len(versions)})", "3:Details & Links"))
+                        ),
+                        "1;36;40",
+                    ),
+                    ("  " + "-" * (bw - 6), "90;40"),
+                ]
+
+                body: list[tuple[str, str]] = []
+                if sub_tab == 0:
+                    md_src = info.get("body") or info.get("description") or ""
+                    wrapped = _markdown_to_lines(md_src, bw - 6)
+                    max_scroll = max(0, len(wrapped) - view_h)
+                    scroll = min(scroll, max_scroll)
+                    for ln in wrapped[scroll : scroll + view_h]:
+                        body.append((f"  {ln}", "37;40"))
+                elif sub_tab == 1:
+                    if not versions:
+                        body.append(("  No versions list available for this source.", "37;40"))
+                    else:
+                        ver_idx = min(ver_idx, len(versions) - 1)
+                        list_h = max(4, view_h - 4)
+                        start = max(0, ver_idx - list_h // 2)
+                        for idx in range(start, min(len(versions), start + list_h)):
+                            v = versions[idx]
+                            mark = "> " if idx == ver_idx else "  "
+                            v_ld = ",".join(v.get("loaders") or []) or "-"
+                            v_mc = ",".join((v.get("mc") or [])[-3:]) or "-"
+                            row = (
+                                f"  {mark}{_pad_cell(str(v.get('version') or '?'), 24)} "
+                                f"{_pad_cell(str(v.get('version_type', 'rel')), 8)} "
+                                f"{_pad_cell(v_ld, 16)} {_pad_cell(v_mc, 16)} {v.get('date', '-')}"
+                            )
+                            body.append((row, "1;30;42" if idx == ver_idx else "37;40"))
+                        sel_v = versions[ver_idx]
+                        body.append(("  " + "-" * (bw - 6), "90;40"))
+                        chg = _markdown_to_lines(sel_v.get("changelog") or "(No changelog)", bw - 6)
+                        for ln in chg[:3]:
+                            body.append((f"  {ln}", "36;40"))
+                else:
+                    det_lines = [
+                        f"Install Spec : {info.get('install_spec', '-')}",
+                        f"Type         : {info.get('project_type', '-')}",
+                        f"Creators     : {', '.join(info.get('creators') or [info.get('author') or '?'])}",
+                        f"Loaders      : {', '.join(info.get('loaders') or ['-'])}",
+                        f"MC Versions  : {', '.join((info.get('game_versions') or ['-'])[-12:])}",
+                        f"Categories   : {', '.join(str(c) for c in (info.get('categories') or ['-']))}",
+                        f"Environment  : client={info.get('client_side', '?')} / server={info.get('server_side', '?')}",
+                        f"License      : {info.get('license') or '-'}",
+                        f"Published    : {info.get('published') or '-'}   Updated: {info.get('updated') or '-'}",
+                        f"Page URL     : {info.get('url') or '-'}",
+                    ]
+                    for k, u in (info.get("links") or {}).items():
+                        det_lines.append(f"Link ({k:<7}): {u}")
+                    for ln in det_lines[:view_h]:
+                        body.append((f"  {ln}", "37;40"))
+
+                while len(body) < view_h:
+                    body.append(("", "37;40"))
+
+                hint = (
+                    "  1-3/Tab:Section | Up/Down:Select | Enter:Install Version | Esc:Close"
+                    if sub_tab == 1
+                    else "  1-3/Tab:Section | Up/Down:Scroll | Enter:Install Latest | Esc:Close"
+                )
+                ov = self._build_box_overlay(
+                    f"Project Info [{info.get('source', '?')}]",
+                    header_lines + body + [(hint, "90;40")],
+                    box_w=bw,
+                )
+                self._draw_frame(overlay=ov)
+                dirty = False
+
+            ev = self.term.read_key(timeout=0.25)
+            if ev is None:
+                continue
+            if ev.name == "KEY_ESCAPE" or ev.text.lower() == "q":
+                return None
+            if ev.name == "KEY_TAB":
+                sub_tab = (sub_tab + 1) % 3
+                scroll = 0
+                dirty = True
+            elif ev.text in ("1", "2", "3"):
+                sub_tab = int(ev.text) - 1
+                scroll = 0
+                dirty = True
+            elif ev.name == "KEY_UP" or ev.text == "k":
+                if sub_tab == 1 and versions:
+                    ver_idx = (ver_idx - 1) % len(versions)
+                elif scroll > 0:
+                    scroll -= 1
+                dirty = True
+            elif ev.name == "KEY_DOWN" or ev.text == "j":
+                if sub_tab == 1 and versions:
+                    ver_idx = (ver_idx + 1) % len(versions)
+                else:
+                    scroll += 1
+                dirty = True
+            elif ev.name == "KEY_ENTER":
+                if sub_tab == 1 and versions:
+                    return versions[ver_idx].get("install_spec") or info.get("install_spec")
+                return info.get("install_spec")
+
+    def _run_suspended(self, fn, pause_after: bool = True) -> None:
+        """Temporarily exits the TUI alternate screen to run interactive/launch tasks cleanly."""
+        self.term.exit()
+        try:
+            fn()
+        except KeyboardInterrupt:
+            print("\n[TUI] Interrupted.")
+        except Exception as exc:
+            print(f"\n[ERROR] {exc}")
+        finally:
+            if pause_after:
+                try:
+                    input("\nPress Enter to return to TUI...")
+                except (EOFError, KeyboardInterrupt):
+                    pass
+            self.term.enter()
+            self._reload_profiles(self.active_profile_name)
+            self._refresh_diagnostics()
+
+    # ---- Tab action handlers ----
+
+    def _do_search(self) -> None:
+        self.status_msg = f'Searching "{self.search_query or "(browse)"}"...'
+        self._draw_frame()
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        try:
+            res, warns = search_content(
+                query=self.search_query,
+                sources_spec=self.search_source,
+                content_type=self.search_type,
+                mc_version=self.search_mc,
+                loader=self.search_loader,
+                sort_by=self.search_sort,
+                limit=20,
+                page=self.search_page,
+                is_server=is_srv,
+                cf_api_key=self.cf_api_key,
+            )
+            self.search_results = res
+            self.search_warnings = warns
+            self.search_idx = 0
+            self.status_msg = f"Found {len(res)} result(s) (Page {self.search_page})."
+        except Exception as exc:
+            self.status_msg = f"Search error: {exc}"
+
+    def _create_or_edit_profile(self, edit_existing: bool = False) -> None:
+        existing = self._active_profile() if edit_existing else None
+        if edit_existing and not existing:
+            self.status_msg = "No profile selected to edit."
+            return
+
+        if edit_existing:
+            name = self.active_profile_name
+            assert name is not None and existing is not None
+        else:
+            name = self._prompt_input("New Profile Name", "")
+            if not name:
+                return
+            if name in self.profiles:
+                self.status_msg = f"Profile '{name}' already exists."
+                return
+
+        side = self._prompt_choice(
+            "Profile Side",
+            ("client", "server"),
+            "server" if (existing and existing.get("server")) else "client",
+        )
+        if not side:
+            return
+        is_srv = side == "server"
+        loaders = SERVER_LOADERS if is_srv else CLIENT_LOADERS
+        cur_ld = (existing.get("loader") if existing else None) or (
+            DEFAULT_SERVER_LOADER if is_srv else DEFAULT_CLIENT_LOADER
+        )
+        if cur_ld not in loaders:
+            cur_ld = loaders[0]
+        loader = self._prompt_choice("Loader", loaders, cur_ld)
+        if not loader:
+            return
+        mc_ver = self._prompt_input(
+            "Minecraft Version",
+            (existing.get("mc_version") if existing else None) or DEFAULT_MC_VERSION,
+        )
+        if not mc_ver:
+            return
+        default_dir = (existing.get("dir") if existing else None) or str(
+            (Path.cwd() / ("servers" if is_srv else "instances") / sanitize_filename(name))
+        )
+        inst_dir = self._prompt_input("Instance Directory", default_dir)
+        if not inst_dir:
+            return
+        max_mem = self._prompt_input(
+            "Max Memory (-Xmx)",
+            (existing.get("max_mem") if existing else None) or MAX_MEMORY,
+        ) or MAX_MEMORY
+
+        custom_path = existing.get("custom_path") if existing else None
+        if loader == "custom":
+            custom_path = self._prompt_input("Custom Loader Path (.json/.jar/dir)", custom_path or "")
+
+        rec = dict(existing or {})
+        rec.update({
+            "name": name,
+            "server": is_srv,
+            "loader": loader,
+            "mc_version": mc_ver,
+            "dir": str(resolve_path(inst_dir)),
+            "min_mem": rec.get("min_mem") or MIN_MEMORY,
+            "max_mem": max_mem,
+            "custom_path": custom_path,
+        })
+        self.profiles[name] = rec
+        save_saved_profiles(self.meta_dir, self.profiles)
+        self._reload_profiles(select_name=name)
+        self.status_msg = f"Saved profile '{name}' ({side}/{loader}/{mc_ver})."
+
+    def _launch_active_profile(self) -> None:
+        prof = self._active_profile()
+        if not prof:
+            self.status_msg = "No active profile. Press 'n' to create one."
+            return
+
+        def _do_launch() -> None:
+            inst_dir = resolve_path(prof["dir"])
+            if prof.get("server"):
+                build_and_launch_server(
+                    meta_dir=self.meta_dir,
+                    server_dir=inst_dir,
+                    loader=prof.get("loader") or DEFAULT_SERVER_LOADER,
+                    mc_version=prof.get("mc_version") or DEFAULT_MC_VERSION,
+                    loader_version=prof.get("loader_version"),
+                    arclight_loader=prof.get("arclight_loader"),
+                    custom_path=prof.get("custom_path"),
+                    java_path=prof.get("java_path"),
+                    min_memory=prof.get("min_mem") or MIN_MEMORY,
+                    max_memory=prof.get("max_mem") or MAX_MEMORY,
+                    extra_jvm_args=[],
+                    extra_server_args=[],
+                    accept_eula=bool(prof.get("accept_eula")),
+                    server_port=prof.get("server_port"),
+                    port_forward=bool(prof.get("port_forward")),
+                    tunnel=prof.get("tunnel"),
+                )
+            else:
+                if prof.get("offline"):
+                    off = str(prof["offline"])
+                    auth = {
+                        "username": off,
+                        "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{off}").hex,
+                        "access_token": "0",
+                        "user_type": "legacy",
+                    }
+                else:
+                    auth = authenticate(self.meta_dir, client_id=DEFAULT_MS_CLIENT_ID)
+                build_and_launch_client(
+                    meta_dir=self.meta_dir,
+                    profile_dir=inst_dir,
+                    loader=prof.get("loader") or DEFAULT_CLIENT_LOADER,
+                    mc_version=prof.get("mc_version") or DEFAULT_MC_VERSION,
+                    loader_version=prof.get("loader_version"),
+                    custom_path=prof.get("custom_path"),
+                    custom_main_class=None,
+                    java_path=prof.get("java_path"),
+                    username=auth["username"],
+                    player_uuid=auth["uuid"],
+                    access_token=auth["access_token"],
+                    user_type=auth.get("user_type", "msa"),
+                    min_memory=prof.get("min_mem") or MIN_MEMORY,
+                    max_memory=prof.get("max_mem") or MAX_MEMORY,
+                    extra_jvm_args=[],
+                    extra_game_args=[],
+                )
+
+        self._run_suspended(_do_launch, pause_after=True)
+        self.status_msg = f"Finished running '{self.active_profile_name}'."
+
+    def _install_spec_into_active(self, spec: str, ctype: str = "auto") -> None:
+        prof = self._active_profile()
+        inst_dir = self._active_instance_dir()
+        is_srv = bool(prof.get("server")) if prof else False
+        mc_v = self.search_mc or (prof.get("mc_version") if prof else DEFAULT_MC_VERSION)
+        ld = self.search_loader or (prof.get("loader") if prof else DEFAULT_CLIENT_LOADER)
+
+        def _do_install() -> None:
             install_content_spec(
-                raw_spec=target["install_spec"],
-                instance_dir=target_dir,
-                content_type=(
-                    args.content_type
-                    if normalize_content_type(args.content_type) != "auto"
-                    else target["content_type"]
-                ),
-                mc_version=resolved_mc,
-                loader=install_loader,
-                is_server=is_server,
+                raw_spec=spec,
+                instance_dir=inst_dir,
+                content_type=ctype,
+                mc_version=mc_v,
+                loader=ld,
+                is_server=is_srv,
+                mods_cache_dir=self.mods_cache_dir,
+                cf_api_key=self.cf_api_key,
+            )
+
+        self._run_suspended(_do_install, pause_after=True)
+        self._refresh_installed()
+        self.status_msg = f"Installed {spec} into {inst_dir.name}."
+
+    def _handle_key(self, ev: _KeyEvent) -> bool:
+        """Handles a single keystroke. Returns True if screen should redraw."""
+        ch = ev.text
+        name = ev.name
+
+        # Global keys
+        if ch == "q":
+            self.running = False
+            return False
+        if ch == "?":
+            self._show_text_modal(
+                "TUI Keyboard Shortcuts",
+                [
+                    "Global:",
+                    "  1-5 / Tab / Shift-Tab : Switch tabs",
+                    "  Up/Down or j/k        : Move selection",
+                    "  ?                     : Show this help",
+                    "  q                     : Quit TUI",
+                    "",
+                    "Profiles Tab:",
+                    "  Enter                 : Launch selected client or server",
+                    "  n / e / d             : New / Edit / Delete profile",
+                    "  p / t / a             : Toggle server PortFwd / Tunnel / EULA",
+                    "  o                     : Set/clear client offline username",
+                    "",
+                    "Search Tab:",
+                    "  /                     : Enter search query",
+                    "  Enter / i             : Install selected / Open Project Info",
+                    "  t / s / o / v / L     : Change Type / Source / Sort / MC / Loader",
+                    "  [ / ]                 : Previous / Next page",
+                ],
+            )
+            return True
+        if name == "KEY_TAB":
+            self.tab = (self.tab + 1) % len(self.TABS)
+            return True
+        if name == "KEY_BTAB":
+            self.tab = (self.tab - 1) % len(self.TABS)
+            return True
+        if ch in ("1", "2", "3", "4", "5"):
+            self.tab = int(ch) - 1
+            return True
+
+        # Tab 0: Profiles
+        if self.tab == 0:
+            if (name == "KEY_UP" or ch == "k") and self.profile_names:
+                self.profile_idx = (self.profile_idx - 1) % len(self.profile_names)
+                self.active_profile_name = self.profile_names[self.profile_idx]
+                self._sync_search_context_from_active()
+                self._refresh_installed()
+                return True
+            if (name == "KEY_DOWN" or ch == "j") and self.profile_names:
+                self.profile_idx = (self.profile_idx + 1) % len(self.profile_names)
+                self.active_profile_name = self.profile_names[self.profile_idx]
+                self._sync_search_context_from_active()
+                self._refresh_installed()
+                return True
+            if ch in ("n", "N"):
+                self._create_or_edit_profile(edit_existing=False)
+                return True
+            if ch in ("e", "E"):
+                self._create_or_edit_profile(edit_existing=True)
+                return True
+            if ch == "d" and self.active_profile_name:
+                if self._prompt_confirm("Delete Profile", f"Remove saved profile '{self.active_profile_name}' (files kept)?"):
+                    del self.profiles[self.active_profile_name]
+                    save_saved_profiles(self.meta_dir, self.profiles)
+                    self._reload_profiles()
+                    self.status_msg = "Profile removed from launcher list."
+                return True
+            if name == "KEY_ENTER":
+                self._launch_active_profile()
+                return True
+            prof = self._active_profile()
+            if prof and ch == "p" and prof.get("server"):
+                prof["port_forward"] = not bool(prof.get("port_forward"))
+                save_saved_profiles(self.meta_dir, self.profiles)
+                self.status_msg = f"Port forwarding: {'ON' if prof['port_forward'] else 'OFF'}"
+                return True
+            if prof and ch == "a" and prof.get("server"):
+                prof["accept_eula"] = not bool(prof.get("accept_eula"))
+                save_saved_profiles(self.meta_dir, self.profiles)
+                self.status_msg = f"Auto-accept EULA: {'ON' if prof['accept_eula'] else 'OFF'}"
+                return True
+            if prof and ch == "t" and prof.get("server"):
+                opts = ("off",) + TUNNEL_PROVIDERS
+                cur = prof.get("tunnel") or "off"
+                picked = self._prompt_choice("Port Tunnel Provider", opts, cur)
+                if picked is not None:
+                    prof["tunnel"] = None if picked == "off" else picked
+                    save_saved_profiles(self.meta_dir, self.profiles)
+                    self.status_msg = f"Tunnel provider set to: {picked}"
+                return True
+            if prof and ch == "o" and not prof.get("server"):
+                off = self._prompt_input("Offline Username (blank = Microsoft Login)", prof.get("offline") or "")
+                if off is not None:
+                    prof["offline"] = off or None
+                    save_saved_profiles(self.meta_dir, self.profiles)
+                    self.status_msg = f"Offline mode: {off or 'disabled (Microsoft)'}"
+                return True
+            return False
+
+        # Tab 1: Search
+        if self.tab == 1:
+            if (name == "KEY_UP" or ch == "k") and self.search_results:
+                self.search_idx = (self.search_idx - 1) % len(self.search_results)
+                return True
+            if (name == "KEY_DOWN" or ch == "j") and self.search_results:
+                self.search_idx = (self.search_idx + 1) % len(self.search_results)
+                return True
+            if ch == "/":
+                q = self._prompt_input("Search Query (blank to browse)", self.search_query)
+                if q is not None:
+                    self.search_query = q
+                    self.search_page = 1
+                    self._do_search()
+                return True
+            if ch == "t":
+                picked = self._prompt_choice("Content Type", CONTENT_TYPES, self.search_type)
+                if picked:
+                    self.search_type = picked
+                    self.search_page = 1
+                    self._do_search()
+                return True
+            if ch == "s":
+                picked = self._prompt_choice("Search Source", SEARCH_SOURCES, self.search_source)
+                if picked:
+                    self.search_source = picked
+                    self.search_page = 1
+                    self._do_search()
+                return True
+            if ch == "o":
+                picked = self._prompt_choice("Sort By", SEARCH_SORT_OPTIONS, self.search_sort)
+                if picked:
+                    self.search_sort = picked
+                    self.search_page = 1
+                    self._do_search()
+                return True
+            if ch == "v":
+                val = self._prompt_input("Minecraft Version (blank = any)", self.search_mc or "")
+                if val is not None:
+                    self.search_mc = val or None
+                    self.search_page = 1
+                    self._do_search()
+                return True
+            if ch in ("L", "l"):
+                val = self._prompt_input("Loader Filter (blank = any)", self.search_loader or "")
+                if val is not None:
+                    self.search_loader = val.lower() or None
+                    self.search_page = 1
+                    self._do_search()
+                return True
+            if ch == "[" and self.search_page > 1:
+                self.search_page -= 1
+                self._do_search()
+                return True
+            if ch == "]":
+                self.search_page += 1
+                self._do_search()
+                return True
+            if ch == "i" and self.search_results:
+                item = self.search_results[self.search_idx]
+                self.status_msg = f"Loading details for {item['title']}..."
+                self._draw_frame()
+                try:
+                    info = inspect_content_info(item["install_spec"], cf_api_key=self.cf_api_key)
+                    chosen_spec = self._show_project_info_modal(info)
+                    if chosen_spec:
+                        self._install_spec_into_active(chosen_spec, item.get("content_type") or self.search_type)
+                except Exception as exc:
+                    self.status_msg = f"Info error: {exc}"
+                return True
+            if name == "KEY_ENTER" and self.search_results:
+                item = self.search_results[self.search_idx]
+                self._install_spec_into_active(
+                    item["install_spec"], item.get("content_type") or self.search_type
+                )
+                return True
+            return False
+
+        # Tab 2: Installed
+        if self.tab == 2:
+            if (name == "KEY_UP" or ch == "k") and self.installed_items:
+                self.installed_idx = (self.installed_idx - 1) % len(self.installed_items)
+                return True
+            if (name == "KEY_DOWN" or ch == "j") and self.installed_items:
+                self.installed_idx = (self.installed_idx + 1) % len(self.installed_items)
+                return True
+            if ch == "r":
+                self._refresh_installed()
+                self.status_msg = "Refreshed installed content list."
+                return True
+            if ch == "a":
+                spec = self._prompt_input("Install Spec (e.g. modrinth:sodium, hangar:ViaVersion)", "")
+                if spec:
+                    self._install_spec_into_active(spec)
+                return True
+            if ch == "d" and self.installed_items:
+                entry = self.installed_items[self.installed_idx]
+                if self._prompt_confirm("Uninstall", f"Uninstall '{entry.get('title')}'?"):
+                    try:
+                        uninstall_content(self._active_instance_dir(), entry.get("key") or entry.get("title"))
+                        self._refresh_installed()
+                        self.status_msg = f"Uninstalled {entry.get('title')}."
+                    except Exception as exc:
+                        self.status_msg = f"Uninstall error: {exc}"
+                return True
+            return False
+
+        # Tab 3: Modpacks
+        if self.tab == 3:
+            if ch == "m":
+                src = self._prompt_input("Modpack Path or URL (.mrpack / .zip)", self.modpack_source or "")
+                if src:
+                    self.status_msg = "Inspecting modpack..."
+                    self._draw_frame()
+                    tmp_path = None
+                    is_tmp = False
+                    try:
+                        info, tmp_path, is_tmp = inspect_modpack_source(src)
+                        self.modpack_source = src
+                        self.modpack_info = info
+                        self.status_msg = f"Loaded {info['format_label']}: {info['name']}"
+                    except Exception as exc:
+                        self.status_msg = f"Modpack error: {exc}"
+                    finally:
+                        if is_tmp and tmp_path and tmp_path.exists():
+                            tmp_path.unlink(missing_ok=True)
+                return True
+            if ch == "i" and self.modpack_source:
+                inst_dir = self._active_instance_dir()
+                prof = self._active_profile()
+                is_srv = bool(prof.get("server")) if prof else False
+                self._run_suspended(
+                    lambda: install_modpack(
+                        self.modpack_source or "",
+                        inst_dir,
+                        cf_api_key=self.cf_api_key,
+                        mods_cache_dir=self.mods_cache_dir,
+                        side="server" if is_srv else "client",
+                    )
+                )
+                self.status_msg = f"Installed modpack into {inst_dir.name}."
+                return True
+            if ch == "c" and self.modpack_source and self.modpack_info:
+                pname = self._prompt_input("New Profile Name", self.modpack_info.get("name") or "modpack")
+                if pname:
+                    pdir = str((Path.cwd() / "instances" / sanitize_filename(pname)).resolve())
+                    self.profiles[pname] = {
+                        "name": pname,
+                        "server": False,
+                        "loader": self.modpack_info.get("loader") or DEFAULT_CLIENT_LOADER,
+                        "loader_version": self.modpack_info.get("loader_version"),
+                        "mc_version": self.modpack_info.get("mc_version") or DEFAULT_MC_VERSION,
+                        "dir": pdir,
+                        "min_mem": MIN_MEMORY,
+                        "max_mem": MAX_MEMORY,
+                    }
+                    save_saved_profiles(self.meta_dir, self.profiles)
+                    self._reload_profiles(select_name=pname)
+                    self._run_suspended(
+                        lambda: install_modpack(
+                            self.modpack_source or "",
+                            Path(pdir),
+                            cf_api_key=self.cf_api_key,
+                            mods_cache_dir=self.mods_cache_dir,
+                            side="client",
+                        )
+                    )
+                    self.status_msg = f"Created & installed profile '{pname}'."
+                return True
+            return False
+
+        # Tab 4: Account & Tools
+        if self.tab == 4:
+            if ch in ("l", "R"):
+                force = ch == "R"
+                self._run_suspended(
+                    lambda: authenticate(self.meta_dir, client_id=DEFAULT_MS_CLIENT_ID, force_reauth=force)
+                )
+                self.status_msg = "Authentication complete."
+                return True
+            if ch == "x":
+                auth_file = self.meta_dir / "auth_cache.json"
+                if auth_file.is_file():
+                    auth_file.unlink(missing_ok=True)
+                    self._refresh_diagnostics()
+                    self.status_msg = "Logged out (removed auth_cache.json)."
+                else:
+                    self.status_msg = "No cached Microsoft session found."
+                return True
+            if ch == "c":
+                if self._prompt_confirm("Clear Mods Cache", f"Delete all files in {self.mods_cache_dir}?"):
+                    if self.mods_cache_dir.is_dir():
+                        shutil.rmtree(self.mods_cache_dir, ignore_errors=True)
+                    self._refresh_diagnostics()
+                    self.status_msg = "Cleared ~/.mcmodscache."
+                return True
+            if ch == "C":
+                inst_cache = self.meta_dir / "installers"
+                if self._prompt_confirm("Clear Installers Cache", f"Delete {inst_cache}?"):
+                    if inst_cache.is_dir():
+                        shutil.rmtree(inst_cache, ignore_errors=True)
+                    self._refresh_diagnostics()
+                    self.status_msg = "Cleared installers cache."
+                return True
+            if ch == "r":
+                self._refresh_diagnostics()
+                self.status_msg = "Diagnostics refreshed."
+                return True
+            return False
+
+        return False
+
+    def run(self) -> int:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            raise RuntimeError("TUI mode requires an interactive terminal (TTY).")
+        self.term.enter()
+        try:
+            last_size = (self.term.width, self.term.height)
+            dirty = True
+            while self.running:
+                cur_size = (self.term.width, self.term.height)
+                if cur_size != last_size:
+                    last_size = cur_size
+                    dirty = True
+                if dirty:
+                    self._draw_frame()
+                    dirty = False
+                ev = self.term.read_key(timeout=0.25)
+                if ev is None:
+                    continue
+                if self._handle_key(ev):
+                    dirty = True
+            return 0
+        finally:
+            self.term.exit()
+
+
+def run_tui(
+    meta_dir: Path,
+    mods_cache_dir: Path,
+    cf_api_key: str | None = None,
+    force_stdlib: bool = False,
+) -> int:
+    """Starts the full-screen LauncherTUI using blessed (or pure-stdlib ANSI fallback)."""
+    backend = _create_tui_backend(force_stdlib=force_stdlib)
+    app = LauncherTUI(
+        backend=backend,
+        meta_dir=meta_dir,
+        mods_cache_dir=mods_cache_dir,
+        cf_api_key=cf_api_key,
+    )
+    return app.run()
+
+
+# ============================================================
+# CLI PARSERS (STEP 5 SUBCOMMANDS + LEGACY FLAT FLAGS) & MAIN
+# ============================================================
+
+SUBCOMMANDS = {
+    "play",
+    "server",
+    "install",
+    "search",
+    "info",
+    "list",
+    "remove",
+    "modpack",
+    "auth",
+    "profile",
+    "versions",
+    "cache",
+    "doctor",
+    "wizard",
+    "shell",
+    "tui",
+}
+
+
+def build_legacy_parser() -> argparse.ArgumentParser:
+    """Backwards-compatible flat-flag CLI parser (Steps 1-4)."""
+    p = argparse.ArgumentParser(
+        prog="fabric",
+        description="Cross-platform Minecraft Client & Server Launcher (flat flags).",
+    )
+    p.add_argument("--meta", type=str, default=None, help="Shared metadata directory.")
+    p.add_argument("--profile", type=str, default=None, help="Client profile/instance directory.")
+    p.add_argument("--gamedir", type=str, default=None, help="Sets both --meta and --profile.")
+    p.add_argument("--server", action="store_true", help="Run in dedicated server mode.")
+    p.add_argument("--server-dir", type=str, default=None, help="Server instance directory.")
+    p.add_argument("--loader", type=str, default=None, help="Client or server loader name.")
+    p.add_argument("--mc-version", type=str, default=None, help="Minecraft version (or 'latest').")
+    p.add_argument("--loader-version", "--fabric-loader", dest="loader_version", type=str, default=None)
+    p.add_argument("--arclight-loader", type=str, default=None, choices=ARCLIGHT_MOD_LOADERS)
+    p.add_argument("--custom-path", type=str, default=None, help="Path for --loader custom.")
+    p.add_argument("--custom-main-class", type=str, default=None)
+    p.add_argument("--java-path", type=str, default=None, help="Explicit Java binary/home path.")
+    p.add_argument("--modpack", "--mrpack", dest="modpack", type=str, default=None)
+    p.add_argument("--min-mem", type=str, default=MIN_MEMORY)
+    p.add_argument("--max-mem", type=str, default=MAX_MEMORY)
+    p.add_argument("--extra-jvm-args", type=str, default=None)
+    p.add_argument("--extra-game-args", type=str, default=None)
+    p.add_argument("--offline", type=str, default=None, help="Offline client username.")
+    p.add_argument("--client-id", type=str, default=DEFAULT_MS_CLIENT_ID)
+    p.add_argument("--reauth", action="store_true")
+    p.add_argument("--accept-eula", action="store_true")
+    p.add_argument("--server-port", type=int, default=None)
+    p.add_argument("--gui", action="store_true", help="Show vanilla server GUI window.")
+    p.add_argument("--port-forward", action="store_true", help="Opt-in UPnP/NAT-PMP port forwarding.")
+    p.add_argument("--keep-port-forward", action="store_true")
+    p.add_argument("--tunnel", type=str, default=None, choices=TUNNEL_PROVIDERS)
+    p.add_argument("--tunnel-target", type=str, default=None)
+    p.add_argument("--tunnel-cmd", type=str, default=None)
+    p.add_argument("--install", action="append", default=[], help="Content spec to install (repeatable).")
+    p.add_argument("--content-type", type=str, default="auto")
+    p.add_argument("--source", type=str, default="auto")
+    p.add_argument("--world", type=str, default=None)
+    p.add_argument("--no-deps", action="store_true")
+    p.add_argument("--force-reinstall", action="store_true")
+    p.add_argument("--list-installed", action="store_true")
+    p.add_argument("--uninstall", type=str, default=None)
+    p.add_argument("--launch", action="store_true", help="Launch after installing/picking.")
+    p.add_argument("--search", nargs="?", const="", default=None, help="Search content repositories.")
+    p.add_argument("--search-source", type=str, default="auto")
+    p.add_argument("--category", action="append", default=[])
+    p.add_argument("--author", type=str, default=None)
+    p.add_argument("--min-downloads", type=int, default=0)
+    p.add_argument("--side-filter", type=str, default="any", choices=SIDE_FILTER_OPTIONS)
+    p.add_argument("--open-source", action="store_true")
+    p.add_argument("--license", type=str, default=None)
+    p.add_argument("--include-premium", action="store_true")
+    p.add_argument("--sort", type=str, default="relevance", choices=SEARCH_SORT_OPTIONS)
+    p.add_argument("--sort-order", type=str, default="desc", choices=("asc", "desc"))
+    p.add_argument("--limit", type=int, default=15)
+    p.add_argument("--page", type=int, default=1)
+    p.add_argument("--pick", type=str, default=None)
+    p.add_argument("--no-prompt", action="store_true")
+    p.add_argument("--info", type=str, default=None)
+    p.add_argument("--json", action="store_true", dest="as_json")
+    p.add_argument("--cf-api-key", type=str, default=DEFAULT_CF_API_KEY)
+    p.add_argument("--mods-cache", type=str, default=str(DEFAULT_MODS_CACHE_DIR))
+    p.add_argument("--no-color", action="store_true")
+    p.add_argument("--debug", action="store_true")
+    return p
+
+
+def build_subcommand_parser() -> argparse.ArgumentParser:
+    """Dedicated Step 5 CLI parser with structured subcommands."""
+    p = argparse.ArgumentParser(
+        prog="fabric",
+        description=(
+            f"Cross-Platform Minecraft Launcher CLI v{LAUNCHER_VERSION}\n"
+            "Run with no arguments for the interactive wizard, `fabric tui` for the full-screen TUI,\n"
+            "or `--legacy-help` for backwards-compatible flat flags."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--meta", type=str, default=None, help="Shared metadata directory.")
+    p.add_argument("--mods-cache", type=str, default=str(DEFAULT_MODS_CACHE_DIR))
+    p.add_argument("--cf-api-key", type=str, default=DEFAULT_CF_API_KEY)
+    p.add_argument("--no-color", action="store_true")
+    p.add_argument("--debug", action="store_true")
+    p.add_argument("--legacy-help", action="store_true", help="Show flat-flag help.")
+
+    sub = p.add_subparsers(dest="subcommand", title="Commands")
+
+    # play
+    sp_play = sub.add_parser("play", help="Launch a Minecraft client (or saved profile).")
+    sp_play.add_argument("instance", nargs="?", default=None, help="Optional saved profile name.")
+    sp_play.add_argument("-l", "--loader", type=str, default=None, choices=CLIENT_LOADERS)
+    sp_play.add_argument("-v", "--mc-version", type=str, default=None)
+    sp_play.add_argument("--loader-version", type=str, default=None)
+    sp_play.add_argument("-p", "--profile", "--dir", dest="profile_dir", type=str, default=None)
+    sp_play.add_argument("--modpack", "--mrpack", dest="modpack", type=str, default=None)
+    sp_play.add_argument("--custom-path", type=str, default=None)
+    sp_play.add_argument("--java-path", type=str, default=None)
+    sp_play.add_argument("--min-mem", type=str, default=None)
+    sp_play.add_argument("--max-mem", type=str, default=None)
+    sp_play.add_argument("--offline", type=str, default=None)
+    sp_play.add_argument("--client-id", type=str, default=DEFAULT_MS_CLIENT_ID)
+    sp_play.add_argument("--reauth", action="store_true")
+
+    # server
+    sp_srv = sub.add_parser("server", help="Launch a Minecraft server (or saved server profile).")
+    sp_srv.add_argument("instance", nargs="?", default=None, help="Optional saved server profile name.")
+    sp_srv.add_argument("-l", "--loader", type=str, default=None, choices=SERVER_LOADERS)
+    sp_srv.add_argument("-v", "--mc-version", type=str, default=None)
+    sp_srv.add_argument("--loader-version", type=str, default=None)
+    sp_srv.add_argument("--arclight-loader", type=str, default=None, choices=ARCLIGHT_MOD_LOADERS)
+    sp_srv.add_argument("-d", "--dir", "--server-dir", dest="server_dir", type=str, default=None)
+    sp_srv.add_argument("--modpack", "--mrpack", dest="modpack", type=str, default=None)
+    sp_srv.add_argument("--custom-path", type=str, default=None)
+    sp_srv.add_argument("--java-path", type=str, default=None)
+    sp_srv.add_argument("--min-mem", type=str, default=None)
+    sp_srv.add_argument("--max-mem", type=str, default=None)
+    sp_srv.add_argument("--accept-eula", action="store_true")
+    sp_srv.add_argument("--port", "--server-port", dest="server_port", type=int, default=None)
+    sp_srv.add_argument("--gui", action="store_true")
+    sp_srv.add_argument("--port-forward", action="store_true")
+    sp_srv.add_argument("--keep-port-forward", action="store_true")
+    sp_srv.add_argument("--tunnel", type=str, default=None, choices=TUNNEL_PROVIDERS)
+    sp_srv.add_argument("--tunnel-target", type=str, default=None)
+    sp_srv.add_argument("--tunnel-cmd", type=str, default=None)
+
+    # install
+    sp_inst = sub.add_parser("install", help="Install mods, plugins, packs, shaders, or combos.")
+    sp_inst.add_argument("specs", nargs="+", help="Content specs or URLs.")
+    sp_inst.add_argument("--instance", type=str, default=None, help="Target saved profile name.")
+    sp_inst.add_argument("-p", "-d", "--profile", "--dir", dest="target_dir", type=str, default=None)
+    sp_inst.add_argument("--server", action="store_true")
+    sp_inst.add_argument("-t", "--content-type", type=str, default="auto")
+    sp_inst.add_argument("-s", "--source", type=str, default="auto")
+    sp_inst.add_argument("-l", "--loader", type=str, default=None)
+    sp_inst.add_argument("-v", "--mc-version", type=str, default=None)
+    sp_inst.add_argument("--world", type=str, default=None)
+    sp_inst.add_argument("--no-deps", action="store_true")
+    sp_inst.add_argument("--force-reinstall", action="store_true")
+
+    # search
+    sp_srch = sub.add_parser("search", help="Search repositories with filters, sorting & install.")
+    sp_srch.add_argument("query", nargs="*", help="Search terms (blank to browse).")
+    sp_srch.add_argument("--instance", type=str, default=None)
+    sp_srch.add_argument("-p", "-d", "--profile", "--dir", dest="target_dir", type=str, default=None)
+    sp_srch.add_argument("--server", action="store_true")
+    sp_srch.add_argument("-t", "--content-type", type=str, default="auto")
+    sp_srch.add_argument("-s", "--source", "--search-source", dest="search_source", type=str, default="auto")
+    sp_srch.add_argument("-l", "--loader", type=str, default=None)
+    sp_srch.add_argument("-v", "--mc-version", type=str, default=None)
+    sp_srch.add_argument("--category", action="append", default=[])
+    sp_srch.add_argument("--author", type=str, default=None)
+    sp_srch.add_argument("--min-downloads", type=int, default=0)
+    sp_srch.add_argument("--side-filter", type=str, default="any", choices=SIDE_FILTER_OPTIONS)
+    sp_srch.add_argument("--open-source", action="store_true")
+    sp_srch.add_argument("--license", type=str, default=None)
+    sp_srch.add_argument("--include-premium", action="store_true")
+    sp_srch.add_argument("--sort", type=str, default="relevance", choices=SEARCH_SORT_OPTIONS)
+    sp_srch.add_argument("--sort-order", type=str, default="desc", choices=("asc", "desc"))
+    sp_srch.add_argument("--limit", type=int, default=15)
+    sp_srch.add_argument("--page", type=int, default=1)
+    sp_srch.add_argument("--pick", type=str, default=None)
+    sp_srch.add_argument("--world", type=str, default=None)
+    sp_srch.add_argument("--no-prompt", action="store_true")
+    sp_srch.add_argument("--json", action="store_true", dest="as_json")
+
+    # info
+    sp_info = sub.add_parser("info", help="Inspect detailed metadata for a project.")
+    sp_info.add_argument("spec", type=str)
+    sp_info.add_argument("--json", action="store_true", dest="as_json")
+
+    # list / remove
+    sp_list = sub.add_parser("list", help="List tracked installed content in an instance.")
+    sp_list.add_argument("--instance", type=str, default=None)
+    sp_list.add_argument("-p", "-d", "--profile", "--dir", dest="target_dir", type=str, default=None)
+    sp_list.add_argument("--json", action="store_true", dest="as_json")
+
+    sp_rem = sub.add_parser("remove", help="Uninstall tracked content from an instance.")
+    sp_rem.add_argument("query", type=str)
+    sp_rem.add_argument("--instance", type=str, default=None)
+    sp_rem.add_argument("-p", "-d", "--profile", "--dir", dest="target_dir", type=str, default=None)
+
+    # modpack
+    sp_mp = sub.add_parser("modpack", help="Inspect or install a modpack archive/URL.")
+    mp_sub = sp_mp.add_subparsers(dest="mp_cmd", required=True)
+    mp_insp = mp_sub.add_parser("inspect", help="Inspect modpack metadata.")
+    mp_insp.add_argument("source", type=str)
+    mp_insp.add_argument("--json", action="store_true", dest="as_json")
+    mp_inst = mp_sub.add_parser("install", help="Install modpack into a directory.")
+    mp_inst.add_argument("source", type=str)
+    mp_inst.add_argument("-p", "-d", "--dir", dest="target_dir", type=str, required=True)
+    mp_inst.add_argument("--server", action="store_true")
+
+    # auth
+    sp_auth = sub.add_parser("auth", help="Manage Microsoft account login session.")
+    auth_sub = sp_auth.add_subparsers(dest="auth_cmd", required=True)
+    a_login = auth_sub.add_parser("login", help="Sign in with Microsoft.")
+    a_login.add_argument("--reauth", action="store_true")
+    a_login.add_argument("--client-id", type=str, default=DEFAULT_MS_CLIENT_ID)
+    auth_sub.add_parser("status", help="Show cached authentication status.")
+    auth_sub.add_parser("logout", help="Delete cached Microsoft session.")
+
+    # profile
+    sp_prof = sub.add_parser("profile", help="Manage saved client & server profiles.")
+    pr_sub = sp_prof.add_subparsers(dest="prof_cmd", required=True)
+    pr_list = pr_sub.add_parser("list", help="List saved profiles.")
+    pr_list.add_argument("--json", action="store_true", dest="as_json")
+    pr_create = pr_sub.add_parser("create", help="Create or update a saved profile.")
+    pr_create.add_argument("name", type=str)
+    pr_create.add_argument("--server", action="store_true")
+    pr_create.add_argument("-l", "--loader", type=str, default=None)
+    pr_create.add_argument("-v", "--mc-version", type=str, default=DEFAULT_MC_VERSION)
+    pr_create.add_argument("--loader-version", type=str, default=None)
+    pr_create.add_argument("-d", "--dir", dest="target_dir", type=str, required=True)
+    pr_create.add_argument("--min-mem", type=str, default=MIN_MEMORY)
+    pr_create.add_argument("--max-mem", type=str, default=MAX_MEMORY)
+    pr_create.add_argument("--offline", type=str, default=None)
+    pr_show = pr_sub.add_parser("show", help="Show profile JSON.")
+    pr_show.add_argument("name", type=str)
+    pr_del = pr_sub.add_parser("delete", help="Delete saved profile entry.")
+    pr_del.add_argument("name", type=str)
+
+    # versions
+    sp_ver = sub.add_parser("versions", help="List available versions for MC/loaders.")
+    sp_ver.add_argument("kind", choices=("mc", "fabric", "quilt", "forge", "neoforge", "paper"))
+    sp_ver.add_argument("mc_version", nargs="?", default=None)
+    sp_ver.add_argument("--limit", type=int, default=20)
+    sp_ver.add_argument("--json", action="store_true", dest="as_json")
+
+    # cache
+    sp_cache = sub.add_parser("cache", help="Inspect or clear launcher caches.")
+    c_sub = sp_cache.add_subparsers(dest="cache_cmd", required=True)
+    c_sub.add_parser("info", help="Show cache sizes.")
+    c_clr = c_sub.add_parser("clear", help="Clear mods or installers cache.")
+    c_clr.add_argument("target", choices=("mods", "installers", "all"), default="mods", nargs="?")
+
+    # doctor, wizard, shell, tui
+    sub.add_parser("doctor", help="Check Java, Git, tunnels, caches, and local launchers.")
+    sub.add_parser("wizard", help="Run the interactive step-by-step setup wizard.")
+    sub.add_parser("shell", help="Start an interactive `mc>` CLI shell REPL.")
+    sp_tui = sub.add_parser("tui", help="Launch the full-screen interactive Terminal UI.")
+    sp_tui.add_argument("--no-blessed", action="store_true", help="Force pure-stdlib ANSI backend.")
+
+    return p
+
+
+def _dispatch_legacy(argv: list[str]) -> int:
+    """Handles flat-flag invocations from Steps 1-4."""
+    args = build_legacy_parser().parse_args(argv)
+    init_cli_color(no_color=args.no_color)
+
+    base_dir = resolve_path(args.gamedir) if args.gamedir else DEFAULT_MC_DIR.resolve()
+    meta_dir = resolve_path(args.meta) if args.meta else base_dir
+    mods_cache_dir = resolve_path(args.mods_cache) if args.mods_cache else DEFAULT_MODS_CACHE_DIR
+    instance_dir = (
+        resolve_path(args.server_dir)
+        if (args.server and args.server_dir)
+        else (
+            DEFAULT_SERVER_DIR.resolve()
+            if (args.server and not args.profile and not args.gamedir)
+            else (resolve_path(args.profile) if args.profile else base_dir)
+        )
+    )
+
+    if args.info:
+        info = inspect_content_info(args.info, cf_api_key=args.cf_api_key)
+        if args.as_json:
+            print(json.dumps(info, indent=2))
+        else:
+            print_content_info(info)
+        return 0
+
+    if args.list_installed:
+        return list_installed_content(instance_dir)
+
+    if args.uninstall:
+        return uninstall_content(instance_dir, args.uninstall)
+
+    loader = args.loader or (DEFAULT_SERVER_LOADER if args.server else DEFAULT_CLIENT_LOADER)
+    mc_ver = args.mc_version
+    loader_ver = args.loader_version
+
+    if args.search is not None:
+        if args.as_json or args.no_prompt or args.pick:
+            results, warnings = search_content(
+                query=args.search,
+                sources_spec=args.search_source,
+                content_type=args.content_type,
+                mc_version=mc_ver,
+                loader=args.loader,
+                categories=args.category,
+                author=args.author,
+                min_downloads=args.min_downloads,
+                side_filter=args.side_filter,
+                open_source=args.open_source,
+                license_filter=args.license,
+                include_premium=args.include_premium,
+                sort_by=args.sort,
+                sort_order=args.sort_order,
+                limit=args.limit,
+                page=args.page,
+                is_server=args.server,
+                cf_api_key=args.cf_api_key,
+            )
+            if args.as_json:
+                print(json.dumps({"results": results, "warnings": warnings}, indent=2))
+                return 0
+            print_search_results(results, args.search, args.page, args.sort, args.sort_order, warnings)
+            if args.pick:
+                if not results:
+                    raise RuntimeError("No search results available to install with --pick.")
+                for idx in parse_pick_selection(args.pick, len(results)):
+                    it = results[idx - 1]
+                    install_content_spec(
+                        raw_spec=it["install_spec"],
+                        instance_dir=instance_dir,
+                        content_type=it.get("content_type") or args.content_type,
+                        mc_version=mc_ver,
+                        loader=args.loader,
+                        is_server=args.server,
+                        world=args.world,
+                        resolve_deps=not args.no_deps,
+                        force_reinstall=args.force_reinstall,
+                        mods_cache_dir=mods_cache_dir,
+                        cf_api_key=args.cf_api_key,
+                    )
+            if not args.launch:
+                return 0
+        else:
+            return run_interactive_search(
+                query=args.search,
+                instance_dir=instance_dir,
+                sources_spec=args.search_source,
+                content_type=args.content_type,
+                mc_version=mc_ver,
+                loader=args.loader,
+                categories=args.category,
+                author=args.author,
+                min_downloads=args.min_downloads,
+                side_filter=args.side_filter,
+                open_source=args.open_source,
+                license_filter=args.license,
+                include_premium=args.include_premium,
+                sort_by=args.sort,
+                sort_order=args.sort_order,
+                limit=args.limit,
+                page=args.page,
+                is_server=args.server,
                 world=args.world,
                 resolve_deps=not args.no_deps,
                 force_reinstall=args.force_reinstall,
                 mods_cache_dir=mods_cache_dir,
                 cf_api_key=args.cf_api_key,
             )
-        print(cli_style("\n[INSTALL] Selected search result(s) installed successfully.", "32"))
 
-    return 0
-
-
-def _cmd_info(args: argparse.Namespace) -> int:
-    """Handler for `info` / `show` / `inspect`."""
-    details = inspect_content_info(
-        args.spec,
-        default_source=args.install_source,
-        cf_api_key=args.cf_api_key,
-    )
-    if args.json_output:
-        print(json.dumps(details, indent=2))
-    else:
-        print_content_info(details)
-    return 0
-
-
-def _cmd_list(args: argparse.Namespace, meta_dir: Path) -> int:
-    """Handler for `list` / `ls` / `installed`."""
-    ctx = _resolve_profile_context(args, meta_dir, default_is_server=bool(args.server))
-    if args.json_output:
-        entries = load_installed_manifest(ctx["target_dir"])
-        print(json.dumps({"directory": str(ctx["target_dir"]), "installed": entries}, indent=2))
-        return 0
-    return list_installed_content(ctx["target_dir"])
-
-
-def _cmd_remove(args: argparse.Namespace, meta_dir: Path) -> int:
-    """Handler for `remove` / `uninstall` / `rm`."""
-    ctx = _resolve_profile_context(args, meta_dir, default_is_server=bool(args.server))
-    for target in args.targets:
-        uninstall_content(ctx["target_dir"], target)
-    return 0
-
-
-def _cmd_modpack(args: argparse.Namespace, meta_dir: Path, mods_cache_dir: Path) -> int:
-    """Handler for `modpack` (`inspect` | `install`)."""
-    action = args.modpack_action
-    if action == "inspect":
-        info, local_path, is_temp = inspect_modpack_source(args.source)
-        try:
-            if args.json_output:
-                print(json.dumps(info, indent=2))
-            else:
-                print()
-                print(cli_style("=" * 60, "36"))
-                print(cli_style(f" Modpack Info: {info['name']}", "1;36"))
-                print(cli_style("=" * 60, "36"))
-                print(f"  Format         : {info['format_label']}")
-                if info.get("version_id"):
-                    print(f"  Pack Version   : {info['version_id']}")
-                print(f"  Minecraft Ver  : {info.get('mc_version') or 'unknown'}")
-                print(f"  Loader         : {info.get('loader') or 'unknown'}")
-                if info.get("loader_version"):
-                    print(f"  Loader Version : {info['loader_version']}")
-                print(cli_style("=" * 60, "36"))
+    if args.install:
+        print()
+        print("=" * 60)
+        print(f" Installing {len(args.install)} Content Item(s)")
+        print("=" * 60)
+        for spec in args.install:
+            install_content_spec(
+                raw_spec=spec,
+                instance_dir=instance_dir,
+                content_type=args.content_type,
+                default_source=args.source,
+                mc_version=mc_ver,
+                loader=args.loader,
+                is_server=args.server,
+                world=args.world,
+                resolve_deps=not args.no_deps,
+                force_reinstall=args.force_reinstall,
+                mods_cache_dir=mods_cache_dir,
+                cf_api_key=args.cf_api_key,
+            )
+        print("\n[INSTALL] All requested content installed successfully.")
+        if not args.launch:
             return 0
-        finally:
-            if is_temp and local_path.exists():
-                local_path.unlink(missing_ok=True)
 
-    if action == "install":
-        ctx = _resolve_profile_context(args, meta_dir, default_is_server=bool(args.server))
-        is_server = ctx["is_server"]
-        target_dir = ctx["target_dir"]
-        info = install_modpack(
-            args.source,
-            target_dir,
+    if args.modpack:
+        pack_info = install_modpack(
+            args.modpack,
+            instance_dir,
             cf_api_key=args.cf_api_key,
             mods_cache_dir=mods_cache_dir,
-            side="server" if is_server else "client",
+            side="server" if args.server else "client",
         )
-        if args.json_output:
-            print(json.dumps(info, indent=2))
-        return 0
+        if not mc_ver and pack_info.get("mc_version"):
+            mc_ver = pack_info["mc_version"]
+        if not args.loader and pack_info.get("loader"):
+            loader = pack_info["loader"]
+        if not loader_ver and pack_info.get("loader_version"):
+            loader_ver = pack_info["loader_version"]
 
-    raise RuntimeError(f"Unknown modpack action: {action}")
+    extra_jvm = shlex.split(args.extra_jvm_args) if args.extra_jvm_args else []
+    extra_game = shlex.split(args.extra_game_args) if args.extra_game_args else []
 
+    if args.server:
+        return build_and_launch_server(
+            meta_dir=meta_dir,
+            server_dir=instance_dir,
+            loader=loader,
+            mc_version=mc_ver,
+            loader_version=loader_ver,
+            arclight_loader=args.arclight_loader,
+            custom_path=args.custom_path,
+            java_path=args.java_path,
+            min_memory=args.min_mem,
+            max_memory=args.max_mem,
+            extra_jvm_args=extra_jvm,
+            extra_server_args=extra_game,
+            accept_eula=args.accept_eula,
+            server_port=args.server_port,
+            show_gui=args.gui,
+            port_forward=args.port_forward,
+            keep_port_forward=args.keep_port_forward,
+            tunnel=args.tunnel,
+            tunnel_target=args.tunnel_target,
+            tunnel_cmd=args.tunnel_cmd,
+            debug=args.debug,
+        )
 
-def _cmd_auth(args: argparse.Namespace, meta_dir: Path) -> int:
-    """Handler for `auth` (`login` | `status` | `logout`)."""
-    cache_path = meta_dir / "auth_cache.json"
-    action = args.auth_action
-
-    if action == "login":
-        session = authenticate(meta_dir, client_id=args.client_id, force_reauth=args.reauth)
-        if args.json_output:
-            safe_out = {
-                "username": session.get("username"),
-                "uuid": session.get("uuid"),
-                "auth_mode": session.get("auth_mode", "live"),
-                "expires_at": session.get("expires_at"),
-            }
-            print(json.dumps(safe_out, indent=2))
-        else:
-            print(cli_style(f"[AUTH] Ready: {session['username']} ({session['uuid']})", "32"))
-        return 0
-
-    if action == "status":
-        status_data: dict = {
-            "logged_in": False,
-            "cache_file": str(cache_path),
+    if args.offline:
+        auth = {
+            "username": args.offline,
+            "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{args.offline}").hex,
+            "access_token": "0",
+            "user_type": "legacy",
         }
-        if cache_path.is_file():
-            try:
-                cached = json.loads(cache_path.read_text(encoding="utf-8"))
-                now = time.time()
-                expires_at = float(cached.get("expires_at") or 0)
-                status_data.update({
-                    "logged_in": bool(cached.get("username")),
-                    "username": cached.get("username"),
-                    "uuid": cached.get("uuid"),
-                    "auth_mode": cached.get("auth_mode", "live"),
-                    "token_valid": expires_at > now + 60,
-                    "has_refresh_token": bool(cached.get("refresh_token")),
-                    "expires_in_minutes": max(0, int((expires_at - now) / 60)),
-                })
-            except Exception as exc:
-                status_data["error"] = str(exc)
+    else:
+        auth = authenticate(meta_dir, client_id=args.client_id, force_reauth=args.reauth)
 
-        if args.json_output:
-            print(json.dumps(status_data, indent=2))
-        else:
-            print()
-            print(cli_style("=" * 60, "36"))
-            print(cli_style(" Authentication Status", "1;36"))
-            print(cli_style("=" * 60, "36"))
-            if not status_data["logged_in"]:
-                print("  Status     : Not signed in")
-                print(f"  Cache File : {cache_path}")
-                print("  Tip        : Run `auth login` to sign in with Microsoft.")
-            else:
-                tok_str = (
-                    cli_style(f"Valid ({status_data['expires_in_minutes']}m remaining)", "32")
-                    if status_data["token_valid"]
-                    else cli_style("Expired (will auto-refresh)", "33")
-                )
-                print(f"  Player     : {status_data['username']}")
-                print(f"  UUID       : {status_data['uuid']}")
-                print(f"  Auth Mode  : {status_data['auth_mode']}")
-                print(f"  Token      : {tok_str}")
-                print(f"  Refresh    : {'Available' if status_data['has_refresh_token'] else 'None'}")
-                print(f"  Cache File : {cache_path}")
-            print(cli_style("=" * 60, "36"))
+    return build_and_launch_client(
+        meta_dir=meta_dir,
+        profile_dir=instance_dir,
+        loader=loader,
+        mc_version=mc_ver,
+        loader_version=loader_ver,
+        custom_path=args.custom_path,
+        custom_main_class=args.custom_main_class,
+        java_path=args.java_path,
+        username=auth["username"],
+        player_uuid=auth["uuid"],
+        access_token=auth["access_token"],
+        user_type=auth.get("user_type", "msa"),
+        min_memory=args.min_mem,
+        max_memory=args.max_mem,
+        extra_jvm_args=extra_jvm,
+        extra_game_args=extra_game,
+        debug=args.debug,
+    )
+
+
+def _dispatch_subcommand(argv: list[str]) -> int:
+    """Handles Step 5 structured CLI subcommands and Step 6 `tui`."""
+    parser = build_subcommand_parser()
+    args = parser.parse_args(argv)
+    init_cli_color(no_color=args.no_color)
+
+    if args.legacy_help:
+        build_legacy_parser().print_help()
         return 0
 
-    if action == "logout":
-        if cache_path.is_file():
-            cache_path.unlink()
-            print(cli_style(f"[AUTH] Logged out and removed {cache_path}.", "32"))
-        else:
-            print("[AUTH] No cached session found.")
-        return 0
-
-    raise RuntimeError(f"Unknown auth action: {action}")
-
-
-def _cmd_profile(args: argparse.Namespace, meta_dir: Path, mods_cache_dir: Path) -> int:
-    """Handler for `profile` (`list` | `create` | `show` | `delete`)."""
-    action = args.profile_action
-    profiles = load_saved_profiles(meta_dir)
-
-    if action == "list":
-        if args.json_output:
-            print(json.dumps(profiles, indent=2))
-            return 0
-        print()
-        print(cli_style("=" * 84, "36"))
-        print(cli_style(f" Saved Profiles ({len(profiles)})  |  Registry: {_profiles_registry_path(meta_dir)}", "1;36"))
-        print(cli_style("=" * 84, "36"))
-        if not profiles:
-            print("  (No saved profiles yet. Create one with: profile create <name> -l fabric -v 1.21.4)")
-            print(cli_style("=" * 84, "36"))
-            return 0
-        print(f"  {'Name':<18} {'Mode':<8} {'Loader':<12} {'MC Ver':<10} {'Directory'}")
-        print("  " + "-" * 80)
-        for name in sorted(profiles.keys(), key=str.lower):
-            p = profiles[name]
-            print(
-                f"  {name:<18} {str(p.get('mode', 'client')):<8} "
-                f"{str(p.get('loader') or '-'):<12} "
-                f"{str(p.get('mc_version') or '-'):<10} {p.get('dir', '-')}"
-            )
-        print(cli_style("=" * 84, "36"))
-        return 0
-
-    if action == "create":
-        name = args.name.strip()
-        if not name or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
-            raise RuntimeError(
-                f"Invalid profile name '{name}'. Use letters, digits, '.', '_', or '-'."
-            )
-        is_server = bool(args.server or (args.loader in ("spigot", "paper", "arclight")))
-        default_root = (
-            (meta_dir / "servers" / "instances" / name)
-            if is_server
-            else (meta_dir / "profiles" / name)
-        )
-        inst_dir = resolve_path(args.dir) if args.dir else default_root.resolve()
-        inst_dir.mkdir(parents=True, exist_ok=True)
-
-        loader = args.loader
-        mc_version = args.mc_version
-        loader_version = args.loader_version
-
-        if args.modpack:
-            pack_info = install_modpack(
-                args.modpack,
-                inst_dir,
-                cf_api_key=args.cf_api_key,
-                mods_cache_dir=mods_cache_dir,
-                side="server" if is_server else "client",
-            )
-            mc_version = mc_version or pack_info.get("mc_version")
-            loader = loader or pack_info.get("loader")
-            loader_version = loader_version or pack_info.get("loader_version")
-
-        loader = loader or (DEFAULT_SERVER_LOADER if is_server else DEFAULT_CLIENT_LOADER)
-        valid_set = SERVER_LOADERS if is_server else CLIENT_LOADERS
-        if loader not in valid_set:
-            raise RuntimeError(
-                f"Loader '{loader}' is not valid for {'server' if is_server else 'client'} profiles. "
-                f"Choose from: {', '.join(valid_set)}."
-            )
-
-        record = {
-            "name": name,
-            "mode": "server" if is_server else "client",
-            "dir": str(inst_dir),
-            "loader": loader,
-            "mc_version": mc_version or DEFAULT_MC_VERSION,
-            "loader_version": loader_version,
-            "arclight_loader": args.arclight_loader,
-            "custom_path": str(resolve_path(args.custom_path)) if args.custom_path else None,
-            "custom_main_class": args.custom_main_class,
-            "java_path": str(resolve_path(args.java_path)) if args.java_path else None,
-            "min_mem": args.min_mem,
-            "max_mem": args.max_mem,
-            "server_port": args.server_port,
-            "offline": args.offline,
-            "extra_jvm_args": args.extra_jvm_args,
-            "extra_game_args": args.extra_game_args,
-            "extra_server_args": args.extra_server_args,
-            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        }
-        profiles[name] = record
-        save_saved_profiles(meta_dir, profiles)
-
-        if args.json_output:
-            print(json.dumps(record, indent=2))
-        else:
-            launch_cmd = f"server {name}" if is_server else f"play {name}"
-            print(cli_style(f"[PROFILE] Saved {record['mode']} profile '{name}' -> {inst_dir}", "32"))
-            print(f"          Loader: {loader} | MC: {record['mc_version']} | Launch with: {launch_cmd}")
-        return 0
-
-    if action == "show":
-        prof = get_saved_profile(meta_dir, args.name)
-        if not prof:
-            raise RuntimeError(f"Profile '{args.name}' not found.")
-        inst_dir = Path(prof["dir"])
-        installed = load_installed_manifest(inst_dir) if inst_dir.is_dir() else []
-        if args.json_output:
-            out = dict(prof)
-            out["installed_count"] = len(installed)
-            print(json.dumps(out, indent=2))
-        else:
-            print()
-            print(cli_style("=" * 64, "36"))
-            print(cli_style(f" Profile: {prof.get('name', args.name)} ({prof.get('mode', 'client')})", "1;36"))
-            print(cli_style("=" * 64, "36"))
-            for key, label in (
-                ("dir", "Directory"),
-                ("loader", "Loader"),
-                ("mc_version", "MC Version"),
-                ("loader_version", "Loader Version"),
-                ("arclight_loader", "Arclight Flavor"),
-                ("custom_path", "Custom Path"),
-                ("java_path", "Java Path"),
-                ("min_mem", "Min Memory"),
-                ("max_mem", "Max Memory"),
-                ("server_port", "Server Port"),
-                ("offline", "Offline User"),
-            ):
-                if prof.get(key) is not None:
-                    print(f"  {label:<15}: {prof[key]}")
-            print(f"  {'Tracked Content':<15}: {len(installed)} item(s)")
-            print(cli_style("=" * 64, "36"))
-        return 0
-
-    if action == "delete":
-        prof = get_saved_profile(meta_dir, args.name)
-        if not prof:
-            raise RuntimeError(f"Profile '{args.name}' not found.")
-        actual_key = next(k for k in profiles if k.lower() == args.name.strip().lower())
-        inst_dir = Path(prof["dir"])
-        del profiles[actual_key]
-        save_saved_profiles(meta_dir, profiles)
-        print(cli_style(f"[PROFILE] Removed '{actual_key}' from profile registry.", "32"))
-        if args.delete_files and inst_dir.is_dir():
-            if inst_dir.resolve() == DEFAULT_MC_DIR.resolve():
-                raise RuntimeError("Refusing to delete default ~/.minecraft directory automatically.")
-            if args.yes or (sys.stdin.isatty() and prompt_yes_no(f"Permanently delete directory {inst_dir}?", default=False)):
-                shutil.rmtree(inst_dir)
-                print(f"[PROFILE] Deleted directory: {inst_dir}")
-        return 0
-
-    raise RuntimeError(f"Unknown profile action: {action}")
-
-
-def _cmd_versions(args: argparse.Namespace) -> int:
-    """Handler for `versions` (mc, fabric, quilt, forge, neoforge, paper)."""
-    target = args.target.lower()
-    mc_ver = args.mc_version
-    limit = max(1, int(args.limit))
-
-    if target == "mc":
-        manifest = get_json(MOJANG_MANIFEST_URL, quiet=True)
-        latest = manifest.get("latest") or {}
-        versions = manifest.get("versions") or []
-        if not args.snapshots:
-            versions = [v for v in versions if v.get("type") == "release"]
-        subset = versions[:limit]
-        if args.json_output:
-            print(json.dumps({"latest": latest, "versions": subset}, indent=2))
-            return 0
-        print()
-        print(cli_style(f" Minecraft Versions (latest release: {latest.get('release')}, snapshot: {latest.get('snapshot')})", "1;36"))
-        print("  " + "-" * 58)
-        for v in subset:
-            rel_date = format_timestamp_date(parse_iso_timestamp(v.get("releaseTime")))
-            print(f"  {v['id']:<20} {v.get('type', '?'):<12} {rel_date}")
-        return 0
-
-    if target == "fabric":
-        if not mc_ver:
-            raise RuntimeError("Specify a Minecraft version: `versions fabric <mc_version>`")
-        entries = get_json(f"{FABRIC_META_URL}/{resolve_mc_version(mc_ver)}", quiet=True)
-        subset = entries[:limit]
-        if args.json_output:
-            print(json.dumps(subset, indent=2))
-            return 0
-        print(cli_style(f"\n Fabric Loader versions for Minecraft {mc_ver}:", "1;36"))
-        for e in subset:
-            ld = e.get("loader") or {}
-            tag = cli_style("stable", "32") if ld.get("stable") else cli_style("beta", "33")
-            print(f"  {ld.get('version', '?'):<18} [{tag}]")
-        return 0
-
-    if target == "quilt":
-        if not mc_ver:
-            raise RuntimeError("Specify a Minecraft version: `versions quilt <mc_version>`")
-        entries = get_json(f"{QUILT_META_URL}/{resolve_mc_version(mc_ver)}", quiet=True)
-        subset = entries[:limit]
-        if args.json_output:
-            print(json.dumps(subset, indent=2))
-            return 0
-        print(cli_style(f"\n Quilt Loader versions for Minecraft {mc_ver}:", "1;36"))
-        for e in subset:
-            ld = e.get("loader") or {}
-            print(f"  {ld.get('version', '?')}")
-        return 0
-
-    if target == "forge":
-        promos = (get_json(FORGE_PROMOS_URL, quiet=True)).get("promos") or {}
-        if mc_ver:
-            resolved = resolve_mc_version(mc_ver)
-            matched = {
-                k: v for k, v in promos.items() if k.startswith(f"{resolved}-")
-            }
-            if args.json_output:
-                print(json.dumps(matched, indent=2))
-                return 0
-            print(cli_style(f"\n Forge promotions for Minecraft {resolved}:", "1;36"))
-            if not matched:
-                print("  (No Forge promotions found for that version.)")
-            for k, v in matched.items():
-                print(f"  {k:<28} -> {v}")
-            return 0
-        grouped: dict[str, dict[str, str]] = {}
-        for k, v in promos.items():
-            if "-" in k:
-                mv, kind = k.rsplit("-", 1)
-                grouped.setdefault(mv, {})[kind] = str(v)
-        sorted_mvs = sorted(grouped.keys(), key=version_sort_key, reverse=True)[:limit]
-        out = {mv: grouped[mv] for mv in sorted_mvs}
-        if args.json_output:
-            print(json.dumps(out, indent=2))
-            return 0
-        print(cli_style("\n Forge Promotions (Recent Minecraft Versions):", "1;36"))
-        for mv in sorted_mvs:
-            rec = grouped[mv].get("recommended", "-")
-            lat = grouped[mv].get("latest", "-")
-            print(f"  {mv:<12} recommended: {rec:<16} latest: {lat}")
-        return 0
-
-    if target == "neoforge":
-        versions = (get_json(NEOFORGE_VERSIONS_URL, quiet=True)).get("versions") or []
-        if mc_ver:
-            resolved = resolve_mc_version(mc_ver)
-            parts = resolved.split(".")
-            prefix = (
-                f"{parts[1]}.{parts[2] if len(parts) >= 3 else '0'}."
-                if len(parts) >= 2 and parts[0] == "1"
-                else f"{resolved}."
-            )
-            versions = [v for v in versions if v.startswith(prefix)]
-        versions.sort(key=version_sort_key, reverse=True)
-        subset = versions[:limit]
-        if args.json_output:
-            print(json.dumps(subset, indent=2))
-            return 0
-        title = f"NeoForge versions for Minecraft {mc_ver}" if mc_ver else "Recent NeoForge versions"
-        print(cli_style(f"\n {title}:", "1;36"))
-        for v in subset:
-            print(f"  {v}")
-        return 0
-
-    if target == "paper":
-        if mc_ver:
-            resolved = resolve_mc_version(mc_ver)
-            try:
-                builds = get_json(f"{PAPER_FILL_V3_URL}/versions/{resolved}/builds", quiet=True)
-                if isinstance(builds, list):
-                    builds.sort(key=lambda b: int(b.get("id", 0)), reverse=True)
-                    subset = builds[:limit]
-                    if args.json_output:
-                        print(json.dumps(subset, indent=2))
-                        return 0
-                    print(cli_style(f"\n PaperMC builds for Minecraft {resolved}:", "1;36"))
-                    for b in subset:
-                        ch = str(b.get("channel", "?"))
-                        dt = format_timestamp_date(parse_iso_timestamp(b.get("time")))
-                        print(f"  build #{b.get('id'):<6} [{ch:<12}] {dt}")
-                    return 0
-            except Exception:
-                pass
-            v2 = get_json(f"{PAPER_API_V2_URL}/versions/{resolved}/builds", quiet=True)
-            subset = list(reversed(v2.get("builds") or []))[:limit]
-            if args.json_output:
-                print(json.dumps(subset, indent=2))
-                return 0
-            print(cli_style(f"\n PaperMC builds for Minecraft {resolved}:", "1;36"))
-            for b in subset:
-                print(f"  build #{b.get('build'):<6} [{b.get('channel', '?')}]")
-            return 0
-
-        # List supported MC versions for Paper
-        mc_list: list[str] = []
-        try:
-            proj = get_json(PAPER_FILL_V3_URL, quiet=True)
-            vmap = proj.get("versions") or {}
-            if isinstance(vmap, dict):
-                for group_vers in vmap.values():
-                    if isinstance(group_vers, list):
-                        mc_list.extend(str(v) for v in group_vers)
-        except Exception:
-            proj_v2 = get_json(PAPER_API_V2_URL, quiet=True)
-            mc_list = [str(v) for v in (proj_v2.get("versions") or [])]
-
-        mc_list.sort(key=version_sort_key, reverse=True)
-        subset = mc_list[:limit]
-        if args.json_output:
-            print(json.dumps(subset, indent=2))
-            return 0
-        print(cli_style("\n PaperMC Supported Minecraft Versions:", "1;36"))
-        for v in subset:
-            print(f"  {v}")
-        return 0
-
-    raise RuntimeError(f"Unsupported versions target: {target}")
-
-
-def _cmd_cache(args: argparse.Namespace, meta_dir: Path, mods_cache_dir: Path) -> int:
-    """Handler for `cache` (`info` | `clear`)."""
-    action = args.cache_action
-    buckets = {
-        "mods_cache": mods_cache_dir,
-        "installers": meta_dir / "installers",
-        "servers_cache": meta_dir / "servers",
-        "libraries": meta_dir / "libraries",
-        "assets": meta_dir / "assets",
-        "runtimes": meta_dir / "runtime",
-    }
-
-    if action == "info":
-        report: dict[str, dict] = {}
-        total_bytes = 0
-        for key, path in buckets.items():
-            cnt, sz = _dir_stats(path)
-            total_bytes += sz
-            report[key] = {"path": str(path), "files": cnt, "bytes": sz, "size": format_bytes(sz)}
-
-        if args.json_output:
-            print(json.dumps({"total_bytes": total_bytes, "caches": report}, indent=2))
-            return 0
-
-        print()
-        print(cli_style("=" * 78, "36"))
-        print(cli_style(f" Launcher Cache Usage (Total: {format_bytes(total_bytes)})", "1;36"))
-        print(cli_style("=" * 78, "36"))
-        for key, info in report.items():
-            print(f"  {key:<15} {info['files']:>6} file(s)  {info['size']:>10}  {info['path']}")
-        print(cli_style("=" * 78, "36"))
-        return 0
-
-    if action == "clear":
-        targets: list[tuple[str, Path]] = []
-        if args.all:
-            targets = [
-                ("mods_cache", mods_cache_dir),
-                ("installers", meta_dir / "installers"),
-                ("servers_cache", meta_dir / "servers"),
-            ]
-        elif args.installers:
-            targets = [("installers", meta_dir / "installers")]
-        else:
-            targets = [("mods_cache", mods_cache_dir)]
-
-        for label, path in targets:
-            if not path.is_dir():
-                print(f"[CACHE] {label} is already empty ({path}).")
-                continue
-            cnt, sz = _dir_stats(path)
-            if not args.yes and sys.stdin.isatty():
-                if not prompt_yes_no(
-                    f"Clear {label} ({cnt} file(s), {format_bytes(sz)} at {path})?",
-                    default=False,
-                ):
-                    print(f"[CACHE] Skipped {label}.")
-                    continue
-            shutil.rmtree(path)
-            print(cli_style(f"[CACHE] Cleared {label} ({cnt} file(s), {format_bytes(sz)}).", "32"))
-        return 0
-
-    raise RuntimeError(f"Unknown cache action: {action}")
-
-
-def _cmd_doctor(args: argparse.Namespace, meta_dir: Path, mods_cache_dir: Path) -> int:
-    """Handler for `doctor` / `status` — inspects environment, Java, tools, auth, and caches."""
-    java_info: dict[str, dict] = {}
-    for major in (21, 17, 8):
-        found = find_existing_java(meta_dir, major)
-        java_info[f"java_{major}"] = (
-            {"found": True, "source": found[1], "path": str(found[0])}
-            if found
-            else {"found": False}
-        )
-
-    git_path = _find_git_executable()
-    meta_dirs = get_launcher_meta_search_dirs(meta_dir)
-    auth_cache = meta_dir / "auth_cache.json"
-    auth_user = None
-    if auth_cache.is_file():
-        try:
-            auth_user = json.loads(auth_cache.read_text(encoding="utf-8")).get("username")
-        except Exception:
-            pass
-
-    profiles = load_saved_profiles(meta_dir)
-    mods_cnt, mods_sz = _dir_stats(mods_cache_dir)
-
-    tools_status: dict[str, str | None] = {}
-    for tool in ("bore", "playit", "ngrok", "cloudflared", "ssh"):
-        found_tool = shutil.which(tool)
-        if not found_tool and tool in ("bore", "playit"):
-            tdir = meta_dir / "tools" / tool
-            if tdir.is_dir():
-                for f in tdir.rglob("*"):
-                    if f.is_file() and tool in f.name.lower():
-                        found_tool = str(f)
-                        break
-        tools_status[tool] = found_tool
-
-    report = {
-        "launcher_version": LAUNCHER_VERSION,
-        "python": platform.python_version(),
-        "os": get_os_name(),
-        "arch": get_os_arch(),
-        "meta_dir": str(meta_dir),
-        "mods_cache": {"path": str(mods_cache_dir), "files": mods_cnt, "size": format_bytes(mods_sz)},
-        "auth_user": auth_user,
-        "saved_profiles": len(profiles),
-        "git": git_path,
-        "java": java_info,
-        "local_launcher_metas": [{"label": lbl, "path": str(p)} for lbl, p in meta_dirs],
-        "tunnel_tools": tools_status,
-    }
-
-    if args.json_output:
-        print(json.dumps(report, indent=2))
-        return 0
-
-    print()
-    print(cli_style("=" * 72, "36"))
-    print(cli_style(f" Minecraft Launcher Doctor (v{LAUNCHER_VERSION})", "1;36"))
-    print(cli_style("=" * 72, "36"))
-    print(f"  Python         : {report['python']} ({report['os']}/{report['arch']})")
-    print(f"  Meta Dir       : {meta_dir}")
-    print(f"  Mods Cache     : {mods_cache_dir} ({mods_cnt} file(s), {format_bytes(mods_sz)})")
-    print(
-        f"  Microsoft Auth : "
-        + (cli_style(f"Signed in as {auth_user}", "32") if auth_user else cli_style("Not signed in", "33"))
-    )
-    print(f"  Saved Profiles : {len(profiles)}")
-    print(
-        f"  Git (Spigot)   : "
-        + (cli_style(git_path, "32") if git_path else cli_style("Not found (optional, only for Spigot BuildTools)", "33"))
-    )
-    print("  Java Runtimes  :")
-    for major in (21, 17, 8):
-        ji = java_info[f"java_{major}"]
-        if ji["found"]:
-            print(f"    - Java {major:<2}    : {cli_style('OK', '32')} ({ji['source']}) -> {ji['path']}")
-        else:
-            print(f"    - Java {major:<2}    : {cli_style('Not installed (auto-downloads via Adoptium when needed)', '33')}")
-    print(f"  Launcher Metas : {len(meta_dirs)} folder(s) detected for file reuse")
-    for lbl, p in meta_dirs:
-        print(f"    - {lbl:<24}: {p}")
-    print("  Tunnel Tools   :")
-    for tool, tpath in tools_status.items():
-        status_str = cli_style(tpath, "32") if tpath else "not installed (auto-downloads for bore/playit)"
-        print(f"    - {tool:<12}: {status_str}")
-    print(cli_style("=" * 72, "36"))
-    return 0
-
-
-def _split_repl_line(line: str) -> list[str]:
-    """Splits a REPL command line while preserving Windows backslashes in paths."""
-    if get_os_name() == "windows":
-        return [strip_quotes(tok) for tok in shlex.split(line, posix=False)]
-    return shlex.split(line, posix=True)
-
-
-def _cmd_shell(meta_dir: Path, mods_cache_dir: Path, cf_api_key: str | None) -> int:
-    """Interactive CLI REPL (`shell` / `repl`) allowing rapid sequential subcommands."""
-    print()
-    print(cli_style("=" * 68, "36"))
-    print(cli_style(f" Minecraft Launcher Interactive CLI Shell (v{LAUNCHER_VERSION})", "1;36"))
-    print(cli_style("=" * 68, "36"))
-    print("  Type any CLI command (e.g. `search sodium`, `profile list`, `doctor`, `help`).")
-    print("  Type `exit` or `quit` (or Ctrl+C / Ctrl+D) to leave.")
-    print()
-
-    while True:
-        try:
-            prompt_str = cli_style("mc> ", "1;32")
-            raw_line = input(prompt_str).strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return 0
-
-        if not raw_line:
-            continue
-        if raw_line.lower() in ("exit", "quit", "q"):
-            return 0
-        if raw_line.lower() in ("clear", "cls"):
-            os.system("cls" if get_os_name() == "windows" else "clear")
-            continue
-
-        try:
-            tokens = _split_repl_line(raw_line)
-        except ValueError as exc:
-            print(cli_style(f"[ERROR] Parse error: {exc}", "31"))
-            continue
-
-        if not tokens:
-            continue
-        if tokens[0].lower() == "help":
-            tokens = ["--help"] if len(tokens) == 1 else [*tokens[1:], "--help"]
-        elif tokens[0].lower() in ("shell", "repl"):
-            print("[SHELL] Already inside the interactive CLI shell.")
-            continue
-
-        # Inject session-level defaults if user didn't override them
-        injected: list[str] = []
-        if "--meta" not in tokens and not any(t.startswith("--meta=") for t in tokens):
-            injected.extend(["--meta", str(meta_dir)])
-        if "--mods-cache" not in tokens and not any(t.startswith("--mods-cache=") for t in tokens):
-            injected.extend(["--mods-cache", str(mods_cache_dir)])
-        if cf_api_key and "--cf-api-key" not in tokens:
-            injected.extend(["--cf-api-key", cf_api_key])
-
-        try:
-            run_cli_subcommand([*injected, *tokens], in_shell=True)
-        except SystemExit:
-            # Keep shell alive after --help or argparse argument error
-            continue
-        except KeyboardInterrupt:
-            print("\n[SHELL] Command cancelled.")
-        except Exception as exc:
-            print(cli_style(f"[ERROR] {exc}", "31"))
-
-
-# ------------------------------------------------------------
-# Dedicated Subcommand Parser Builder & Router
-# ------------------------------------------------------------
-
-CLI_SUBCOMMANDS = {
-    "play", "client", "launch", "run",
-    "server", "srv", "host",
-    "install", "add", "i",
-    "search", "find", "s",
-    "info", "show", "inspect",
-    "list", "ls", "installed",
-    "remove", "uninstall", "rm",
-    "modpack", "pack",
-    "auth", "account", "login",
-    "profile", "instance", "profiles", "inst",
-    "versions", "vers",
-    "cache",
-    "wizard", "interactive",
-    "doctor", "status",
-    "shell", "repl",
-}
-
-
-def build_cli_parser() -> argparse.ArgumentParser:
-    """Builds the Step 5 structured CLI parser with subcommands and short flags."""
-    # Shared global options usable either BEFORE or AFTER the subcommand.
-    # Subparsers use argparse.SUPPRESS so they never clobber root-level values.
-    sub_global = argparse.ArgumentParser(add_help=False)
-    sub_global.add_argument("--meta", type=str, default=argparse.SUPPRESS, help="Shared metadata directory.")
-    sub_global.add_argument("--mods-cache", type=str, default=argparse.SUPPRESS, help="Global mod cache directory.")
-    sub_global.add_argument("--cf-api-key", type=str, default=argparse.SUPPRESS, help="Optional CurseForge API key.")
-    sub_global.add_argument("--no-color", action="store_true", default=argparse.SUPPRESS, help="Disable colored CLI output.")
-    sub_global.add_argument("--debug", action="store_true", default=argparse.SUPPRESS, help="Show launch commands and tracebacks.")
-
-    parser = argparse.ArgumentParser(
-        prog="fabric",
-        description=(
-            f"Cross-Platform Minecraft Client & Server Launcher CLI (v{LAUNCHER_VERSION})\n"
-            "  Client loaders : vanilla, fabric, forge, neoforge, quilt, custom\n"
-            "  Server loaders : vanilla, fabric, forge, neoforge, spigot, paper, arclight, custom\n"
-            "  Content sources: modrinth, curseforge, hangar, spiget, github, url, local\n\n"
-            "Run with no arguments for the interactive wizard, or use `--legacy-help` for flat flags."
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {LAUNCHER_VERSION}")
-    parser.add_argument("--meta", type=str, default=None, help="Shared metadata directory (default: ~/.minecraft).")
-    parser.add_argument("--mods-cache", type=str, default=str(DEFAULT_MODS_CACHE_DIR), help="Global mod/content download cache.")
-    parser.add_argument("--cf-api-key", type=str, default=DEFAULT_CF_API_KEY, help="Optional CurseForge API key (or CF_API_KEY env).")
-    parser.add_argument("--no-color", action="store_true", default=False, help="Disable ANSI colors.")
-    parser.add_argument("--debug", action="store_true", default=False, help="Print full launch commands and tracebacks.")
-
-    subparsers = parser.add_subparsers(dest="command", metavar="<command>")
-
-    # 1. play (client launch)
-    p_play = subparsers.add_parser(
-        "play",
-        aliases=["client", "launch", "run"],
-        parents=[sub_global],
-        help="Launch a Minecraft client (vanilla/fabric/forge/neoforge/quilt/custom).",
-    )
-    p_play.add_argument("profile_name", nargs="?", default=None, help="Optional saved profile name or instance directory.")
-    p_play.add_argument("-l", "--loader", type=str.lower, choices=CLIENT_LOADERS, default=None, help="Client loader.")
-    p_play.add_argument("-v", "--mc-version", type=str, default=None, help="Minecraft version or 'latest'.")
-    p_play.add_argument("--loader-version", "--fabric-loader", dest="loader_version", type=str, default=None, help="Explicit loader version.")
-    p_play.add_argument("-p", "--profile", type=str, default=None, help="Profile/instance directory.")
-    p_play.add_argument("--gamedir", type=str, default=None, help="Set both --meta and --profile to this directory.")
-    p_play.add_argument("--modpack", "--mrpack", dest="modpack", type=str, default=None, help="Modpack file path or URL to install.")
-    p_play.add_argument("--custom-path", type=str, default=None, help="Custom client profile .json, folder, or .jar.")
-    p_play.add_argument("--custom-main-class", type=str, default=None, help="Main-Class override for custom client.")
-    p_play.add_argument("--java-path", type=str, default=None, help="Path to a specific Java executable.")
-    p_play.add_argument("--min-mem", type=str, default=None, help=f"Minimum JVM memory (default: {MIN_MEMORY}).")
-    p_play.add_argument("--max-mem", type=str, default=None, help=f"Maximum JVM memory (default: {MAX_MEMORY}).")
-    p_play.add_argument("--extra-jvm-args", type=str, default=None, help="Extra JVM arguments string.")
-    p_play.add_argument("--extra-game-args", type=str, default=None, help="Extra Minecraft client arguments string.")
-    p_play.add_argument("--client-id", type=str, default=DEFAULT_MS_CLIENT_ID, help="Optional Azure AD Client ID.")
-    p_play.add_argument("--reauth", action="store_true", help="Force fresh Microsoft login.")
-    p_play.add_argument("--offline", type=str, default=None, help="Offline username (skips Microsoft login).")
-
-    # 2. server (server launch + opt-in port forward / tunneling)
-    p_srv = subparsers.add_parser(
-        "server",
-        aliases=["srv", "host"],
-        parents=[sub_global],
-        help="Launch a Minecraft server with optional UPnP port forwarding or port tunneling.",
-    )
-    p_srv.add_argument("profile_name", nargs="?", default=None, help="Optional saved server profile name or directory.")
-    p_srv.add_argument("-l", "--loader", type=str.lower, choices=SERVER_LOADERS, default=None, help="Server loader.")
-    p_srv.add_argument("-v", "--mc-version", type=str, default=None, help="Minecraft version or 'latest'.")
-    p_srv.add_argument("--loader-version", type=str, default=None, help="Explicit loader version or Paper build.")
-    p_srv.add_argument("--arclight-loader", type=str.lower, choices=ARCLIGHT_MOD_LOADERS, default=None, help="Arclight flavor.")
-    p_srv.add_argument("-d", "--server-dir", type=str, default=None, help="Server directory.")
-    p_srv.add_argument("--modpack", "--mrpack", dest="modpack", type=str, default=None, help="Server modpack file path or URL.")
-    p_srv.add_argument("--custom-path", type=str, default=None, help="Custom server .jar, args .txt, script, or directory.")
-    p_srv.add_argument("--java-path", type=str, default=None, help="Path to a specific Java executable.")
-    p_srv.add_argument("--min-mem", type=str, default=None, help=f"Minimum JVM memory (default: {MIN_MEMORY}).")
-    p_srv.add_argument("--max-mem", type=str, default=None, help=f"Maximum JVM memory (default: {MAX_MEMORY}).")
-    p_srv.add_argument("--extra-jvm-args", type=str, default=None, help="Extra JVM arguments string.")
-    p_srv.add_argument("--extra-server-args", type=str, default=None, help="Extra Minecraft server arguments string.")
-    p_srv.add_argument("--accept-eula", action="store_true", help="Accept Mojang Server EULA automatically.")
-    p_srv.add_argument("--port", "--server-port", dest="server_port", type=int, default=None, help="Server port (default: 25565).")
-    p_srv.add_argument("--gui", action="store_true", help="Show server Swing GUI instead of passing nogui.")
-    p_srv.add_argument("--port-forward", action="store_true", help="Opt-in: auto-configure UPnP/NAT-PMP port forwarding.")
-    p_srv.add_argument("--keep-port-forward", action="store_true", help="Keep UPnP/NAT-PMP mapping after server exits.")
-    p_srv.add_argument("--tunnel", type=str.lower, choices=TUNNEL_PROVIDERS, default=None, help="Opt-in: start a port tunnel.")
-    p_srv.add_argument("--tunnel-target", type=str, default=None, help="Target host for bore/ssh tunnel.")
-    p_srv.add_argument("--tunnel-cmd", type=str, default=None, help="Custom command for `--tunnel custom` ({port}).")
-
-    # 3. install (multi-source content installation)
-    all_loaders = sorted(set(CLIENT_LOADERS) | set(SERVER_LOADERS))
-    p_inst = subparsers.add_parser(
-        "install",
-        aliases=["add", "i"],
-        parents=[sub_global],
-        help="Install mods, plugins, datapacks, resourcepacks, shaderpacks, modpacks, or combos.",
-    )
-    p_inst.add_argument("specs", nargs="+", help="One or more specs (modrinth:sodium, curseforge:jei, hangar:ViaVersion, spiget:9089, github:o/r, URL, or file).")
-    p_inst.add_argument("-t", "--type", "--content-type", dest="content_type", type=str, default="auto", help="Content type (auto/mod/plugin/resourcepack/shaderpack/datapack/modpack/combo).")
-    p_inst.add_argument("-s", "--source", "--install-source", dest="install_source", type=str.lower, choices=INSTALL_SOURCES, default="auto", help="Default source for bare names.")
-    p_inst.add_argument("-v", "--mc-version", type=str, default=None, help="Target Minecraft version.")
-    p_inst.add_argument("-l", "--loader", type=str.lower, choices=all_loaders, default=None, help="Target loader.")
-    p_inst.add_argument("--instance", type=str, default=None, help="Target saved profile/server name.")
-    p_inst.add_argument("-p", "--profile", type=str, default=None, help="Client profile directory.")
-    p_inst.add_argument("-d", "--server-dir", type=str, default=None, help="Server directory.")
-    p_inst.add_argument("--server", action="store_true", help="Target a server instance.")
-    p_inst.add_argument("-w", "--world", type=str, default=None, help="World name, path, or 'all' for datapacks/combos.")
-    p_inst.add_argument("--no-deps", action="store_true", help="Skip required dependency resolution.")
-    p_inst.add_argument("-f", "--force", "--force-reinstall", dest="force_reinstall", action="store_true", help="Re-install even if already installed.")
-    p_inst.add_argument("--launch", action="store_true", help="Launch client/server after installing.")
-
-    # 4. search (multi-source search, filter, sort & install)
-    p_search = subparsers.add_parser(
-        "search",
-        aliases=["find", "s"],
-        parents=[sub_global],
-        help="Search, filter, sort, inspect, and install content across repositories.",
-    )
-    p_search.add_argument("query", nargs="*", help="Search keywords (leave blank to browse popular items).")
-    p_search.add_argument("-s", "--source", "--search-source", dest="search_source", type=str, default="auto", help="Sources (auto/all/modrinth/curseforge/hangar/spiget/github, comma-separated).")
-    p_search.add_argument("-t", "--type", "--content-type", dest="content_type", type=str, default="auto", help="Content type filter.")
-    p_search.add_argument("-v", "--mc-version", type=str, default=None, help="Minecraft version filter.")
-    p_search.add_argument("-l", "--loader", type=str.lower, choices=all_loaders, default=None, help="Loader filter.")
-    p_search.add_argument("-c", "--category", action="append", default=[], help="Category/tag filter (repeatable).")
-    p_search.add_argument("--author", type=str, default=None, help="Author filter.")
-    p_search.add_argument("--min-downloads", type=int, default=0, help="Minimum downloads (or GitHub stars).")
-    p_search.add_argument("--side", "--side-filter", dest="side_filter", type=str.lower, choices=SIDE_FILTER_OPTIONS, default="any", help="Side support filter.")
-    p_search.add_argument("--open-source", action="store_true", help="Only open-source projects.")
-    p_search.add_argument("--license", dest="license_filter", type=str, default=None, help="License filter.")
-    p_search.add_argument("--include-premium", action="store_true", help="Include paid SpigotMC plugins.")
-    p_search.add_argument("--sort", type=str.lower, choices=SEARCH_SORT_OPTIONS, default="relevance", help="Sort field.")
-    p_search.add_argument("--order", "--sort-order", dest="sort_order", type=str.lower, choices=("desc", "asc"), default="desc", help="Sort direction.")
-    p_search.add_argument("-n", "--limit", type=int, default=15, help="Results per page/source.")
-    p_search.add_argument("--page", type=int, default=1, help="1-based page number.")
-    p_search.add_argument("--pick", type=str, default=None, help="Install result(s) directly (e.g. 1 or 1,3-5).")
-    p_search.add_argument("--no-prompt", action="store_true", help="Print results without interactive prompt.")
-    p_search.add_argument("--json", dest="json_output", action="store_true", help="Output JSON.")
-    p_search.add_argument("--instance", type=str, default=None, help="Target saved profile/server name.")
-    p_search.add_argument("-p", "--profile", type=str, default=None, help="Client profile directory.")
-    p_search.add_argument("-d", "--server-dir", type=str, default=None, help="Server directory.")
-    p_search.add_argument("--server", action="store_true", help="Target server content.")
-    p_search.add_argument("-w", "--world", type=str, default=None, help="Target world for datapacks/combos.")
-    p_search.add_argument("--no-deps", action="store_true", help="Skip required dependencies.")
-    p_search.add_argument("-f", "--force", "--force-reinstall", dest="force_reinstall", action="store_true", help="Force reinstall.")
-
-    # 5. info
-    p_info = subparsers.add_parser(
-        "info",
-        aliases=["show", "inspect"],
-        parents=[sub_global],
-        help="Show detailed metadata and recent versions for a project.",
-    )
-    p_info.add_argument("spec", help="Project spec (e.g. modrinth:sodium, hangar:ViaVersion, github:owner/repo).")
-    p_info.add_argument("-s", "--source", "--install-source", dest="install_source", type=str.lower, choices=INSTALL_SOURCES, default="auto")
-    p_info.add_argument("--json", dest="json_output", action="store_true", help="Output JSON.")
-
-    # 6. list
-    p_list = subparsers.add_parser(
-        "list",
-        aliases=["ls", "installed"],
-        parents=[sub_global],
-        help="List content installed in a client profile or server directory.",
-    )
-    p_list.add_argument("--instance", type=str, default=None, help="Saved profile/server name.")
-    p_list.add_argument("-p", "--profile", type=str, default=None, help="Client profile directory.")
-    p_list.add_argument("-d", "--server-dir", type=str, default=None, help="Server directory.")
-    p_list.add_argument("--server", action="store_true", help="List server instance content.")
-    p_list.add_argument("--json", dest="json_output", action="store_true", help="Output JSON.")
-
-    # 7. remove
-    p_rm = subparsers.add_parser(
-        "remove",
-        aliases=["uninstall", "rm"],
-        parents=[sub_global],
-        help="Uninstall one or more tracked content items.",
-    )
-    p_rm.add_argument("targets", nargs="+", help="Content name(s), project ID(s), or keys to remove.")
-    p_rm.add_argument("--instance", type=str, default=None, help="Saved profile/server name.")
-    p_rm.add_argument("-p", "--profile", type=str, default=None, help="Client profile directory.")
-    p_rm.add_argument("-d", "--server-dir", type=str, default=None, help="Server directory.")
-    p_rm.add_argument("--server", action="store_true", help="Target server instance.")
-
-    # 8. modpack
-    p_mp = subparsers.add_parser(
-        "modpack",
-        aliases=["pack"],
-        parents=[sub_global],
-        help="Inspect or install a modpack (.mrpack, CurseForge, Prism/MultiMC, ATLauncher, Technic).",
-    )
-    mp_sub = p_mp.add_subparsers(dest="modpack_action", required=True, metavar="<action>")
-    p_mp_insp = mp_sub.add_parser("inspect", parents=[sub_global], help="Inspect modpack metadata without installing.")
-    p_mp_insp.add_argument("source", help="Local path or URL to modpack archive.")
-    p_mp_insp.add_argument("--json", dest="json_output", action="store_true", help="Output JSON.")
-
-    p_mp_inst = mp_sub.add_parser("install", parents=[sub_global], help="Install a modpack into a directory/instance.")
-    p_mp_inst.add_argument("source", help="Local path or URL to modpack archive.")
-    p_mp_inst.add_argument("--instance", type=str, default=None, help="Target saved profile/server name.")
-    p_mp_inst.add_argument("-p", "--profile", type=str, default=None, help="Client profile directory.")
-    p_mp_inst.add_argument("-d", "--server-dir", type=str, default=None, help="Server directory.")
-    p_mp_inst.add_argument("--server", action="store_true", help="Install server-side files/overrides.")
-    p_mp_inst.add_argument("--json", dest="json_output", action="store_true", help="Output JSON.")
-
-    # 9. auth
-    p_auth = subparsers.add_parser(
-        "auth",
-        aliases=["account", "login"],
-        parents=[sub_global],
-        help="Manage Microsoft / Minecraft authentication (login, status, logout).",
-    )
-    auth_sub = p_auth.add_subparsers(dest="auth_action", required=True, metavar="<action>")
-    p_auth_login = auth_sub.add_parser("login", parents=[sub_global], help="Sign in with Microsoft and cache session.")
-    p_auth_login.add_argument("--reauth", action="store_true", help="Force fresh sign-in.")
-    p_auth_login.add_argument("--client-id", type=str, default=DEFAULT_MS_CLIENT_ID, help="Optional Azure AD Client ID.")
-    p_auth_login.add_argument("--json", dest="json_output", action="store_true", help="Output JSON.")
-
-    p_auth_status = auth_sub.add_parser("status", parents=[sub_global], help="Show cached Microsoft session status.")
-    p_auth_status.add_argument("--json", dest="json_output", action="store_true", help="Output JSON.")
-
-    auth_sub.add_parser("logout", parents=[sub_global], help="Clear cached Microsoft credentials.")
-
-    # 10. profile
-    p_prof = subparsers.add_parser(
-        "profile",
-        aliases=["instance", "profiles", "inst"],
-        parents=[sub_global],
-        help="Create, list, view, and delete saved client/server profiles.",
-    )
-    prof_sub = p_prof.add_subparsers(dest="profile_action", required=True, metavar="<action>")
-    p_prof_ls = prof_sub.add_parser("list", parents=[sub_global], help="List all saved profiles.")
-    p_prof_ls.add_argument("--json", dest="json_output", action="store_true", help="Output JSON.")
-
-    p_prof_cr = prof_sub.add_parser("create", parents=[sub_global], help="Create or update a saved profile.")
-    p_prof_cr.add_argument("name", help="Profile name (e.g. survival, smp, modded-121).")
-    p_prof_cr.add_argument("--server", action="store_true", help="Create a server profile instead of client.")
-    p_prof_cr.add_argument("-l", "--loader", type=str.lower, choices=all_loaders, default=None, help="Loader.")
-    p_prof_cr.add_argument("-v", "--mc-version", type=str, default=None, help="Minecraft version.")
-    p_prof_cr.add_argument("--loader-version", type=str, default=None, help="Loader version/build.")
-    p_prof_cr.add_argument("--arclight-loader", type=str.lower, choices=ARCLIGHT_MOD_LOADERS, default=None)
-    p_prof_cr.add_argument("--dir", type=str, default=None, help="Custom directory for this profile.")
-    p_prof_cr.add_argument("--modpack", "--mrpack", dest="modpack", type=str, default=None, help="Optional modpack to install & extract version/loader from.")
-    p_prof_cr.add_argument("--custom-path", type=str, default=None, help="Custom loader path.")
-    p_prof_cr.add_argument("--custom-main-class", type=str, default=None, help="Custom client Main-Class.")
-    p_prof_cr.add_argument("--java-path", type=str, default=None, help="Custom Java binary path.")
-    p_prof_cr.add_argument("--min-mem", type=str, default=MIN_MEMORY, help="Minimum JVM memory.")
-    p_prof_cr.add_argument("--max-mem", type=str, default=MAX_MEMORY, help="Maximum JVM memory.")
-    p_prof_cr.add_argument("--port", "--server-port", dest="server_port", type=int, default=None, help="Server port.")
-    p_prof_cr.add_argument("--offline", type=str, default=None, help="Default offline username.")
-    p_prof_cr.add_argument("--extra-jvm-args", type=str, default=None)
-    p_prof_cr.add_argument("--extra-game-args", type=str, default=None)
-    p_prof_cr.add_argument("--extra-server-args", type=str, default=None)
-    p_prof_cr.add_argument("--json", dest="json_output", action="store_true", help="Output JSON.")
-
-    p_prof_show = prof_sub.add_parser("show", parents=[sub_global], help="Show details of a saved profile.")
-    p_prof_show.add_argument("name", help="Profile name.")
-    p_prof_show.add_argument("--json", dest="json_output", action="store_true", help="Output JSON.")
-
-    p_prof_del = prof_sub.add_parser("delete", parents=[sub_global], help="Delete a saved profile.")
-    p_prof_del.add_argument("name", help="Profile name.")
-    p_prof_del.add_argument("--delete-files", action="store_true", help="Also permanently delete the profile folder.")
-    p_prof_del.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt.")
-
-    # 11. versions
-    p_ver = subparsers.add_parser(
-        "versions",
-        aliases=["vers"],
-        parents=[sub_global],
-        help="List available versions for mc, fabric, quilt, forge, neoforge, or paper.",
-    )
-    p_ver.add_argument("target", type=str.lower, choices=("mc", "fabric", "quilt", "forge", "neoforge", "paper"))
-    p_ver.add_argument("mc_version", nargs="?", default=None, help="Optional Minecraft version.")
-    p_ver.add_argument("--snapshots", action="store_true", help="Include snapshots (for `versions mc`).")
-    p_ver.add_argument("-n", "--limit", type=int, default=20, help="Maximum entries to show.")
-    p_ver.add_argument("--json", dest="json_output", action="store_true", help="Output JSON.")
-
-    # 12. cache
-    p_cache = subparsers.add_parser(
-        "cache",
-        parents=[sub_global],
-        help="Inspect or clear launcher caches (~/.mcmodscache, installers, servers).",
-    )
-    cache_sub = p_cache.add_subparsers(dest="cache_action", required=True, metavar="<action>")
-    p_cache_info = cache_sub.add_parser("info", parents=[sub_global], help="Show cache sizes and file counts.")
-    p_cache_info.add_argument("--json", dest="json_output", action="store_true", help="Output JSON.")
-
-    p_cache_clr = cache_sub.add_parser("clear", parents=[sub_global], help="Clear cached downloads.")
-    p_cache_clr.add_argument("--installers", action="store_true", help="Clear Forge/NeoForge installer cache.")
-    p_cache_clr.add_argument("--all", action="store_true", help="Clear mods cache, installers cache, and server JAR cache.")
-    p_cache_clr.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt.")
-
-    # 13. doctor
-    p_doc = subparsers.add_parser(
-        "doctor",
-        aliases=["status"],
-        parents=[sub_global],
-        help="Diagnose Python, Java runtimes, Git, auth, caches, local launchers, and tunnel tools.",
-    )
-    p_doc.add_argument("--json", dest="json_output", action="store_true", help="Output JSON.")
-
-    # 14. wizard
-    subparsers.add_parser(
-        "wizard",
-        aliases=["interactive"],
-        parents=[sub_global],
-        help="Start the interactive step-by-step setup wizard.",
-    )
-
-    # 15. shell (interactive CLI REPL)
-    subparsers.add_parser(
-        "shell",
-        aliases=["repl"],
-        parents=[sub_global],
-        help="Start an interactive CLI command shell (`mc> `).",
-    )
-
-    return parser
-
-
-def _detect_cli_mode(raw_argv: list[str]) -> str:
-    """
-    Determines whether raw_argv invokes the Step 5 subcommand CLI or legacy flat flags.
-    Returns: 'subcommand', 'legacy_help', or 'legacy'.
-    """
-    i = 0
-    while i < len(raw_argv):
-        tok = raw_argv[i]
-        if tok == "--legacy-help":
-            return "legacy_help"
-        if tok in ("-h", "--help", "-V", "--version"):
-            return "subcommand"
-        if tok in ("--no-color", "--debug"):
-            i += 1
-            continue
-        if tok in ("--meta", "--mods-cache", "--cf-api-key"):
-            i += 2
-            continue
-        if tok.startswith(("--meta=", "--mods-cache=", "--cf-api-key=")):
-            i += 1
-            continue
-        if tok.lower() in CLI_SUBCOMMANDS:
-            return "subcommand"
-        return "legacy"
-    return "subcommand"
-
-
-def run_cli_subcommand(raw_argv: list[str], in_shell: bool = False) -> int:
-    """Parses and executes a Step 5 CLI subcommand."""
-    parser = build_cli_parser()
-    args = parser.parse_args(raw_argv)
-
-    configure_cli_colors(disable_color=bool(getattr(args, "no_color", False)))
-    meta_explicit = args.meta is not None
-    args.meta_explicit = meta_explicit
     meta_dir = resolve_path(args.meta) if args.meta else DEFAULT_MC_DIR.resolve()
-    mods_cache_dir = (
-        resolve_path(args.mods_cache)
-        if getattr(args, "mods_cache", None)
-        else DEFAULT_MODS_CACHE_DIR.resolve()
-    )
+    mods_cache_dir = resolve_path(args.mods_cache) if args.mods_cache else DEFAULT_MODS_CACHE_DIR
+    cmd = args.subcommand
 
-    cmd = (args.command or "").lower()
-    try:
-        if cmd in ("play", "client", "launch", "run"):
-            return _cmd_play(args, meta_dir, mods_cache_dir)
-        if cmd in ("server", "srv", "host"):
-            return _cmd_server(args, meta_dir, mods_cache_dir)
-        if cmd in ("install", "add", "i"):
-            return _cmd_install(args, meta_dir, mods_cache_dir)
-        if cmd in ("search", "find", "s"):
-            return _cmd_search(args, meta_dir, mods_cache_dir)
-        if cmd in ("info", "show", "inspect"):
-            return _cmd_info(args)
-        if cmd in ("list", "ls", "installed"):
-            return _cmd_list(args, meta_dir)
-        if cmd in ("remove", "uninstall", "rm"):
-            return _cmd_remove(args, meta_dir)
-        if cmd in ("modpack", "pack"):
-            return _cmd_modpack(args, meta_dir, mods_cache_dir)
-        if cmd in ("auth", "account", "login"):
-            return _cmd_auth(args, meta_dir)
-        if cmd in ("profile", "instance", "profiles", "inst"):
-            return _cmd_profile(args, meta_dir, mods_cache_dir)
-        if cmd in ("versions", "vers"):
-            return _cmd_versions(args)
-        if cmd == "cache":
-            return _cmd_cache(args, meta_dir, mods_cache_dir)
-        if cmd in ("doctor", "status"):
-            return _cmd_doctor(args, meta_dir, mods_cache_dir)
-        if cmd in ("wizard", "interactive"):
-            return _run_legacy_or_wizard(prompt_args_interactively())
-        if cmd in ("shell", "repl"):
-            if in_shell:
-                print("[SHELL] Already inside the interactive CLI shell.")
-                return 0
-            return _cmd_shell(meta_dir, mods_cache_dir, args.cf_api_key)
-
+    if not cmd:
         parser.print_help()
         return 0
-    except Exception:
-        if getattr(args, "debug", False):
-            traceback.print_exc()
-        raise
 
-
-# ============================================================
-# CLI ENTRYPOINT (LEGACY FLAT-FLAG PARSER + UNIFIED ROUTER)
-# ============================================================
-
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parses command-line arguments."""
-    all_loaders = sorted(set(CLIENT_LOADERS) | set(SERVER_LOADERS))
-    parser = argparse.ArgumentParser(
-        prog="fabric",
-        description=(
-            "Cross-platform Minecraft Client & Server Launcher.\n"
-            "  Client loaders: vanilla, fabric, forge, neoforge, quilt, custom\n"
-            "  Server loaders: vanilla, fabric, forge, neoforge, spigot, paper, arclight, custom\n"
-            "Run with no arguments for interactive step-by-step prompts."
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-
-    # Mode selection
-    parser.add_argument(
-        "--server",
-        action="store_true",
-        help="Launch a Minecraft server instead of a client.",
-    )
-    parser.add_argument(
-        "--mode",
-        type=str.lower,
-        choices=("client", "server"),
-        default=None,
-        help="Explicitly choose 'client' or 'server' mode (default: client, or server if --server).",
-    )
-
-    # Version & loader selection
-    parser.add_argument(
-        "--loader",
-        type=str.lower,
-        choices=all_loaders,
-        default=None,
-        help=(
-            "Mod/server loader to use. Client default: modpack or fabric. "
-            "Server default: modpack or paper."
-        ),
-    )
-    parser.add_argument(
-        "--mc-version",
-        type=str,
-        default=None,
-        help=f"Minecraft version or 'latest' (default: extracted from modpack/custom or {DEFAULT_MC_VERSION}).",
-    )
-    parser.add_argument(
-        "--loader-version",
-        type=str,
-        default=None,
-        help="Explicit loader version or Paper build number. Default: modpack or latest.",
-    )
-    parser.add_argument(
-        "--fabric-loader",
-        type=str,
-        default=None,
-        help="Alias for --loader-version when using Fabric.",
-    )
-    parser.add_argument(
-        "--arclight-loader",
-        type=str.lower,
-        choices=ARCLIGHT_MOD_LOADERS,
-        default=None,
-        help="Arclight mod loader flavor when using `--server --loader arclight` (fabric/neoforge/forge).",
-    )
-    parser.add_argument(
-        "--custom-path",
-        type=str,
-        default=None,
-        help="Path to a custom client profile (.json/dir/.jar) or custom server (.jar/.txt/script/dir).",
-    )
-    parser.add_argument(
-        "--custom-main-class",
-        type=str,
-        default=None,
-        help="Optional Main-Class override when using client `--loader custom`.",
-    )
-
-    # Directories & modpacks
-    parser.add_argument(
-        "--meta",
-        type=str,
-        default=None,
-        help="Shared metadata directory (Java, versions, libraries, assets, server JAR cache, auth cache).",
-    )
-    parser.add_argument(
-        "--profile",
-        type=str,
-        default=None,
-        help="Client profile/instance directory (mods, config, saves, logs).",
-    )
-    parser.add_argument(
-        "--gamedir",
-        type=str,
-        default=None,
-        help="Sets both --meta and --profile to the same directory (default: ~/.minecraft).",
-    )
-    parser.add_argument(
-        "--server-dir",
-        type=str,
-        default=None,
-        help=f"Server instance directory (default: {DEFAULT_SERVER_DIR}).",
-    )
-    parser.add_argument(
-        "--modpack",
-        type=str,
-        default=None,
-        help=(
-            "Local path or http(s) URL to a modpack (.mrpack, CurseForge .zip, "
-            "Prism/MultiMC .zip, ATLauncher .zip, or Technic .zip)."
-        ),
-    )
-    parser.add_argument(
-        "--mrpack",
-        type=str,
-        default=None,
-        help="Alias for --modpack.",
-    )
-    parser.add_argument(
-        "--cf-api-key",
-        type=str,
-        default=DEFAULT_CF_API_KEY,
-        help="Optional CurseForge API key for CurseForge .zip modpacks (or set CF_API_KEY env var).",
-    )
-    parser.add_argument(
-        "--mods-cache",
-        type=str,
-        default=str(DEFAULT_MODS_CACHE_DIR),
-        help=f"Global mod/content download cache directory (default: {DEFAULT_MODS_CACHE_DIR}).",
-    )
-
-    # Java & JVM tuning
-    parser.add_argument(
-        "--java-path",
-        type=str,
-        default=None,
-        help="Path to a specific java executable (overrides automatic Java discovery/download).",
-    )
-    parser.add_argument(
-        "--min-mem",
-        type=str,
-        default=MIN_MEMORY,
-        help=f"Minimum JVM memory (default: {MIN_MEMORY}).",
-    )
-    parser.add_argument(
-        "--max-mem",
-        type=str,
-        default=MAX_MEMORY,
-        help=f"Maximum JVM memory (default: {MAX_MEMORY}).",
-    )
-    parser.add_argument(
-        "--extra-jvm-args",
-        type=str,
-        default=None,
-        help="Extra JVM arguments string (e.g. \"-XX:+UseG1GC -Dfoo=bar\").",
-    )
-    parser.add_argument(
-        "--extra-game-args",
-        type=str,
-        default=None,
-        help="Extra Minecraft client arguments string (e.g. \"--width 1280 --height 720\").",
-    )
-    parser.add_argument(
-        "--extra-server-args",
-        type=str,
-        default=None,
-        help="Extra Minecraft server arguments string (e.g. \"--bonusChest --forceUpgrade\").",
-    )
-
-    # Client authentication
-    parser.add_argument(
-        "--client-id",
-        type=str,
-        default=DEFAULT_MS_CLIENT_ID,
-        help="Optional Azure AD App Client ID (leave unset to use built-in Microsoft Live login).",
-    )
-    parser.add_argument(
-        "--reauth",
-        action="store_true",
-        help="Force a fresh Microsoft sign-in instead of using cached credentials.",
-    )
-    parser.add_argument(
-        "--offline",
-        type=str,
-        default=None,
-        help="Launch client in offline mode with the given username (skips Microsoft sign-in).",
-    )
-
-    # Server options & Opt-in Networking (OFF by default)
-    parser.add_argument(
-        "--accept-eula",
-        action="store_true",
-        help="Accept Mojang's Minecraft Server EULA (https://aka.ms/MinecraftEULA) automatically.",
-    )
-    parser.add_argument(
-        "--server-port",
-        type=int,
-        default=None,
-        help="Set/override server-port in server.properties (default: existing or 25565).",
-    )
-    parser.add_argument(
-        "--gui",
-        action="store_true",
-        help="Show the Minecraft server Swing GUI instead of passing `nogui`.",
-    )
-    parser.add_argument(
-        "--port-forward",
-        action="store_true",
-        help="Opt-in: automatically set up router port forwarding via UPnP IGD / NAT-PMP (OFF by default).",
-    )
-    parser.add_argument(
-        "--keep-port-forward",
-        action="store_true",
-        help="When used with --port-forward, keep the UPnP/NAT-PMP mapping active after the server stops.",
-    )
-    parser.add_argument(
-        "--tunnel",
-        type=str.lower,
-        choices=TUNNEL_PROVIDERS,
-        default=None,
-        help=(
-            "Opt-in: start a port tunnel for the server (playit, bore, ngrok, cloudflared, ssh, custom). "
-            "OFF by default."
-        ),
-    )
-    parser.add_argument(
-        "--tunnel-target",
-        type=str,
-        default=None,
-        help="Optional target for --tunnel (e.g. 'bore.pub' for bore, or 'user@vps.com' / '25565:serveo.net' for ssh).",
-    )
-    parser.add_argument(
-        "--tunnel-cmd",
-        type=str,
-        default=None,
-        help="Custom tunnel command when using `--tunnel custom` (supports `{port}` placeholder).",
-    )
-
-    # Content installation (Step 3)
-    parser.add_argument(
-        "--install",
-        action="append",
-        default=[],
-        metavar="SPEC",
-        help=(
-            "Install content (repeatable). Accepts modrinth:<slug>, curseforge:<id|slug>, "
-            "hangar:<slug>, spiget:<id>, github:<owner/repo>, a URL, or a local file path."
-        ),
-    )
-    parser.add_argument(
-        "--content-type",
-        type=str,
-        default="auto",
-        help=(
-            "Content type for --install: auto, mod, plugin, resourcepack, shaderpack, "
-            "datapack, modpack, or combo (data+resourcepack combo). Default: auto."
-        ),
-    )
-    parser.add_argument(
-        "--install-source",
-        type=str.lower,
-        choices=INSTALL_SOURCES,
-        default="auto",
-        help="Default repository for bare --install names without a prefix (default: auto).",
-    )
-    parser.add_argument(
-        "--world",
-        type=str,
-        default=None,
-        help="World name, path, or 'all' (client) for installing datapacks or data+resource combos.",
-    )
-    parser.add_argument(
-        "--no-deps",
-        action="store_true",
-        help="Skip automatic resolution of required dependencies during --install.",
-    )
-    parser.add_argument(
-        "--force-reinstall",
-        action="store_true",
-        help="Re-install items even if already recorded in .installed_content.json.",
-    )
-    parser.add_argument(
-        "--launch",
-        action="store_true",
-        help="Also launch the client/server after completing --install actions.",
-    )
-    parser.add_argument(
-        "--list-installed",
-        action="store_true",
-        help="List all content installed in the target profile/server directory and exit.",
-    )
-    parser.add_argument(
-        "--uninstall",
-        type=str,
-        default=None,
-        metavar="NAME_OR_ID",
-        help="Uninstall a tracked content item by key, project ID, or title and exit.",
-    )
-
-    # Content search, filtering, sorting, inspection & installing from results (Step 4)
-    parser.add_argument(
-        "--search",
-        nargs="?",
-        const="",
-        default=None,
-        metavar="QUERY",
-        help=(
-            "Search for mods, plugins, resourcepacks, shaderpacks, datapacks, modpacks, or combos. "
-            "Pass an empty string or omit QUERY to browse top/popular items."
-        ),
-    )
-    parser.add_argument(
-        "--search-source",
-        type=str,
-        default="auto",
-        help=(
-            "Repository(ies) to search, comma-separated: auto, all, modrinth, curseforge, "
-            "hangar, spiget, github (default: auto)."
-        ),
-    )
-    parser.add_argument(
-        "--sort",
-        type=str.lower,
-        choices=SEARCH_SORT_OPTIONS,
-        default="relevance",
-        help="Sort search results by: relevance, downloads, follows, updated, newest, name (default: relevance).",
-    )
-    parser.add_argument(
-        "--sort-order",
-        type=str.lower,
-        choices=("desc", "asc"),
-        default="desc",
-        help="Sort direction: desc or asc (default: desc).",
-    )
-    parser.add_argument(
-        "--limit",
-        type=int,
-        default=15,
-        help="Maximum results per source/page (default: 15, max: 100).",
-    )
-    parser.add_argument(
-        "--page",
-        type=int,
-        default=1,
-        help="1-based results page number (default: 1).",
-    )
-    parser.add_argument(
-        "--category",
-        action="append",
-        default=[],
-        help="Filter search results by category/tag (repeatable or comma-separated, e.g. --category optimization).",
-    )
-    parser.add_argument(
-        "--author",
-        type=str,
-        default=None,
-        help="Filter search results by author name (case-insensitive substring).",
-    )
-    parser.add_argument(
-        "--min-downloads",
-        type=int,
-        default=0,
-        help="Filter search results to items with at least N downloads (or stars on GitHub).",
-    )
-    parser.add_argument(
-        "--side-filter",
-        type=str.lower,
-        choices=SIDE_FILTER_OPTIONS,
-        default="any",
-        help="Filter by client/server environment support: any, client, server, both (default: any).",
-    )
-    parser.add_argument(
-        "--open-source",
-        action="store_true",
-        help="Filter search results to open-source projects only.",
-    )
-    parser.add_argument(
-        "--license",
-        dest="license_filter",
-        type=str,
-        default=None,
-        help="Filter search results by license identifier (e.g., MIT, LGPL-3.0, GPL-3.0).",
-    )
-    parser.add_argument(
-        "--include-premium",
-        action="store_true",
-        help="Include paid/premium SpigotMC plugins in search results (excluded by default).",
-    )
-    parser.add_argument(
-        "--pick",
-        type=str,
-        default=None,
-        metavar="INDICES",
-        help="Immediately install search result(s) by number (e.g. --pick 1 or --pick 1,3-5).",
-    )
-    parser.add_argument(
-        "--info",
-        type=str,
-        default=None,
-        metavar="SPEC",
-        help="Show detailed metadata and recent versions for a project spec (e.g. modrinth:sodium) and exit.",
-    )
-    parser.add_argument(
-        "--no-prompt",
-        action="store_true",
-        help="Print --search results and exit without opening the interactive install prompt.",
-    )
-    parser.add_argument(
-        "--json",
-        dest="json_output",
-        action="store_true",
-        help="Output --search or --info results as machine-readable JSON.",
-    )
-
-    parser.add_argument(
-        "--debug",
-        action="store_true",
-        help="Print full launch command and tracebacks on error.",
-    )
-
-    return parser.parse_args(argv)
-
-
-def _run_legacy_or_wizard(args: argparse.Namespace) -> int:
-    """Executes an argparse.Namespace built by either the no-args wizard or legacy flat flags."""
-    cached_pack_archive: Path | None = getattr(args, "_cached_pack_archive", None)
-    cached_pack_is_temp: bool = getattr(args, "_cached_pack_is_temp", False)
-
-    try:
-        is_server = bool(args.server or args.mode == "server")
-        # Auto-infer server mode if user passed server-only flags explicitly
-        if not is_server and args.mode is None and (
-            args.server_dir
-            or args.accept_eula
-            or args.port_forward
-            or args.tunnel
-            or (args.loader in ("spigot", "paper", "arclight"))
-        ):
-            is_server = True
-
-        base_dir = resolve_path(args.gamedir) if args.gamedir else DEFAULT_MC_DIR.resolve()
-        meta_dir = resolve_path(args.meta) if args.meta else base_dir
-        profile_dir = resolve_path(args.profile) if args.profile else base_dir
-        server_dir = (
-            resolve_path(args.server_dir)
-            if args.server_dir
-            else (resolve_path(args.profile) if (is_server and args.profile) else DEFAULT_SERVER_DIR.resolve())
-        )
-        mods_cache_dir = (
-            resolve_path(args.mods_cache)
-            if getattr(args, "mods_cache", None)
-            else DEFAULT_MODS_CACHE_DIR.resolve()
+    if cmd == "tui":
+        return run_tui(
+            meta_dir=meta_dir,
+            mods_cache_dir=mods_cache_dir,
+            cf_api_key=args.cf_api_key,
+            force_stdlib=args.no_blessed,
         )
 
-        loader = args.loader
-        mc_version = args.mc_version
-        loader_version = args.loader_version or args.fabric_loader
+    if cmd == "wizard":
+        return run_interactive_wizard(meta_dir, mods_cache_dir, cf_api_key=args.cf_api_key)
 
-        target_instance_dir = server_dir if is_server else profile_dir
+    if cmd == "doctor":
+        return run_doctor(meta_dir, mods_cache_dir)
 
-        # Step 3: Content management & installation commands
-        if getattr(args, "list_installed", False):
-            return list_installed_content(target_instance_dir)
+    if cmd == "shell":
+        print(f"Minecraft Launcher Shell v{LAUNCHER_VERSION} (type 'help' or 'exit')")
+        while True:
+            try:
+                line = input("mc> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+            if not line:
+                continue
+            if line.lower() in ("exit", "quit", "q"):
+                return 0
+            if line.lower() == "help":
+                parser.print_help()
+                continue
+            try:
+                tokens = shlex.split(line)
+                main(tokens)
+            except SystemExit:
+                pass
+            except Exception as exc:
+                print(f"[ERROR] {exc}")
 
-        if getattr(args, "uninstall", None):
-            return uninstall_content(target_instance_dir, args.uninstall)
+    if cmd == "info":
+        info = inspect_content_info(args.spec, cf_api_key=args.cf_api_key)
+        if args.as_json:
+            print(json.dumps(info, indent=2))
+        else:
+            print_content_info(info)
+        return 0
 
-        # Step 4: Detailed project inspection (--info)
-        if getattr(args, "info", None):
-            details = inspect_content_info(
-                args.info,
-                default_source=args.install_source,
-                cf_api_key=args.cf_api_key,
-            )
-            if getattr(args, "json_output", False):
-                print(json.dumps(details, indent=2))
-            else:
-                print_content_info(details)
+    if cmd == "versions":
+        vers = _fetch_loader_versions(args.kind, args.mc_version, limit=args.limit)
+        if args.as_json:
+            print(json.dumps(vers, indent=2))
+        else:
+            print(f"\nAvailable {args.kind} versions" + (f" (MC {args.mc_version})" if args.mc_version else "") + ":")
+            for v in vers:
+                print(f"  - {v}")
+        return 0
+
+    if cmd == "cache":
+        if args.cache_cmd == "info":
+            msz, mcnt = _dir_size_and_count(mods_cache_dir)
+            isz, icnt = _dir_size_and_count(meta_dir / "installers")
+            print(f"  Mods Cache       : {mods_cache_dir} ({mcnt} files, {format_bytes(msz)})")
+            print(f"  Installers Cache : {meta_dir / 'installers'} ({icnt} files, {format_bytes(isz)})")
+            return 0
+        if args.cache_cmd == "clear":
+            if args.target in ("mods", "all") and mods_cache_dir.is_dir():
+                shutil.rmtree(mods_cache_dir, ignore_errors=True)
+                print(f"[CACHE] Cleared {mods_cache_dir}")
+            if args.target in ("installers", "all") and (meta_dir / "installers").is_dir():
+                shutil.rmtree(meta_dir / "installers", ignore_errors=True)
+                print(f"[CACHE] Cleared {meta_dir / 'installers'}")
             return 0
 
-        # Step 4: Multi-source content search, filtering, sorting & install-from-results (--search)
-        if getattr(args, "search", None) is not None:
-            resolved_mc_for_search = (
-                resolve_mc_version(mc_version) if mc_version else None
-            )
-            flat_categories: list[str] = []
-            for raw_cat in getattr(args, "category", None) or []:
-                flat_categories.extend(
-                    c.strip() for c in str(raw_cat).split(",") if c.strip()
-                )
-
-            if (
-                not getattr(args, "pick", None)
-                and not getattr(args, "json_output", False)
-                and not getattr(args, "no_prompt", False)
-                and sys.stdin.isatty()
-            ):
-                interactive_search_browser(
-                    initial_query=args.search,
-                    instance_dir=target_instance_dir,
-                    sources_spec=args.search_source,
-                    content_type=args.content_type,
-                    mc_version=resolved_mc_for_search,
-                    loader=loader,
-                    categories=flat_categories,
-                    author=args.author,
-                    min_downloads=args.min_downloads,
-                    side_filter=args.side_filter,
-                    open_source=args.open_source,
-                    license_filter=args.license_filter,
-                    include_premium=args.include_premium,
-                    sort_by=args.sort,
-                    sort_order=args.sort_order,
-                    limit=args.limit,
-                    page=args.page,
-                    is_server=is_server,
-                    world=args.world,
-                    resolve_deps=not args.no_deps,
-                    force_reinstall=args.force_reinstall,
-                    mods_cache_dir=mods_cache_dir,
-                    cf_api_key=args.cf_api_key,
-                )
+    if cmd == "auth":
+        auth_file = meta_dir / "auth_cache.json"
+        if args.auth_cmd == "login":
+            authenticate(meta_dir, client_id=args.client_id, force_reauth=args.reauth)
+            return 0
+        if args.auth_cmd == "logout":
+            if auth_file.is_file():
+                auth_file.unlink()
+                print("[AUTH] Logged out (deleted cached session).")
             else:
-                results, warnings = search_content(
-                    query=args.search,
-                    sources_spec=args.search_source,
-                    content_type=args.content_type,
-                    mc_version=resolved_mc_for_search,
-                    loader=loader,
-                    categories=flat_categories,
-                    author=args.author,
-                    min_downloads=args.min_downloads,
-                    side_filter=args.side_filter,
-                    open_source=args.open_source,
-                    license_filter=args.license_filter,
-                    include_premium=args.include_premium,
-                    sort_by=args.sort,
-                    sort_order=args.sort_order,
-                    limit=args.limit,
-                    page=args.page,
-                    is_server=is_server,
-                    cf_api_key=args.cf_api_key,
-                )
-                if getattr(args, "json_output", False):
-                    print(json.dumps({"results": results, "warnings": warnings}, indent=2))
+                print("[AUTH] No cached session found.")
+            return 0
+        if args.auth_cmd == "status":
+            if not auth_file.is_file():
+                print("[AUTH] Not signed in.")
+                return 0
+            ad = json.loads(auth_file.read_text(encoding="utf-8"))
+            valid = ad.get("expires_at", 0) > time.time() + 60
+            print(f"  Username : {ad.get('username', '?')}")
+            print(f"  UUID     : {ad.get('uuid', '?')}")
+            print(f"  Status   : {'Active' if valid else 'Expired (will auto-refresh)'}")
+            return 0
+
+    if cmd == "profile":
+        profiles = load_saved_profiles(meta_dir)
+        if args.prof_cmd == "list":
+            if args.as_json:
+                print(json.dumps(profiles, indent=2))
+                return 0
+            if not profiles:
+                print("No saved profiles yet. Create one with `fabric profile create <name> --dir <path>`.")
+                return 0
+            for k in sorted(profiles):
+                pr = profiles[k]
+                side = "server" if pr.get("server") else "client"
+                print(f"  - {k:<18} [{side}] {pr.get('loader')}/{pr.get('mc_version')} -> {pr.get('dir')}")
+            return 0
+        if args.prof_cmd == "create":
+            ld = args.loader or (DEFAULT_SERVER_LOADER if args.server else DEFAULT_CLIENT_LOADER)
+            profiles[args.name] = {
+                "name": args.name,
+                "server": bool(args.server),
+                "loader": ld,
+                "loader_version": args.loader_version,
+                "mc_version": args.mc_version,
+                "dir": str(resolve_path(args.target_dir)),
+                "min_mem": args.min_mem,
+                "max_mem": args.max_mem,
+                "offline": args.offline,
+            }
+            save_saved_profiles(meta_dir, profiles)
+            print(f"[PROFILE] Saved '{args.name}' -> {profiles[args.name]['dir']}")
+            return 0
+        if args.prof_cmd == "show":
+            pr = get_saved_profile(meta_dir, args.name)
+            if not pr:
+                raise RuntimeError(f"Profile '{args.name}' not found.")
+            print(json.dumps(pr, indent=2))
+            return 0
+        if args.prof_cmd == "delete":
+            if args.name not in profiles:
+                raise RuntimeError(f"Profile '{args.name}' not found.")
+            del profiles[args.name]
+            save_saved_profiles(meta_dir, profiles)
+            print(f"[PROFILE] Deleted '{args.name}'.")
+            return 0
+
+    if cmd == "modpack":
+        if args.mp_cmd == "inspect":
+            info, tmp_p, is_tmp = inspect_modpack_source(args.source)
+            try:
+                if args.as_json:
+                    print(json.dumps(info, indent=2))
                 else:
-                    print_search_results(
-                        results, args.search, args.page, args.sort, args.sort_order, warnings
-                    )
-
-                if getattr(args, "pick", None):
-                    if not results:
-                        raise RuntimeError("No search results available to install with --pick.")
-                    indices = parse_pick_selection(args.pick, len(results))
-                    install_loader = loader or (
-                        DEFAULT_SERVER_LOADER if is_server else DEFAULT_CLIENT_LOADER
-                    )
-                    for idx in indices:
-                        target = results[idx - 1]
-                        install_content_spec(
-                            raw_spec=target["install_spec"],
-                            instance_dir=target_instance_dir,
-                            content_type=(
-                                args.content_type
-                                if normalize_content_type(args.content_type) != "auto"
-                                else target["content_type"]
-                            ),
-                            mc_version=resolved_mc_for_search,
-                            loader=install_loader,
-                            is_server=is_server,
-                            world=args.world,
-                            resolve_deps=not args.no_deps,
-                            force_reinstall=args.force_reinstall,
-                            mods_cache_dir=mods_cache_dir,
-                            cf_api_key=args.cf_api_key,
-                        )
-                    print("\n[INSTALL] Selected search result(s) installed successfully.")
-
-            if not getattr(args, "launch", False):
+                    print(f"  Format  : {info['format_label']}")
+                    print(f"  Name    : {info['name']} {info.get('version_id', '')}".strip())
+                    print(f"  MC Ver  : {info.get('mc_version') or 'unknown'}")
+                    print(f"  Loader  : {info.get('loader') or 'unknown'} ({info.get('loader_version') or 'latest'})")
                 return 0
+            finally:
+                if is_tmp and tmp_p.exists():
+                    tmp_p.unlink(missing_ok=True)
+        install_modpack(
+            args.source,
+            resolve_path(args.target_dir),
+            cf_api_key=args.cf_api_key,
+            mods_cache_dir=mods_cache_dir,
+            side="server" if args.server else "client",
+        )
+        return 0
 
-        install_specs: list[str] = getattr(args, "install", None) or []
-        if install_specs:
-            resolved_mc_for_install = (
-                resolve_mc_version(mc_version) if mc_version else None
-            )
-            install_loader = loader or (
-                DEFAULT_SERVER_LOADER if is_server else DEFAULT_CLIENT_LOADER
-            )
-            print()
-            print("=" * 60)
-            print(f" Installing {len(install_specs)} Content Item(s)")
-            print("=" * 60)
-            for spec in install_specs:
-                install_content_spec(
-                    raw_spec=spec,
-                    instance_dir=target_instance_dir,
-                    content_type=args.content_type,
-                    default_source=args.install_source,
-                    mc_version=resolved_mc_for_install,
-                    loader=install_loader,
-                    is_server=is_server,
-                    world=args.world,
-                    resolve_deps=not args.no_deps,
-                    force_reinstall=args.force_reinstall,
-                    mods_cache_dir=mods_cache_dir,
-                    cf_api_key=args.cf_api_key,
-                )
-            print("\n[INSTALL] All requested content installed successfully.")
-            if not getattr(args, "launch", False):
-                return 0
+    # Resolve optional --instance profile for list, remove, install, search
+    def _resolve_target(inst_name: str | None, explicit_dir: str | None, srv_flag: bool = False):
+        pr = get_saved_profile(meta_dir, inst_name) if inst_name else None
+        if inst_name and not pr:
+            raise RuntimeError(f"Saved profile '{inst_name}' not found.")
+        tdir = (
+            resolve_path(explicit_dir)
+            if explicit_dir
+            else (resolve_path(pr["dir"]) if pr else (DEFAULT_SERVER_DIR if srv_flag else meta_dir))
+        )
+        is_srv = bool(srv_flag or (pr and pr.get("server")))
+        return pr, tdir, is_srv
 
-        modpack_source = args.modpack or args.mrpack
-        if modpack_source:
-            pack_info = install_modpack(
-                modpack_source,
-                target_instance_dir,
-                cf_api_key=args.cf_api_key,
-                cached_archive=cached_pack_archive,
+    if cmd == "list":
+        _, tdir, _ = _resolve_target(args.instance, args.target_dir)
+        if args.as_json:
+            print(json.dumps(load_installed_manifest(tdir), indent=2))
+            return 0
+        return list_installed_content(tdir)
+
+    if cmd == "remove":
+        _, tdir, _ = _resolve_target(args.instance, args.target_dir)
+        return uninstall_content(tdir, args.query)
+
+    if cmd == "install":
+        pr, tdir, is_srv = _resolve_target(args.instance, args.target_dir, args.server)
+        mc_v = args.mc_version or (pr.get("mc_version") if pr else None)
+        ld = args.loader or (pr.get("loader") if pr else None)
+        for spec in args.specs:
+            install_content_spec(
+                raw_spec=spec,
+                instance_dir=tdir,
+                content_type=args.content_type,
+                default_source=args.source,
+                mc_version=mc_v,
+                loader=ld,
+                is_server=is_srv,
+                world=args.world,
+                resolve_deps=not args.no_deps,
+                force_reinstall=args.force_reinstall,
                 mods_cache_dir=mods_cache_dir,
-                side="server" if is_server else "client",
+                cf_api_key=args.cf_api_key,
             )
-            if not mc_version and pack_info.get("mc_version"):
-                mc_version = pack_info["mc_version"]
-            if not loader and pack_info.get("loader"):
-                loader = pack_info["loader"]
-            if not loader_version and pack_info.get("loader_version"):
-                loader_version = pack_info["loader_version"]
+        return 0
 
-        # If user passed --custom-path without --loader, assume custom loader
-        if not loader and args.custom_path:
-            loader = "custom"
-
-        extra_jvm = shlex.split(args.extra_jvm_args) if args.extra_jvm_args else []
-
-        try:
-            if is_server:
-                loader = loader or DEFAULT_SERVER_LOADER
-                if loader not in SERVER_LOADERS:
-                    raise RuntimeError(
-                        f"Loader '{loader}' is not a valid server loader. "
-                        f"Choose one of: {', '.join(SERVER_LOADERS)}."
+    if cmd == "search":
+        pr, tdir, is_srv = _resolve_target(args.instance, args.target_dir, args.server)
+        mc_v = args.mc_version or (pr.get("mc_version") if pr else None)
+        ld = args.loader or (pr.get("loader") if pr else None)
+        q_str = " ".join(args.query).strip()
+        if args.as_json or args.no_prompt or args.pick:
+            results, warnings = search_content(
+                query=q_str,
+                sources_spec=args.search_source,
+                content_type=args.content_type,
+                mc_version=mc_v,
+                loader=ld,
+                categories=args.category,
+                author=args.author,
+                min_downloads=args.min_downloads,
+                side_filter=args.side_filter,
+                open_source=args.open_source,
+                license_filter=args.license,
+                include_premium=args.include_premium,
+                sort_by=args.sort,
+                sort_order=args.sort_order,
+                limit=args.limit,
+                page=args.page,
+                is_server=is_srv,
+                cf_api_key=args.cf_api_key,
+            )
+            if args.as_json:
+                print(json.dumps({"results": results, "warnings": warnings}, indent=2))
+                return 0
+            print_search_results(results, q_str, args.page, args.sort, args.sort_order, warnings)
+            if args.pick:
+                for idx in parse_pick_selection(args.pick, len(results)):
+                    it = results[idx - 1]
+                    install_content_spec(
+                        raw_spec=it["install_spec"],
+                        instance_dir=tdir,
+                        content_type=it.get("content_type") or args.content_type,
+                        mc_version=mc_v,
+                        loader=ld,
+                        is_server=is_srv,
+                        world=args.world,
+                        mods_cache_dir=mods_cache_dir,
+                        cf_api_key=args.cf_api_key,
                     )
-                extra_server = (
-                    shlex.split(args.extra_server_args) if args.extra_server_args else []
-                )
-                return build_and_launch_server(
-                    meta_dir=meta_dir,
-                    server_dir=server_dir,
-                    loader=loader,
-                    mc_version=mc_version,
-                    loader_version=loader_version,
-                    arclight_loader=args.arclight_loader,
-                    custom_path=args.custom_path,
-                    java_path=args.java_path,
-                    min_memory=args.min_mem,
-                    max_memory=args.max_mem,
-                    extra_jvm_args=extra_jvm,
-                    extra_server_args=extra_server,
-                    accept_eula=args.accept_eula,
-                    server_port=args.server_port,
-                    show_gui=args.gui,
-                    port_forward=args.port_forward,
-                    keep_port_forward=args.keep_port_forward,
-                    tunnel=args.tunnel,
-                    tunnel_target=args.tunnel_target,
-                    tunnel_cmd=args.tunnel_cmd,
-                    debug=args.debug,
-                )
+            return 0
+        return run_interactive_search(
+            query=q_str,
+            instance_dir=tdir,
+            sources_spec=args.search_source,
+            content_type=args.content_type,
+            mc_version=mc_v,
+            loader=ld,
+            categories=args.category,
+            author=args.author,
+            min_downloads=args.min_downloads,
+            side_filter=args.side_filter,
+            open_source=args.open_source,
+            license_filter=args.license,
+            include_premium=args.include_premium,
+            sort_by=args.sort,
+            sort_order=args.sort_order,
+            limit=args.limit,
+            page=args.page,
+            is_server=is_srv,
+            world=args.world,
+            mods_cache_dir=mods_cache_dir,
+            cf_api_key=args.cf_api_key,
+        )
 
-            loader = loader or DEFAULT_CLIENT_LOADER
-            if loader not in CLIENT_LOADERS:
-                raise RuntimeError(
-                    f"Loader '{loader}' is not a valid client loader. "
-                    f"Choose one of: {', '.join(CLIENT_LOADERS)}."
-                )
-
-            # Authenticate (or build offline profile)
-            if args.offline:
-                auth = {
-                    "username": args.offline,
-                    "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{args.offline}").hex,
-                    "access_token": "0",
-                    "user_type": "legacy",
-                }
-            else:
-                auth = authenticate(meta_dir, client_id=args.client_id, force_reauth=args.reauth)
-
-            extra_game = shlex.split(args.extra_game_args) if args.extra_game_args else []
-
-            return build_and_launch_client(
-                meta_dir=meta_dir,
-                profile_dir=profile_dir,
-                loader=loader,
-                mc_version=mc_version,
-                loader_version=loader_version,
-                custom_path=args.custom_path,
-                custom_main_class=args.custom_main_class,
-                java_path=args.java_path,
-                username=auth["username"],
-                player_uuid=auth["uuid"],
-                access_token=auth["access_token"],
-                user_type=auth.get("user_type", "msa"),
-                min_memory=args.min_mem,
-                max_memory=args.max_mem,
-                extra_jvm_args=extra_jvm,
-                extra_game_args=extra_game,
-                debug=args.debug,
+    if cmd == "play":
+        pr, pdir, _ = _resolve_target(args.instance, args.profile_dir, False)
+        loader = args.loader or (pr.get("loader") if pr else DEFAULT_CLIENT_LOADER)
+        mc_ver = args.mc_version or (pr.get("mc_version") if pr else None)
+        ld_ver = args.loader_version or (pr.get("loader_version") if pr else None)
+        if args.modpack:
+            pinfo = install_modpack(
+                args.modpack, pdir, cf_api_key=args.cf_api_key, mods_cache_dir=mods_cache_dir, side="client"
             )
-        except Exception:
-            if args.debug:
-                traceback.print_exc()
-            raise
-    finally:
-        if cached_pack_is_temp and cached_pack_archive and cached_pack_archive.exists():
-            cached_pack_archive.unlink(missing_ok=True)
+            mc_ver = mc_ver or pinfo.get("mc_version")
+            if not args.loader and pinfo.get("loader"):
+                loader = pinfo["loader"]
+            ld_ver = ld_ver or pinfo.get("loader_version")
+        offline_u = args.offline or (pr.get("offline") if pr else None)
+        if offline_u:
+            auth = {
+                "username": offline_u,
+                "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{offline_u}").hex,
+                "access_token": "0",
+                "user_type": "legacy",
+            }
+        else:
+            auth = authenticate(meta_dir, client_id=args.client_id, force_reauth=args.reauth)
+        return build_and_launch_client(
+            meta_dir=meta_dir,
+            profile_dir=pdir,
+            loader=loader,
+            mc_version=mc_ver,
+            loader_version=ld_ver,
+            custom_path=args.custom_path or (pr.get("custom_path") if pr else None),
+            custom_main_class=None,
+            java_path=args.java_path or (pr.get("java_path") if pr else None),
+            username=auth["username"],
+            player_uuid=auth["uuid"],
+            access_token=auth["access_token"],
+            user_type=auth.get("user_type", "msa"),
+            min_memory=args.min_mem or (pr.get("min_mem") if pr else MIN_MEMORY),
+            max_memory=args.max_mem or (pr.get("max_mem") if pr else MAX_MEMORY),
+            extra_jvm_args=[],
+            extra_game_args=[],
+            debug=args.debug,
+        )
+
+    if cmd == "server":
+        pr, sdir, _ = _resolve_target(args.instance, args.server_dir, True)
+        loader = args.loader or (pr.get("loader") if pr else DEFAULT_SERVER_LOADER)
+        mc_ver = args.mc_version or (pr.get("mc_version") if pr else None)
+        ld_ver = args.loader_version or (pr.get("loader_version") if pr else None)
+        if args.modpack:
+            pinfo = install_modpack(
+                args.modpack, sdir, cf_api_key=args.cf_api_key, mods_cache_dir=mods_cache_dir, side="server"
+            )
+            mc_ver = mc_ver or pinfo.get("mc_version")
+            if not args.loader and pinfo.get("loader"):
+                loader = pinfo["loader"]
+            ld_ver = ld_ver or pinfo.get("loader_version")
+        return build_and_launch_server(
+            meta_dir=meta_dir,
+            server_dir=sdir,
+            loader=loader,
+            mc_version=mc_ver,
+            loader_version=ld_ver,
+            arclight_loader=args.arclight_loader or (pr.get("arclight_loader") if pr else None),
+            custom_path=args.custom_path or (pr.get("custom_path") if pr else None),
+            java_path=args.java_path or (pr.get("java_path") if pr else None),
+            min_memory=args.min_mem or (pr.get("min_mem") if pr else MIN_MEMORY),
+            max_memory=args.max_mem or (pr.get("max_mem") if pr else MAX_MEMORY),
+            extra_jvm_args=[],
+            extra_server_args=[],
+            accept_eula=bool(args.accept_eula or (pr and pr.get("accept_eula"))),
+            server_port=args.server_port or (pr.get("server_port") if pr else None),
+            show_gui=args.gui,
+            port_forward=bool(args.port_forward or (pr and pr.get("port_forward"))),
+            keep_port_forward=args.keep_port_forward,
+            tunnel=args.tunnel or (pr.get("tunnel") if pr else None),
+            tunnel_target=args.tunnel_target,
+            tunnel_cmd=args.tunnel_cmd,
+            debug=args.debug,
+        )
+
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    raw_argv = sys.argv[1:] if argv is None else argv
-    if not raw_argv:
-        configure_cli_colors(disable_color=False)
-        return _run_legacy_or_wizard(prompt_args_interactively())
+    """Routes no-arg invocations to the wizard, subcommands to Step 5/6, and flat flags to legacy."""
+    args_list = list(sys.argv[1:] if argv is None else argv)
 
-    cli_mode = _detect_cli_mode(raw_argv)
-    if cli_mode == "legacy_help":
-        parse_args(["--help"])
-        return 0
-    if cli_mode == "subcommand":
-        return run_cli_subcommand(raw_argv)
+    if not args_list:
+        init_cli_color(no_color=False)
+        return run_interactive_wizard(
+            meta_dir=DEFAULT_MC_DIR.resolve(),
+            mods_cache_dir=DEFAULT_MODS_CACHE_DIR,
+            cf_api_key=DEFAULT_CF_API_KEY,
+        )
 
-    configure_cli_colors(disable_color="--no-color" in raw_argv)
-    return _run_legacy_or_wizard(parse_args(raw_argv))
+    # Detect whether a Step 5/6 subcommand or top-level help is being invoked
+    first_pos = next((tok for tok in args_list if not tok.startswith("-")), None)
+    if (
+        first_pos in SUBCOMMANDS
+        or "--legacy-help" in args_list
+        or args_list in (["-h"], ["--help"])
+    ):
+        return _dispatch_subcommand(args_list)
+
+    return _dispatch_legacy(args_list)
 
 
 if __name__ == "__main__":
@@ -11412,5 +11664,8 @@ if __name__ == "__main__":
         print("\n[EXIT] Interrupted by user.")
         sys.exit(130)
     except Exception as exc:
-        print(f"\n[ERROR] {exc}", file=sys.stderr)
+        if "--debug" in sys.argv:
+            traceback.print_exc()
+        else:
+            print(f"\n[ERROR] {exc}", file=sys.stderr)
         sys.exit(1)
