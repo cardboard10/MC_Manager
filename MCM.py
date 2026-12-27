@@ -1861,6 +1861,258 @@ def search_online_skins(
     return results, warnings, next_cursor
 
 
+
+# ---- Pure-Stdlib 64x64 RGBA PNG Encoder / Decoder & Starter Skin Template ----
+
+SKIN_EDITOR_PALETTE = (
+    (244, 198, 160, 255),  # Light skin
+    (217, 160, 118, 255),  # Warm skin
+    (166, 111, 74, 255),   # Tan skin
+    (102, 62, 42, 255),    # Deep skin
+    (24, 26, 32, 255),     # Charcoal / Ink
+    (242, 245, 250, 255),  # Pure white
+    (148, 163, 184, 255),  # Steel gray
+    (71, 85, 105, 255),    # Slate
+    (239, 68, 68, 255),    # Crimson
+    (249, 115, 22, 255),   # Orange
+    (250, 204, 21, 255),   # Gold
+    (27, 217, 106, 255),   # Modrinth Emerald
+    (56, 189, 248, 255),   # Sky Cyan
+    (59, 130, 246, 255),   # Royal Blue
+    (167, 139, 250, 255),  # Violet
+    (236, 72, 153, 255),   # Magenta
+)
+
+# (x, y, w, h, short_label) for Minecraft 64x64 skin UV regions
+SKIN_UV_REGIONS = (
+    (0, 0, 32, 16, "HEAD"),
+    (32, 0, 32, 16, "HAT"),
+    (0, 16, 16, 16, "R.LEG"),
+    (16, 16, 24, 16, "TORSO"),
+    (40, 16, 16, 16, "R.ARM"),
+    (0, 32, 16, 16, "R.PANT"),
+    (16, 32, 24, 16, "JACKET"),
+    (40, 32, 16, 16, "R.SLV"),
+    (0, 48, 16, 16, "L.PANT"),
+    (16, 48, 16, 16, "L.LEG"),
+    (32, 48, 16, 16, "L.ARM"),
+    (48, 48, 16, 16, "L.SLV"),
+)
+
+
+def encode_rgba_png(width: int, height: int, rgba: bytes | bytearray) -> bytes:
+    """Encodes raw RGBA bytes (width * height * 4) into a valid PNG using only stdlib zlib/struct."""
+    import zlib
+
+    expected = width * height * 4
+    if len(rgba) != expected:
+        raise ValueError(f"Expected {expected} RGBA bytes, got {len(rgba)}.")
+
+    def _chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    raw_rows = bytearray()
+    stride = width * 4
+    for y in range(height):
+        raw_rows.append(0)  # Filter type 0 (None)
+        raw_rows.extend(rgba[y * stride : (y + 1) * stride])
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)  # 8-bit RGBA
+    idat = zlib.compress(bytes(raw_rows), level=6)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+def decode_skin_png_to_rgba64(png_bytes: bytes) -> bytearray:
+    """
+    Decodes a 64x64 or 64x32 Minecraft PNG skin into a 64x64 RGBA bytearray.
+    Uses Pillow if installed, else a pure-stdlib PNG decoder (8-bit RGB, RGBA,
+    Grayscale, Grayscale+Alpha, and Indexed/Palette with tRNS).
+    """
+    validate_skin_png_bytes(png_bytes)
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+        im = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+        out = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        out.paste(im, (0, 0))
+        return bytearray(out.tobytes())
+    except Exception:
+        pass
+
+    import zlib
+
+    pos = 8
+    w = h = bit_depth = color_type = 0
+    idat_chunks: list[bytes] = []
+    palette: list[tuple[int, int, int]] = []
+    trns = b""
+
+    while pos + 8 <= len(png_bytes):
+        length, ctype = struct.unpack(">I4s", png_bytes[pos : pos + 8])
+        cdata = png_bytes[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            w, h, bit_depth, color_type, _comp, _flt, interlace = struct.unpack(">IIBBBBB", cdata)
+            if interlace != 0 or bit_depth != 8:
+                raise RuntimeError("Pure-stdlib PNG decoder requires non-interlaced 8-bit PNG (install Pillow for exotic PNGs).")
+        elif ctype == b"PLTE":
+            palette = [(cdata[i], cdata[i + 1], cdata[i + 2]) for i in range(0, len(cdata) - 2, 3)]
+        elif ctype == b"tRNS":
+            trns = cdata
+        elif ctype == b"IDAT":
+            idat_chunks.append(cdata)
+        elif ctype == b"IEND":
+            break
+
+    bpp_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    if color_type not in bpp_map:
+        raise RuntimeError(f"Unsupported PNG color type: {color_type}")
+    bpp = bpp_map[color_type]
+    stride = w * bpp
+    raw = zlib.decompress(b"".join(idat_chunks))
+
+    def _paeth(a: int, b: int, c: int) -> int:
+        p = a + b - c
+        pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+        if pa <= pb and pa <= pc:
+            return a
+        return b if pb <= pc else c
+
+    recon = bytearray(h * stride)
+    in_off = 0
+    for y in range(h):
+        ftype = raw[in_off]
+        in_off += 1
+        row_start = y * stride
+        prev_start = (y - 1) * stride
+        for x in range(stride):
+            v = raw[in_off]
+            in_off += 1
+            a = recon[row_start + x - bpp] if x >= bpp else 0
+            b = recon[prev_start + x] if y > 0 else 0
+            c = recon[prev_start + x - bpp] if (y > 0 and x >= bpp) else 0
+            if ftype == 0:
+                recon[row_start + x] = v
+            elif ftype == 1:
+                recon[row_start + x] = (v + a) & 0xFF
+            elif ftype == 2:
+                recon[row_start + x] = (v + b) & 0xFF
+            elif ftype == 3:
+                recon[row_start + x] = (v + ((a + b) >> 1)) & 0xFF
+            elif ftype == 4:
+                recon[row_start + x] = (v + _paeth(a, b, c)) & 0xFF
+            else:
+                raise RuntimeError(f"Unsupported PNG filter type: {ftype}")
+
+    rgba = bytearray(64 * 64 * 4)
+    for y in range(min(h, 64)):
+        for x in range(min(w, 64)):
+            si = y * stride + x * bpp
+            di = (y * 64 + x) * 4
+            if color_type == 6:
+                rgba[di : di + 4] = recon[si : si + 4]
+            elif color_type == 2:
+                rgba[di : di + 3] = recon[si : si + 3]
+                rgba[di + 3] = 255
+            elif color_type == 3:
+                idx = recon[si]
+                r, g, b = palette[idx] if idx < len(palette) else (0, 0, 0)
+                a = trns[idx] if idx < len(trns) else 255
+                rgba[di : di + 4] = bytes((r, g, b, a))
+            elif color_type == 0:
+                v = recon[si]
+                rgba[di : di + 4] = bytes((v, v, v, 255))
+            elif color_type == 4:
+                v, a = recon[si], recon[si + 1]
+                rgba[di : di + 4] = bytes((v, v, v, a))
+    return rgba
+
+
+def create_starter_skin_rgba64() -> bytearray:
+    """Generates a clean 64x64 starter character skin (emerald hoodie + jeans) ready for editing."""
+    buf = bytearray(64 * 64 * 4)
+
+    def _fill(x0: int, y0: int, w: int, h: int, col: tuple[int, int, int, int]) -> None:
+        r, g, b, a = col
+        for yy in range(max(0, y0), min(64, y0 + h)):
+            for xx in range(max(0, x0), min(64, x0 + w)):
+                i = (yy * 64 + xx) * 4
+                buf[i] = r
+                buf[i + 1] = g
+                buf[i + 2] = b
+                buf[i + 3] = a
+
+    skin = (232, 186, 148, 255)
+    hair = (54, 40, 32, 255)
+    eye_w = (242, 245, 250, 255)
+    eye_p = (46, 146, 232, 255)
+    mouth = (168, 108, 84, 255)
+    shirt = (27, 186, 96, 255)
+    shirt_dk = (19, 138, 72, 255)
+    pants = (52, 78, 136, 255)
+    shoes = (42, 46, 56, 255)
+
+    # Head base + hair + face
+    _fill(0, 8, 32, 8, skin)
+    _fill(8, 0, 16, 8, hair)
+    _fill(0, 8, 32, 2, hair)
+    _fill(16, 8, 16, 6, hair)
+    _fill(9, 11, 1, 1, eye_w)
+    _fill(10, 11, 1, 1, eye_p)
+    _fill(13, 11, 1, 1, eye_p)
+    _fill(14, 11, 1, 1, eye_w)
+    _fill(11, 13, 2, 1, mouth)
+
+    # Torso (emerald hoodie)
+    _fill(16, 16, 24, 16, shirt)
+    _fill(20, 20, 8, 2, shirt_dk)
+    _fill(23, 22, 2, 10, shirt_dk)
+
+    # Right & Left Arms (sleeves + hands)
+    for ax, ay in ((40, 16), (32, 48)):
+        _fill(ax, ay, 16, 12, shirt)
+        _fill(ax, ay + 12, 16, 4, skin)
+
+    # Right & Left Legs (jeans + sneakers)
+    for lx, ly in ((0, 16), (16, 48)):
+        _fill(lx, ly, 16, 13, pants)
+        _fill(lx, ly + 13, 16, 3, shoes)
+
+    return buf
+
+
+def flood_fill_rgba64(
+    rgba: bytearray,
+    start_x: int,
+    start_y: int,
+    new_col: tuple[int, int, int, int],
+) -> bool:
+    """4-way flood fill on a 64x64 RGBA buffer. Returns True if any pixel changed."""
+    if not (0 <= start_x < 64 and 0 <= start_y < 64):
+        return False
+    si = (start_y * 64 + start_x) * 4
+    target = (rgba[si], rgba[si + 1], rgba[si + 2], rgba[si + 3])
+    if target == new_col:
+        return False
+    r, g, b, a = new_col
+    stack = [(start_x, start_y)]
+    visited: set[tuple[int, int]] = set()
+    while stack:
+        x, y = stack.pop()
+        if (x, y) in visited or not (0 <= x < 64 and 0 <= y < 64):
+            continue
+        i = (y * 64 + x) * 4
+        if (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]) != target:
+            continue
+        visited.add((x, y))
+        rgba[i] = r
+        rgba[i + 1] = g
+        rgba[i + 2] = b
+        rgba[i + 3] = a
+        stack.extend(((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)))
+    return bool(visited)
+
+
 def _browse_skin_png_dialog() -> str | None:
     """Opens a native PNG file picker via stdlib tkinter (returns None if unavailable)."""
     try:
@@ -12465,6 +12717,7 @@ class LauncherPygameGUI:
         ("Library", "3", "layers"),
         ("Modpacks", "4", "box"),
         ("System", "5", "sliders"),
+        ("Skins", "6", "user"),
     )
 
     # Modrinth Dark + Catppuccin/Tokyo-Night inspired dev palette
@@ -12606,6 +12859,37 @@ class LauncherPygameGUI:
         # Toggleable real icons (remote project icons + local profile icons)
         self.show_real_icons = True
         self.icon_mgr = _IconCacheManager(meta_dir)
+
+        # Top-level Skins tab & interactive 64x64 Skin Editor state
+        self.skins_subtab = "library"
+        self.skin_list: list[dict] = load_skin_library(meta_dir)
+        self.skin_idx = 0
+        self.skin_scroll = 0
+        self.skin_variant = "classic"
+        self.active_skin_info: dict | None = None
+        self.skin_browse_query = ""
+        self.skin_browse_source = "all"
+        self.skin_browse_page = 1
+        self.skin_browse_results: list[dict] = []
+        self.skin_browse_warnings: list[str] = []
+        self.skin_browse_idx = 0
+        self.skin_browse_scroll = 0
+
+        self.skin_ed_rgba: bytearray = create_starter_skin_rgba64()
+        self.skin_ed_undo: list[bytes] = []
+        self.skin_ed_redo: list[bytes] = []
+        self.skin_ed_tool = "brush"
+        self.skin_ed_color: tuple[int, int, int, int] = (27, 217, 106, 255)
+        self.skin_ed_hex = "#1BD96A"
+        self.skin_ed_name = "Custom Skin"
+        self.skin_ed_variant = "classic"
+        self.skin_ed_mirror = True
+        self.skin_ed_grid = True
+        self.skin_ed_uv = True
+        self.skin_ed_dirty = True
+        self._skin_ed_surf = None
+        self._skin_canvas_rect = None
+        self._skin_painting = False
 
         self._refresh_installed()
         self._refresh_diagnostics()
@@ -12778,6 +13062,9 @@ class LauncherPygameGUI:
         elif kind == "folder":
             pg.draw.rect(surf, color, pg.Rect(cx - 6, cy - 3, 12, 8), 1)
             pg.draw.rect(surf, color, pg.Rect(cx - 6, cy - 5, 5, 3), 1)
+        elif kind == "user":
+            pg.draw.rect(surf, color, pg.Rect(cx - 3, cy - 6, 6, 6), 1)
+            pg.draw.rect(surf, color, pg.Rect(cx - 5, cy + 1, 10, 5), 1)
 
     def _draw_rect(
         self,
@@ -13278,6 +13565,8 @@ class LauncherPygameGUI:
             ("Go to Library (Installed)", "NAV | 3", lambda: self._switch_tab(2)),
             ("Go to Modpacks", "NAV | 4", lambda: self._switch_tab(3)),
             ("Go to System & Account", "NAV | 5", lambda: self._switch_tab(4)),
+            ("Go to Skins (Library / Browser / Editor)", "NAV | 6", lambda: self._switch_tab(5)),
+            ("Open 64x64 Skin Editor", "SKINS", lambda: self._open_skins_tab("editor")),
             ("Toggle Dev Console Drawer", "VIEW | `", self._toggle_console_drawer),
             ("Reset Resizable Panel Sizes", "VIEW", self._reset_panel_layout),
             (
@@ -13568,6 +13857,8 @@ class LauncherPygameGUI:
                 self._refresh_installed()
             elif idx == 4:
                 self._refresh_diagnostics()
+            elif idx == 5:
+                self._refresh_skins_tab()
 
     # ---- Main Layout Rendering ----
 
@@ -13795,8 +14086,10 @@ class LauncherPygameGUI:
             self._render_installed(screen, body_rect, bg_active)
         elif self.tab == 3:
             self._render_modpacks(screen, body_rect, bg_active)
-        else:
+        elif self.tab == 4:
             self._render_account(screen, body_rect, bg_active)
+        else:
+            self._render_skins_tab(screen, body_rect, bg_active)
 
         # 4. Interactive Dev Console Drawer
         if self.log_open and drawer_h > 0:
@@ -15016,17 +15309,6 @@ class LauncherPygameGUI:
             self._refresh_diagnostics,
             register=active,
         )
-        if bx + 230 <= x + w:
-            self._button(
-                screen,
-                pg.Rect(bx + 104, y, 126, 34),
-                "Skins & Library",
-                self._open_skin_picker_modal,
-                bg=self.C_CARD_ACTIVE,
-                fg=self.C_ACCENT,
-                border_color=self.C_ACCENT,
-                register=active,
-            )
 
         card = pg.Rect(x, y + 48, w, max(140, h - 52))
         self._draw_rect(screen, self.C_SURFACE, card, radius=9)
@@ -15110,11 +15392,9 @@ class LauncherPygameGUI:
         return None
 
     def _pg_skin_browse_search(self) -> None:
-        if not self.modal or self.modal.get("kind") != "skin_picker":
-            return
-        q = str(self.modal.get("browse_query") or "")
-        src = str(self.modal.get("browse_source") or "all")
-        pg_num = int(self.modal.get("browse_page") or 1)
+        q = str(self.skin_browse_query or "")
+        src = str(self.skin_browse_source or "all")
+        pg_num = int(self.skin_browse_page or 1)
 
         def _task():
             return search_online_skins(query=q, source=src, page=pg_num, limit=24)
@@ -15124,11 +15404,10 @@ class LauncherPygameGUI:
                 self.status_msg = f"Skin browser error: {err}"
                 return
             items, warns, _cur = res
-            if self.modal and self.modal.get("kind") == "skin_picker":
-                self.modal["browse_results"] = items
-                self.modal["browse_warnings"] = warns
-                self.modal["browse_idx"] = 0
-                self.modal["browse_scroll"] = 0
+            self.skin_browse_results = items
+            self.skin_browse_warnings = warns
+            self.skin_browse_idx = 0
+            self.skin_browse_scroll = 0
             self.status_msg = f"Found {len(items)} online skin(s)."
 
         if self.runner.start("Browse Online Skins", _task, _done):
@@ -15137,12 +15416,12 @@ class LauncherPygameGUI:
     def _pg_skin_save_online(self, item: dict, apply_now: bool = False) -> None:
         url = str(item.get("skin_url") or "")
         nm = str(item.get("name") or "Online Skin")
-        var = str(item.get("variant") or (self.modal.get("variant") if self.modal else "classic"))
+        var = str(item.get("variant") or self.skin_variant or "classic")
         if apply_now:
             def _task():
                 return apply_skin_from_url(self.meta_dir, url, variant=var, save_to_library=True, name=nm)
             def _done(_r, err):
-                self._refresh_skin_picker_modal()
+                self._refresh_skins_tab()
                 self.status_msg = f"Apply failed: {err}" if err else f"Applied & saved '{nm}'!"
             if self.runner.start(f"Apply Skin ({nm})", _task, _done):
                 self.log_open = True
@@ -15151,48 +15430,799 @@ class LauncherPygameGUI:
             def _task():
                 return add_skin_from_url(self.meta_dir, url, name=nm, variant=var)
             def _done(_r, err):
-                self._refresh_skin_picker_modal()
+                self._refresh_skins_tab()
                 self.status_msg = f"Save failed: {err}" if err else f"Saved '{nm}' to skin library!"
             if self.runner.start(f"Save Skin ({nm})", _task, _done):
                 self.status_msg = f"Downloading '{nm}' to library..."
 
     def _open_skin_picker_modal(self, initial_mode: str = "library") -> None:
-        skins = load_skin_library(self.meta_dir)
-        self.modal = {
-            "kind": "skin_picker",
-            "mode": initial_mode,
-            "skins": skins,
-            "idx": 0,
-            "scroll": 0,
-            "variant": "classic",
-            "active_skin": None,
-            "browse_query": "",
-            "browse_source": "all",
-            "browse_page": 1,
-            "browse_results": [],
-            "browse_warnings": [],
-            "browse_idx": 0,
-            "browse_scroll": 0,
-        }
-        self.focused_input = "modal:skin_query" if initial_mode == "browse" else None
-        def _fetch():
-            return fetch_active_mc_skin(self.meta_dir, allow_interactive=False)
-        def _done(res, _err):
-            if self.modal and self.modal.get("kind") == "skin_picker":
-                self.modal["active_skin"] = res
-        self.runner.start("Load Active Skin", _fetch, _done)
+        self._open_skins_tab(initial_mode)
 
 
     def _refresh_skin_picker_modal(self) -> None:
-        if self.modal and self.modal.get("kind") == "skin_picker":
-            self.modal["skins"] = load_skin_library(self.meta_dir)
-            if self.modal["skins"]:
-                self.modal["idx"] = min(self.modal["idx"], len(self.modal["skins"]) - 1)
-            else:
-                self.modal["idx"] = 0
+        self._refresh_skins_tab()
+    # ---- Tab 5: Top-Level Skins (My Library | Browse Online | Skin Editor) ----
+
+    def _open_skins_tab(self, subtab: str = "library") -> None:
+        self.tab = 5
+        self.skins_subtab = subtab
+        self.focused_input = "skin_browse_query" if subtab == "browse" else None
+        self._refresh_skins_tab()
+        if subtab == "browse" and not self.skin_browse_results and not self.runner.busy:
+            self._pg_skin_browse_search()
+
+    def _refresh_skins_tab(self) -> None:
+        self.skin_list = load_skin_library(self.meta_dir)
+        self.skin_idx = min(self.skin_idx, max(0, len(self.skin_list) - 1)) if self.skin_list else 0
+        if self.active_skin_info is None and not self.runner.busy:
+            def _fetch():
+                return fetch_active_mc_skin(self.meta_dir, allow_interactive=False)
+            def _done(res, _err):
+                self.active_skin_info = res
+            self.runner.start("Load Active Skin", _fetch, _done)
+
+    def _skin_ed_push_undo(self) -> None:
+        self.skin_ed_undo.append(bytes(self.skin_ed_rgba))
+        if len(self.skin_ed_undo) > 40:
+            self.skin_ed_undo = self.skin_ed_undo[-40:]
+        self.skin_ed_redo.clear()
+
+    def _skin_ed_undo_action(self) -> None:
+        if not self.skin_ed_undo:
+            self.status_msg = "Nothing to undo."
+            return
+        self.skin_ed_redo.append(bytes(self.skin_ed_rgba))
+        self.skin_ed_rgba = bytearray(self.skin_ed_undo.pop())
+        self.skin_ed_dirty = True
+        self.status_msg = "Undid stroke."
+
+    def _skin_ed_redo_action(self) -> None:
+        if not self.skin_ed_redo:
+            self.status_msg = "Nothing to redo."
+            return
+        self.skin_ed_undo.append(bytes(self.skin_ed_rgba))
+        self.skin_ed_rgba = bytearray(self.skin_ed_redo.pop())
+        self.skin_ed_dirty = True
+        self.status_msg = "Redid stroke."
+
+    def _skin_ed_load_rgba(self, rgba: bytearray, name: str, variant: str = "classic") -> None:
+        self._skin_ed_push_undo()
+        self.skin_ed_rgba = bytearray(rgba)
+        self.skin_ed_name = name
+        self.skin_ed_variant = normalize_skin_variant(variant)
+        self.skin_ed_dirty = True
+        self.skins_subtab = "editor"
+        self.tab = 5
+        self.status_msg = f"Loaded '{name}' into Skin Editor."
+
+    def _skin_ed_load_library_entry(self, sk: dict) -> None:
+        try:
+            raw = get_skin_file_path(self.meta_dir, sk).read_bytes()
+            rgba = decode_skin_png_to_rgba64(raw)
+            self._skin_ed_load_rgba(rgba, sk.get("name") or "Edited Skin", sk.get("variant") or "classic")
+        except Exception as exc:
+            self.status_msg = f"Could not load skin into editor: {exc}"
+
+    def _skin_ed_load_online_item(self, item: dict) -> None:
+        url = str(item.get("skin_url") or "")
+        nm = str(item.get("name") or "Online Skin")
+        var = str(item.get("variant") or "classic")
+        def _task():
+            raw = fetch_skin_preview_png_bytes(url, meta_dir=self.meta_dir)
+            return decode_skin_png_to_rgba64(raw)
+        def _done(rgba, err):
+            if err or rgba is None:
+                self.status_msg = f"Load into editor failed: {err}"
+                return
+            self._skin_ed_load_rgba(rgba, nm, var)
+        if self.runner.start(f"Load Skin ({nm})", _task, _done):
+            self.status_msg = f"Loading '{nm}' into Skin Editor..."
+
+    def _skin_ed_apply_hex(self) -> None:
+        h = self.skin_ed_hex.strip().lstrip("#")
+        if len(h) == 6 and all(c in "0123456789abcdefABCDEF" for c in h):
+            self.skin_ed_color = (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), 255)
+            self.status_msg = f"Set brush color to #{h.upper()}"
+        else:
+            self.status_msg = "Enter a 6-digit hex color like #1BD96A."
+
+    def _skin_ed_save(self, apply_now: bool = False) -> None:
+        try:
+            png_bytes = encode_rgba_png(64, 64, self.skin_ed_rgba)
+            nm = self.skin_ed_name.strip() or "Custom Skin"
+            var = normalize_skin_variant(self.skin_ed_variant)
+            entry = add_skin_bytes_to_library(self.meta_dir, png_bytes, nm, variant=var)
+            self.skin_list = load_skin_library(self.meta_dir)
+            if not apply_now:
+                self.status_msg = f"Saved '{entry['name']}' to Skin Library!"
+                return
+            def _task():
+                return upload_skin_bytes_to_mojang(self.meta_dir, png_bytes, variant=var, filename=f"{entry['id']}.png")
+            def _done(_r, err):
+                self.status_msg = f"Upload failed: {err}" if err else f"Saved & applied '{nm}' to Mojang!"
+            if self.runner.start(f"Upload Skin ({nm})", _task, _done):
+                self.log_open = True
+                self.status_msg = f"Uploading '{nm}' to Mojang..."
+        except Exception as exc:
+            self.status_msg = f"Skin save error: {exc}"
+
+    def _skin_ed_rebuild_surface(self) -> None:
+        pg = self.pg
+        if self._skin_ed_surf is None or self.skin_ed_dirty:
+            self._skin_ed_surf = pg.image.frombuffer(bytes(self.skin_ed_rgba), (64, 64), "RGBA").convert_alpha()
+            self.skin_ed_dirty = False
+
+    def _skin_ed_paint_at(self, screen_pos: tuple[int, int], button: int = 1, is_press: bool = False) -> bool:
+        r = self._skin_canvas_rect
+        if r is None or not r.collidepoint(screen_pos):
+            return False
+        cell = max(1, r.w // 64)
+        px = (screen_pos[0] - r.x) // cell
+        py = (screen_pos[1] - r.y) // cell
+        if not (0 <= px < 64 and 0 <= py < 64):
+            return False
+
+        # Right click = instant eyedropper
+        if button == 3 or self.skin_ed_tool == "eyedrop":
+            i = (py * 64 + px) * 4
+            if self.skin_ed_rgba[i + 3] > 0:
+                self.skin_ed_color = (self.skin_ed_rgba[i], self.skin_ed_rgba[i + 1], self.skin_ed_rgba[i + 2], 255)
+                self.skin_ed_hex = f"#{self.skin_ed_color[0]:02X}{self.skin_ed_color[1]:02X}{self.skin_ed_color[2]:02X}"
+                self.status_msg = f"Picked color {self.skin_ed_hex}"
+                if self.skin_ed_tool == "eyedrop":
+                    self.skin_ed_tool = "brush"
+            return True
+
+        col = (0, 0, 0, 0) if self.skin_ed_tool == "eraser" else self.skin_ed_color
+        if is_press:
+            self._skin_ed_push_undo()
+
+        if self.skin_ed_tool == "fill":
+            if is_press:
+                if flood_fill_rgba64(self.skin_ed_rgba, px, py, col):
+                    self.skin_ed_dirty = True
+            return True
+
+        def _set_px(xx: int, yy: int) -> None:
+            if 0 <= xx < 64 and 0 <= yy < 64:
+                idx = (yy * 64 + xx) * 4
+                self.skin_ed_rgba[idx] = col[0]
+                self.skin_ed_rgba[idx + 1] = col[1]
+                self.skin_ed_rgba[idx + 2] = col[2]
+                self.skin_ed_rgba[idx + 3] = col[3]
+
+        _set_px(px, py)
+        if self.skin_ed_mirror:
+            # Mirror horizontally inside common front/back faces (head 8..15, torso 20..27, hat 40..47)
+            for rx, ry, rw, rh in (
+                (8, 8, 8, 8), (24, 8, 8, 8), (40, 8, 8, 8), (56, 8, 8, 8),
+                (20, 20, 8, 12), (32, 20, 8, 12), (20, 36, 8, 12), (32, 36, 8, 12),
+            ):
+                if rx <= px < rx + rw and ry <= py < ry + rh:
+                    _set_px(rx + (rw - 1 - (px - rx)), py)
+                    break
+        self.skin_ed_dirty = True
+        return True
+
+    def _draw_skin_char_preview_pg(self, screen, rect, back: bool = False) -> None:
+        pg = self.pg
+        self._skin_ed_rebuild_surface()
+        tex = self._skin_ed_surf
+        if tex is None:
+            return
+        self._draw_rect(screen, self.C_INPUT_BG, rect, radius=7)
+        self._draw_rect(screen, self.C_BORDER, rect, radius=7, border=1)
+        arm_w = 3 if self.skin_ed_variant == "slim" else 4
+        s = max(2, min((rect.w - 12) // 16, (rect.h - 24) // 32))
+        ox = rect.x + (rect.w - 16 * s) // 2
+        oy = rect.y + 18
+
+        def _part(sx: int, sy: int, sw: int, sh: int, dx: int, dy: int) -> None:
+            sub = tex.subsurface(pg.Rect(sx, sy, sw, sh))
+            scaled = pg.transform.scale(sub, (sw * s, sh * s))
+            screen.blit(scaled, (ox + dx * s, oy + dy * s))
+
+        self._draw_text(screen, self.f_mono_sm, "BACK" if back else "FRONT", rect.x + 8, rect.y + 4, self.C_DIM)
+        if not back:
+            _part(8, 8, 8, 8, 4, 0)
+            _part(20, 20, 8, 12, 4, 8)
+            _part(44, 20, arm_w, 12, 4 - arm_w, 8)
+            _part(36, 52, arm_w, 12, 12, 8)
+            _part(4, 20, 4, 12, 4, 20)
+            _part(20, 52, 4, 12, 8, 20)
+            # Overlays
+            _part(40, 8, 8, 8, 4, 0)
+            _part(20, 36, 8, 12, 4, 8)
+            _part(44, 36, arm_w, 12, 4 - arm_w, 8)
+            _part(52, 52, arm_w, 12, 12, 8)
+            _part(4, 36, 4, 12, 4, 20)
+            _part(4, 52, 4, 12, 8, 20)
+        else:
+            _part(24, 8, 8, 8, 4, 0)
+            _part(32, 20, 8, 12, 4, 8)
+            _part(44 + arm_w + 4, 20, arm_w, 12, 12, 8)
+            _part(36 + arm_w + 4, 52, arm_w, 12, 4 - arm_w, 8)
+            _part(12, 20, 4, 12, 8, 20)
+            _part(28, 52, 4, 12, 4, 20)
+            # Overlays
+            _part(56, 8, 8, 8, 4, 0)
+            _part(32, 36, 8, 12, 4, 8)
+
+    def _render_skins_tab(self, screen, area, active: bool) -> None:
+        pg = self.pg
+        self._skin_canvas_rect = None
+        x, y, w, h = area.x + 16, area.y + 12, area.w - 32, area.h - 20
+
+        # Top sub-tab bar: My Library | Browse Online | Skin Editor
+        sub = self.skins_subtab
+        bx = x
+        for key, lbl in (
+            ("library", f"My Library ({len(self.skin_list)})"),
+            ("browse", "Browse Online"),
+            ("editor", "Skin Editor"),
+        ):
+            bw_btn = 138 if key != "editor" else 118
+            self._button(
+                screen,
+                pg.Rect(bx, y, bw_btn, 32),
+                lbl,
+                lambda k=key: self._open_skins_tab(k),
+                bg=self.C_CARD_ACTIVE if sub == key else self.C_CARD,
+                fg=self.C_ACCENT if sub == key else self.C_MUTED,
+                border_color=self.C_ACCENT if sub == key else self.C_BORDER,
+                font=self.f_small_b,
+                register=active,
+            )
+            bx += bw_btn + 8
+
+        act = self.active_skin_info
+        act_txt = (
+            f"Mojang: {act['username']} ({act['variant']})"
+            if act
+            else "Sign in on System tab to upload skins"
+        )
+        self._draw_text(screen, self.f_mono_sm, act_txt, bx + 8, y + 9, self.C_CYAN, max_px=max(60, x + w - bx - 12))
+
+        body = pg.Rect(x, y + 42, w, max(120, h - 42))
+        if sub == "library":
+            self._render_skins_library_subtab(screen, body, active)
+        elif sub == "browse":
+            self._render_skins_browse_subtab(screen, body, active)
+        else:
+            self._render_skins_editor_subtab(screen, body, active)
+
+    def _render_skins_library_subtab(self, screen, rect, active: bool) -> None:
+        pg = self.pg
+        x, y, w, h = rect.x, rect.y, rect.w, rect.h
+        ax = x
+        cur_var = self.skin_variant
+        self._button(
+            screen,
+            pg.Rect(ax, y, 114, 30),
+            f"Model: {cur_var}",
+            lambda: setattr(self, "skin_variant", "slim" if cur_var == "classic" else "classic"),
+            bg=self.C_CARD_ACTIVE,
+            fg=self.C_ACCENT,
+            font=self.f_mono_sm,
+            register=active,
+        )
+        ax += 122
+        self._button(
+            screen,
+            pg.Rect(ax, y, 128, 30),
+            "Upload File...",
+            lambda: self._pg_skin_upload_file(save_only=False),
+            bg=self.C_ACCENT,
+            hover_bg=self.C_ACCENT_HOVER,
+            fg=(10, 20, 14),
+            border_color=None,
+            font=self.f_small_b,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+        ax += 136
+        self._button(
+            screen,
+            pg.Rect(ax, y, 118, 30),
+            "Upload URL...",
+            lambda: self._pg_skin_upload_url(save_only=False),
+            bg=self.C_BLUE,
+            hover_bg=self.C_BLUE_HOVER,
+            border_color=None,
+            font=self.f_small_b,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+        ax += 126
+        self._button(
+            screen,
+            pg.Rect(ax, y, 108, 30),
+            "+ Save File",
+            lambda: self._pg_skin_upload_file(save_only=True),
+            font=self.f_small_b,
+            register=active,
+        )
+        ax += 116
+        self._button(
+            screen,
+            pg.Rect(ax, y, 116, 30),
+            "+ Player Skin",
+            self._pg_skin_import_player,
+            font=self.f_small_b,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+        if ax + 190 <= x + w:
+            self._button(
+                screen,
+                pg.Rect(x + w - 82, y, 82, 30),
+                "Reset",
+                self._pg_skin_reset,
+                bg=(52, 24, 28),
+                hover_bg=self.C_DANGER,
+                fg=self.C_DANGER_HOVER,
+                border_color=(110, 42, 46),
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+                register=active,
+            )
+
+        view_rect = pg.Rect(x, y + 40, w, max(80, h - 40))
+        self._draw_rect(screen, self.C_SURFACE, view_rect, radius=9)
+        self._draw_rect(screen, self.C_BORDER, view_rect, radius=9, border=1)
+
+        skins = self.skin_list
+        if not skins:
+            self._draw_text(
+                screen,
+                self.f_body,
+                "Your skin library is empty. Upload a file/URL, browse online skins, or paint one in Skin Editor!",
+                view_rect.x + 18,
+                view_rect.y + 22,
+                self.C_MUTED,
+                max_px=view_rect.w - 36,
+            )
+            return
+
+        row_h = 58
+        vis = max(1, (view_rect.h - 14) // row_h)
+        max_sc = max(0, len(skins) - vis)
+        self.skin_scroll = max(0, min(self.skin_scroll, max_sc))
+        if active:
+            self._scroll_zones.append(
+                (view_rect, lambda d, ms=max_sc: setattr(self, "skin_scroll", max(0, min(ms, self.skin_scroll - d))))
+            )
+        old_clip = screen.get_clip()
+        screen.set_clip(pg.Rect(view_rect.x + 2, view_rect.y + 2, view_rect.w - 4, view_rect.h - 4))
+        for i in range(self.skin_scroll, min(len(skins), self.skin_scroll + vis + 1)):
+            sk = skins[i]
+            ry = view_rect.y + 8 + (i - self.skin_scroll) * row_h
+            sr = pg.Rect(view_rect.x + 10, ry, view_rect.w - 24, row_h - 6)
+            if sr.y > view_rect.bottom:
+                break
+            is_s = i == self.skin_idx
+            self._draw_rect(screen, self.C_CARD_ACTIVE if is_s else self.C_CARD, sr, radius=7)
+            self._draw_rect(screen, self.C_ACCENT if is_s else self.C_BORDER, sr, radius=7, border=1)
+            if active:
+                self._hitboxes.append((sr, lambda idx=i: setattr(self, "skin_idx", idx)))
+
+            head_surf = self._get_skin_head_surface(str(get_skin_file_path(self.meta_dir, sk)), 40)
+            if head_surf is not None:
+                screen.blit(head_surf, (sr.x + 8, sr.y + 6))
+            self._draw_text(screen, self.f_bold, sk.get("name", "?"), sr.x + 58, sr.y + 7, self.C_TEXT, max_px=max(80, sr.w - 376))
+            self._draw_text(
+                screen,
+                self.f_mono_sm,
+                f"[{sk.get('variant', 'classic')}]  {sk.get('width', 64)}x{sk.get('height', 64)}  |  added {sk.get('added_at', '')}",
+                sr.x + 58,
+                sr.y + 27,
+                self.C_DIM,
+                max_px=max(80, sr.w - 376),
+            )
+            self._button(
+                screen,
+                pg.Rect(sr.right - 306, sr.y + 11, 64, 30),
+                "Edit",
+                lambda item=sk: self._skin_ed_load_library_entry(item),
+                bg=self.C_SURFACE,
+                hover_bg=self.C_BLUE,
+                font=self.f_small_b,
+                register=active,
+            )
+            self._button(
+                screen,
+                pg.Rect(sr.right - 236, sr.y + 11, 74, 30),
+                sk.get("variant", "classic"),
+                lambda sid=sk["id"]: (toggle_library_skin_variant(self.meta_dir, sid), self._refresh_skins_tab()),
+                font=self.f_mono_sm,
+                register=active,
+            )
+            self._button(
+                screen,
+                pg.Rect(sr.right - 156, sr.y + 11, 74, 30),
+                "Apply",
+                lambda sid=sk["id"], sn=sk.get("name", "skin"): self._pg_skin_apply_selected(sid, sn),
+                bg=self.C_ACCENT,
+                hover_bg=self.C_ACCENT_HOVER,
+                fg=(10, 20, 14),
+                border_color=None,
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+                register=active,
+            )
+            self._button(
+                screen,
+                pg.Rect(sr.right - 76, sr.y + 11, 66, 30),
+                "Delete",
+                lambda sid=sk["id"]: (delete_skin_from_library(self.meta_dir, sid), self._refresh_skins_tab()),
+                bg=(52, 24, 28),
+                hover_bg=self.C_DANGER,
+                fg=self.C_DANGER_HOVER,
+                border_color=(110, 42, 46),
+                font=self.f_small_b,
+                register=active,
+            )
+        screen.set_clip(old_clip)
+        self._draw_scrollbar(screen, view_rect, len(skins), vis, self.skin_scroll)
+
+    def _render_skins_browse_subtab(self, screen, rect, active: bool) -> None:
+        pg = self.pg
+        x, y, w, h = rect.x, rect.y, rect.w, rect.h
+        q_w = max(160, w - 314)
+        self._input_box(
+            screen,
+            pg.Rect(x, y, q_w, 32),
+            "skin_browse_query",
+            self.skin_browse_query,
+            "Search online skins (knight, cyberpunk, cat, or Java player name)...",
+            register=active,
+            prefix="/",
+        )
+        cur_src = self.skin_browse_source
+        self._button(
+            screen,
+            pg.Rect(x + q_w + 8, y, 130, 32),
+            f"Src: {cur_src}",
+            lambda s=cur_src: setattr(
+                self,
+                "skin_browse_source",
+                SKIN_BROWSER_SOURCES[(SKIN_BROWSER_SOURCES.index(s) + 1) % len(SKIN_BROWSER_SOURCES)],
+            ),
+            font=self.f_mono_sm,
+            register=active,
+        )
+        self._button(
+            screen,
+            pg.Rect(x + q_w + 146, y, 82, 32),
+            "Search",
+            lambda: (setattr(self, "skin_browse_page", 1), self._pg_skin_browse_search()),
+            bg=self.C_ACCENT,
+            hover_bg=self.C_ACCENT_HOVER,
+            fg=(10, 20, 14),
+            border_color=None,
+            font=self.f_small_b,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+        self._button(
+            screen,
+            pg.Rect(x + q_w + 236, y, 34, 32),
+            "<",
+            lambda: (setattr(self, "skin_browse_page", max(1, self.skin_browse_page - 1)), self._pg_skin_browse_search()),
+            font=self.f_mono_b,
+            enabled=(self.skin_browse_page > 1 and not self.runner.busy),
+            register=active,
+        )
+        self._button(
+            screen,
+            pg.Rect(x + q_w + 276, y, 34, 32),
+            ">",
+            lambda: (setattr(self, "skin_browse_page", self.skin_browse_page + 1), self._pg_skin_browse_search()),
+            font=self.f_mono_b,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+
+        view_rect = pg.Rect(x, y + 42, w, max(80, h - 42))
+        self._draw_rect(screen, self.C_SURFACE, view_rect, radius=9)
+        self._draw_rect(screen, self.C_BORDER, view_rect, radius=9, border=1)
+
+        results = self.skin_browse_results
+        if not results:
+            msg = self.skin_browse_warnings[0] if self.skin_browse_warnings else "Click Search (or leave blank for popular online skins)."
+            self._draw_text(screen, self.f_body, msg, view_rect.x + 18, view_rect.y + 22, self.C_AMBER if self.skin_browse_warnings else self.C_MUTED, max_px=view_rect.w - 36)
+            return
+
+        row_h = 58
+        vis = max(1, (view_rect.h - 14) // row_h)
+        max_sc = max(0, len(results) - vis)
+        self.skin_browse_scroll = max(0, min(self.skin_browse_scroll, max_sc))
+        if active:
+            self._scroll_zones.append(
+                (view_rect, lambda d, ms=max_sc: setattr(self, "skin_browse_scroll", max(0, min(ms, self.skin_browse_scroll - d))))
+            )
+        old_clip = screen.get_clip()
+        screen.set_clip(pg.Rect(view_rect.x + 2, view_rect.y + 2, view_rect.w - 4, view_rect.h - 4))
+        for i in range(self.skin_browse_scroll, min(len(results), self.skin_browse_scroll + vis + 1)):
+            it = results[i]
+            ry = view_rect.y + 8 + (i - self.skin_browse_scroll) * row_h
+            sr = pg.Rect(view_rect.x + 10, ry, view_rect.w - 24, row_h - 6)
+            if sr.y > view_rect.bottom:
+                break
+            is_s = i == self.skin_browse_idx
+            self._draw_rect(screen, self.C_CARD_ACTIVE if is_s else self.C_CARD, sr, radius=7)
+            self._draw_rect(screen, self.C_ACCENT if is_s else self.C_BORDER, sr, radius=7, border=1)
+            if active:
+                self._hitboxes.append((sr, lambda idx=i: setattr(self, "skin_browse_idx", idx)))
+
+            head_surf = self._get_skin_head_from_url(it.get("skin_url") or "", 40)
+            if head_surf is not None:
+                screen.blit(head_surf, (sr.x + 8, sr.y + 6))
+            self._draw_text(screen, self.f_bold, it.get("name", "?"), sr.x + 58, sr.y + 7, self.C_TEXT, max_px=max(80, sr.w - 370))
+            self._draw_text(
+                screen,
+                self.f_mono_sm,
+                f"[{it.get('source', '?')}]  {it.get('variant', 'classic')}  |  {it.get('author', '')}",
+                sr.x + 58,
+                sr.y + 27,
+                self.C_DIM,
+                max_px=max(80, sr.w - 370),
+            )
+            self._button(
+                screen,
+                pg.Rect(sr.right - 306, sr.y + 11, 64, 30),
+                "Edit",
+                lambda item=it: self._skin_ed_load_online_item(item),
+                bg=self.C_SURFACE,
+                hover_bg=self.C_BLUE,
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+                register=active,
+            )
+            self._button(
+                screen,
+                pg.Rect(sr.right - 236, sr.y + 11, 72, 30),
+                "Save",
+                lambda item=it: self._pg_skin_save_online(item, apply_now=False),
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+                register=active,
+            )
+            self._button(
+                screen,
+                pg.Rect(sr.right - 158, sr.y + 11, 74, 30),
+                "Apply",
+                lambda item=it: self._pg_skin_save_online(item, apply_now=True),
+                bg=self.C_ACCENT,
+                hover_bg=self.C_ACCENT_HOVER,
+                fg=(10, 20, 14),
+                border_color=None,
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+                register=active,
+            )
+            self._button(
+                screen,
+                pg.Rect(sr.right - 78, sr.y + 11, 68, 30),
+                "Page",
+                lambda u=it.get("page_url", ""): webbrowser.open(u) if u else None,
+                font=self.f_small_b,
+                register=active,
+            )
+        screen.set_clip(old_clip)
+        self._draw_scrollbar(screen, view_rect, len(results), vis, self.skin_browse_scroll)
+
+    def _render_skins_editor_subtab(self, screen, rect, active: bool) -> None:
+        pg = self.pg
+        x, y, w, h = rect.x, rect.y, rect.w, rect.h
+        left_w = 204
+        right_w = 224 if w >= 760 else 0
+        mid_x = x + left_w + 12
+        mid_w = max(200, w - left_w - (right_w + 24 if right_w else 12))
+
+        # Left Tool & Palette Panel
+        lpanel = pg.Rect(x, y, left_w, h)
+        self._draw_rect(screen, self.C_SURFACE, lpanel, radius=9)
+        self._draw_rect(screen, self.C_BORDER, lpanel, radius=9, border=1)
+
+        ty = lpanel.y + 12
+        lx = lpanel.x + 12
+        lbw = left_w - 24
+        self._draw_text(screen, self.f_mono_sm, "TOOLS (Right-Click=Pick)", lx, ty, self.C_DIM)
+        ty += 20
+        half = (lbw - 6) // 2
+        for idx, (tk_id, tk_lbl) in enumerate((("brush", "Brush"), ("eraser", "Eraser"), ("fill", "Fill"), ("eyedrop", "Picker"))):
+            tx = lx + (idx % 2) * (half + 6)
+            is_on = self.skin_ed_tool == tk_id
+            self._button(
+                screen,
+                pg.Rect(tx, ty, half, 26),
+                tk_lbl,
+                lambda t=tk_id: setattr(self, "skin_ed_tool", t),
+                bg=self.C_CARD_ACTIVE if is_on else self.C_CARD,
+                fg=self.C_ACCENT if is_on else self.C_TEXT,
+                border_color=self.C_ACCENT if is_on else self.C_BORDER,
+                font=self.f_small_b,
+                register=active,
+            )
+            if idx % 2 == 1:
+                ty += 31
+
+        ty += 4
+        for attr, lbl in (("skin_ed_mirror", "Mirror X"), ("skin_ed_grid", "Grid"), ("skin_ed_uv", "UV Guide")):
+            val = bool(getattr(self, attr))
+            self._button(
+                screen,
+                pg.Rect(lx, ty, lbw, 24),
+                f"{lbl}: {'ON' if val else 'OFF'}",
+                lambda a=attr: setattr(self, a, not bool(getattr(self, a))),
+                bg=self.C_CARD_ACTIVE if val else self.C_CARD,
+                fg=self.C_ACCENT if val else self.C_MUTED,
+                border_color=self.C_ACCENT if val else self.C_BORDER,
+                font=self.f_mono_sm,
+                register=active,
+            )
+            ty += 28
+
+        # Undo / Redo
+        self._button(screen, pg.Rect(lx, ty, half, 24), "Undo ^Z", self._skin_ed_undo_action, font=self.f_mono_sm, enabled=bool(self.skin_ed_undo), register=active)
+        self._button(screen, pg.Rect(lx + half + 6, ty, half, 24), "Redo ^Y", self._skin_ed_redo_action, font=self.f_mono_sm, enabled=bool(self.skin_ed_redo), register=active)
+        ty += 32
+
+        # Active Color + Hex Input + Swatches
+        self._draw_text(screen, self.f_mono_sm, "COLOR", lx, ty, self.C_DIM)
+        ty += 18
+        pg.draw.rect(screen, self.skin_ed_color[:3], pg.Rect(lx, ty, 28, 28), border_radius=5)
+        self._draw_rect(screen, self.C_BORDER_HI, pg.Rect(lx, ty, 28, 28), radius=5, border=1)
+        self._input_box(screen, pg.Rect(lx + 34, ty, lbw - 78, 28), "skin_ed_hex", self.skin_ed_hex, "#1BD96A", register=active, mono=True)
+        self._button(screen, pg.Rect(lx + lbw - 40, ty, 40, 28), "Set", self._skin_ed_apply_hex, font=self.f_mono_sm, register=active)
+        ty += 36
+
+        sw_sz = (lbw - 18) // 4
+        for idx, col in enumerate(SKIN_EDITOR_PALETTE):
+            if ty + sw_sz > lpanel.bottom - 10:
+                break
+            sx = lx + (idx % 4) * (sw_sz + 6)
+            sy = ty + (idx // 4) * (sw_sz + 6)
+            sr = pg.Rect(sx, sy, sw_sz, sw_sz)
+            pg.draw.rect(screen, col[:3], sr, border_radius=4)
+            is_c = self.skin_ed_color[:3] == col[:3]
+            self._draw_rect(screen, self.C_TEXT if is_c else self.C_BORDER, sr, radius=4, border=2 if is_c else 1)
+            if active:
+                self._hitboxes.append((
+                    sr,
+                    lambda c=col: (
+                        setattr(self, "skin_ed_color", c),
+                        setattr(self, "skin_ed_hex", f"#{c[0]:02X}{c[1]:02X}{c[2]:02X}"),
+                        setattr(self, "skin_ed_tool", "brush") if self.skin_ed_tool == "eraser" else None,
+                    ),
+                ))
+
+        # Center 64x64 Interactive Pixel Canvas
+        mpanel = pg.Rect(mid_x, y, mid_w, h)
+        self._draw_rect(screen, self.C_SURFACE, mpanel, radius=9)
+        self._draw_rect(screen, self.C_BORDER, mpanel, radius=9, border=1)
+
+        cell = max(3, min((mpanel.w - 28) // 64, (mpanel.h - 46) // 64))
+        c_sz = cell * 64
+        cx = mpanel.x + (mpanel.w - c_sz) // 2
+        cy = mpanel.y + 28 + max(0, (mpanel.h - 36 - c_sz) // 2)
+        crect = pg.Rect(cx, cy, c_sz, c_sz)
+        self._skin_canvas_rect = crect
+
+        self._draw_text(
+            screen,
+            self.f_mono_sm,
+            f"64x64 TEXTURE CANVAS ({cell}x zoom) — Left-drag: Paint | Right-click: Eyedropper",
+            mpanel.x + 12,
+            mpanel.y + 8,
+            self.C_DIM,
+            max_px=mpanel.w - 24,
+        )
+
+        # Checkerboard transparency backdrop
+        chk = max(4, cell * 2)
+        for yy in range(0, c_sz, chk):
+            for xx in range(0, c_sz, chk):
+                c_bg = (34, 38, 48) if ((xx // chk + yy // chk) % 2 == 0) else (24, 27, 35)
+                pg.draw.rect(screen, c_bg, pg.Rect(cx + xx, cy + yy, min(chk, c_sz - xx), min(chk, c_sz - yy)))
+
+        self._skin_ed_rebuild_surface()
+        if self._skin_ed_surf is not None:
+            scaled = pg.transform.scale(self._skin_ed_surf, (c_sz, c_sz))
+            screen.blit(scaled, (cx, cy))
+
+        if self.skin_ed_grid and cell >= 4:
+            for g in range(0, 65, 2 if cell < 6 else 1):
+                col_g = (44, 50, 64) if (g % 8 != 0) else (66, 76, 98)
+                pg.draw.line(screen, col_g, (cx + g * cell, cy), (cx + g * cell, cy + c_sz))
+                pg.draw.line(screen, col_g, (cx, cy + g * cell), (cx + c_sz, cy + g * cell))
+
+        if self.skin_ed_uv:
+            for ux, uy, uw, uh, ulbl in SKIN_UV_REGIONS:
+                ur = pg.Rect(cx + ux * cell, cy + uy * cell, uw * cell, uh * cell)
+                pg.draw.rect(screen, (56, 189, 248), ur, 1)
+                self._draw_text(screen, self.f_mono_sm, ulbl, ur.x + 3, ur.y + 2, (56, 189, 248))
+
+        pg.draw.rect(screen, self.C_BORDER_HI, crect, 1)
+
+        # Right Preview & Save Panel
+        if right_w > 0:
+            rpanel = pg.Rect(mpanel.right + 12, y, right_w, h)
+            self._draw_rect(screen, self.C_SURFACE, rpanel, radius=9)
+            self._draw_rect(screen, self.C_BORDER, rpanel, radius=9, border=1)
+
+            rx = rpanel.x + 12
+            ry = rpanel.y + 12
+            rbw = right_w - 24
+            self._draw_text(screen, self.f_mono_sm, "LIVE PREVIEW", rx, ry, self.C_DIM)
+            ry += 18
+            pw = (rbw - 8) // 2
+            ph = min(175, max(108, h - 240))
+            self._draw_skin_char_preview_pg(screen, pg.Rect(rx, ry, pw, ph), back=False)
+            self._draw_skin_char_preview_pg(screen, pg.Rect(rx + pw + 8, ry, pw, ph), back=True)
+            ry += ph + 12
+
+            self._draw_text(screen, self.f_mono_sm, "Skin Name", rx, ry, self.C_DIM)
+            ry += 16
+            self._input_box(screen, pg.Rect(rx, ry, rbw, 28), "skin_ed_name", self.skin_ed_name, "Custom Skin", register=active)
+            ry += 34
+            self._button(
+                screen,
+                pg.Rect(rx, ry, rbw, 26),
+                f"Model: {self.skin_ed_variant}",
+                lambda: setattr(self, "skin_ed_variant", "slim" if self.skin_ed_variant == "classic" else "classic"),
+                font=self.f_mono_sm,
+                register=active,
+            )
+            ry += 32
+            half_r = (rbw - 6) // 2
+            self._button(
+                screen,
+                pg.Rect(rx, ry, half_r, 26),
+                "Starter",
+                lambda: self._skin_ed_load_rgba(create_starter_skin_rgba64(), "Starter Skin", self.skin_ed_variant),
+                font=self.f_small_b,
+                register=active,
+            )
+            self._button(
+                screen,
+                pg.Rect(rx + half_r + 6, ry, half_r, 26),
+                "Blank",
+                lambda: self._skin_ed_load_rgba(bytearray(64 * 64 * 4), "Blank Skin", self.skin_ed_variant),
+                font=self.f_small_b,
+                register=active,
+            )
+            ry += 34
+            self._button(
+                screen,
+                pg.Rect(rx, ry, rbw, 30),
+                "Save to Library",
+                lambda: self._skin_ed_save(apply_now=False),
+                bg=self.C_BLUE,
+                hover_bg=self.C_BLUE_HOVER,
+                border_color=None,
+                font=self.f_small_b,
+                register=active,
+            )
+            ry += 36
+            self._button(
+                screen,
+                pg.Rect(rx, ry, rbw, 32),
+                "Save & Apply Mojang",
+                lambda: self._skin_ed_save(apply_now=True),
+                bg=self.C_ACCENT,
+                hover_bg=self.C_ACCENT_HOVER,
+                fg=(10, 20, 14),
+                border_color=None,
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+                register=active,
+            )
+
 
     def _pg_skin_upload_file(self, save_only: bool = False) -> None:
-        variant = (self.modal.get("variant") if self.modal else None) or "classic"
+        variant = self.skin_variant or "classic"
         chosen = _browse_skin_png_dialog()
         if not chosen:
             self.status_msg = "Skin file selection cancelled."
@@ -15216,7 +16246,7 @@ class LauncherPygameGUI:
             self.status_msg = "Uploading skin file to Mojang..."
 
     def _pg_skin_upload_url(self, save_only: bool = False) -> None:
-        variant = (self.modal.get("variant") if self.modal else None) or "classic"
+        variant = self.skin_variant or "classic"
         title = "Add Skin to Library from PNG URL" if save_only else "Upload & Apply Skin from PNG URL"
 
         def _submit(url: str) -> None:
@@ -16093,6 +17123,12 @@ class LauncherPygameGUI:
             return self.modpack_input
         if self.focused_input == "console_input":
             return self.console_input
+        if self.focused_input == "skin_browse_query":
+            return self.skin_browse_query
+        if self.focused_input == "skin_ed_name":
+            return self.skin_ed_name
+        if self.focused_input == "skin_ed_hex":
+            return self.skin_ed_hex
         if self.modal and self.focused_input and self.focused_input.startswith("modal:"):
             subk = self.focused_input.split(":", 1)[1]
             if self.modal["kind"] == "palette" and subk == "palette":
@@ -16112,6 +17148,12 @@ class LauncherPygameGUI:
             self.modpack_input = new_val
         elif self.focused_input == "console_input":
             self.console_input = new_val
+        elif self.focused_input == "skin_browse_query":
+            self.skin_browse_query = new_val
+        elif self.focused_input == "skin_ed_name":
+            self.skin_ed_name = new_val
+        elif self.focused_input == "skin_ed_hex":
+            self.skin_ed_hex = new_val
         elif self.modal and self.focused_input and self.focused_input.startswith("modal:"):
             subk = self.focused_input.split(":", 1)[1]
             if self.modal["kind"] == "palette" and subk == "palette":
@@ -16183,6 +17225,13 @@ class LauncherPygameGUI:
                 return
             if self.focused_input == "console_input":
                 self._send_console_input()
+                return
+            if self.focused_input == "skin_browse_query":
+                self.skin_browse_page = 1
+                self._pg_skin_browse_search()
+                return
+            if self.focused_input == "skin_ed_hex":
+                self._skin_ed_apply_hex()
                 return
 
         # INSERT MODE: Text editing in focused inputs
@@ -16256,8 +17305,16 @@ class LauncherPygameGUI:
                         self.modal["scroll"] = max(0, self.modal["scroll"] - 2)
             return
 
+        if ctrl and self.tab == 5 and self.skins_subtab == "editor":
+            if event.key == pg.K_z:
+                self._skin_ed_undo_action()
+                return
+            if event.key == pg.K_y:
+                self._skin_ed_redo_action()
+                return
+
         ch = event.unicode or ""
-        if ch in ("1", "2", "3", "4", "5"):
+        if ch in ("1", "2", "3", "4", "5", "6"):
             self._switch_tab(int(ch) - 1)
             return
         if ch == ":":
@@ -16355,11 +17412,22 @@ class LauncherPygameGUI:
                     elif event.type == pg.MOUSEMOTION:
                         if self._active_drag is not None:
                             self._apply_panel_drag(event.pos)
+                        elif self._skin_painting and self.modal is None and self.tab == 5 and self.skins_subtab == "editor":
+                            self._skin_ed_paint_at(event.pos, button=1, is_press=False)
                     elif event.type == pg.MOUSEBUTTONUP:
-                        if event.button == 1 and self._active_drag is not None:
-                            self._active_drag = None
-                    elif event.type == pg.MOUSEBUTTONDOWN:
                         if event.button == 1:
+                            self._active_drag = None
+                            self._skin_painting = False
+                    elif event.type == pg.MOUSEBUTTONDOWN:
+                        if event.button == 3 and self.modal is None and self.tab == 5 and self.skins_subtab == "editor":
+                            if self._skin_ed_paint_at(event.pos, button=3, is_press=True):
+                                continue
+                        if event.button == 1:
+                            if self.modal is None and self.tab == 5 and self.skins_subtab == "editor":
+                                if self._skin_ed_paint_at(event.pos, button=1, is_press=True):
+                                    self._skin_painting = True
+                                    self.focused_input = None
+                                    continue
                             started_drag = False
                             if self.modal is None:
                                 for s_name, s_orient, s_rect in self._splitters:
@@ -17487,6 +18555,11 @@ class LauncherTkGUI:
             self.skin_browse_tree.heading(c, text=txt)
             self.skin_browse_tree.column(c, width=w)
         self.skin_browse_tree.pack(fill="both", expand=True)
+        # Sub-tab C: 64x64 Pixel-Art Skin Editor
+        ed_tab = ttk.Frame(sub_nb, padding=8)
+        sub_nb.add(ed_tab, text="Skin Editor")
+        self._build_tk_skin_editor(ed_tab)
+
 
     def _tk_skin_browse(self, page: int = 1) -> None:
         self.tk_skin_page = max(1, int(page))
@@ -17539,6 +18612,206 @@ class LauncherTkGUI:
         it = self.tk_skin_browse_items[int(sel[0])]
         if it.get("page_url"):
             webbrowser.open(it["page_url"])
+    def _build_tk_skin_editor(self, parent) -> None:
+        tk, ttk = self.tk, self.ttk
+        self.tk_ed_rgba = create_starter_skin_rgba64()
+        self.tk_ed_undo: list[bytes] = []
+        self.tk_ed_redo: list[bytes] = []
+        self.tk_ed_color = (27, 217, 106, 255)
+        self.tk_ed_tool = tk.StringVar(value="brush")
+        self.tk_ed_mirror = tk.BooleanVar(value=True)
+        self.tk_ed_uv = tk.BooleanVar(value=True)
+        self.tk_ed_name = tk.StringVar(value="Custom Skin")
+        self.tk_ed_variant = tk.StringVar(value="classic")
+        self._tk_ed_cell = 5
+        self._tk_ed_rects: list[list[int]] = []
+
+        top = ttk.Frame(parent)
+        top.pack(fill="x", pady=(0, 6))
+        for val, lbl in (("brush", "Brush"), ("eraser", "Eraser"), ("fill", "Fill"), ("eyedrop", "Picker")):
+            ttk.Radiobutton(top, text=lbl, value=val, variable=self.tk_ed_tool).pack(side="left", padx=3)
+        ttk.Checkbutton(top, text="Mirror X", variable=self.tk_ed_mirror).pack(side="left", padx=6)
+        ttk.Checkbutton(top, text="UV Guide", variable=self.tk_ed_uv, command=self._tk_ed_redraw_uv).pack(side="left", padx=4)
+        ttk.Button(top, text="Color...", command=self._tk_ed_pick_color).pack(side="left", padx=6)
+        self.tk_ed_swatch = tk.Label(top, text="   ", bg="#1bd96a", relief="solid", borderwidth=1)
+        self.tk_ed_swatch.pack(side="left", padx=(0, 8))
+        ttk.Button(top, text="Undo", command=self._tk_ed_undo).pack(side="left", padx=2)
+        ttk.Button(top, text="Redo", command=self._tk_ed_redo).pack(side="left", padx=2)
+        ttk.Button(top, text="Starter", command=lambda: self._tk_ed_load_rgba(create_starter_skin_rgba64(), "Starter Skin")).pack(side="right", padx=2)
+        ttk.Button(top, text="Blank", command=lambda: self._tk_ed_load_rgba(bytearray(64 * 64 * 4), "Blank Skin")).pack(side="right", padx=2)
+
+        body = ttk.Frame(parent)
+        body.pack(fill="both", expand=True)
+
+        c_px = 64 * self._tk_ed_cell
+        self.tk_ed_canvas = tk.Canvas(body, width=c_px, height=c_px, bg="#1a1e28", highlightthickness=1, highlightbackground="#464e60")
+        self.tk_ed_canvas.pack(side="left", padx=(0, 12), anchor="n")
+        self.tk_ed_canvas.bind("<Button-1>", lambda e: self._tk_ed_pointer(e, 1, True))
+        self.tk_ed_canvas.bind("<B1-Motion>", lambda e: self._tk_ed_pointer(e, 1, False))
+        self.tk_ed_canvas.bind("<Button-3>", lambda e: self._tk_ed_pointer(e, 3, True))
+
+        # Pre-allocate 64x64 pixel rectangles for fast updates
+        cs = self._tk_ed_cell
+        self._tk_ed_rects = []
+        for y in range(64):
+            row_ids: list[int] = []
+            for x in range(64):
+                rid = self.tk_ed_canvas.create_rectangle(x * cs, y * cs, (x + 1) * cs, (y + 1) * cs, outline="", fill="")
+                row_ids.append(rid)
+            self._tk_ed_rects.append(row_ids)
+
+        side = ttk.Frame(body)
+        side.pack(side="left", fill="y", expand=True)
+        ttk.Label(side, text="Skin Name:").pack(anchor="w")
+        ttk.Entry(side, textvariable=self.tk_ed_name, width=22).pack(anchor="w", pady=(2, 6))
+        ttk.Label(side, text="Model:").pack(anchor="w")
+        ttk.Combobox(side, textvariable=self.tk_ed_variant, values=SKIN_VARIANTS, width=19, state="readonly").pack(anchor="w", pady=(2, 8))
+
+        # Quick swatches
+        pal_f = ttk.Frame(side)
+        pal_f.pack(anchor="w", pady=(0, 10))
+        for idx, col in enumerate(SKIN_EDITOR_PALETTE):
+            hx = f"#{col[0]:02x}{col[1]:02x}{col[2]:02x}"
+            b = tk.Button(pal_f, bg=hx, width=2, height=1, relief="flat", command=lambda c=col, h=hx: self._tk_ed_set_color(c, h))
+            b.grid(row=idx // 4, column=idx % 4, padx=2, pady=2)
+
+        ttk.Button(side, text="Load Selected Library Skin", command=self._tk_ed_load_selected_lib).pack(fill="x", pady=2)
+        ttk.Button(side, text="Save to Library", command=lambda: self._tk_ed_save(False)).pack(fill="x", pady=2)
+        ttk.Button(side, text="Save & Apply to Mojang", command=lambda: self._tk_ed_save(True)).pack(fill="x", pady=4)
+
+        self._tk_ed_refresh_all()
+
+    def _tk_ed_set_color(self, col: tuple[int, int, int, int], hx: str) -> None:
+        self.tk_ed_color = col
+        self.tk_ed_swatch.configure(bg=hx)
+        if self.tk_ed_tool.get() == "eraser":
+            self.tk_ed_tool.set("brush")
+
+    def _tk_ed_pick_color(self) -> None:
+        from tkinter import colorchooser
+        rgb, hx = colorchooser.askcolor(color=self.tk_ed_swatch.cget("bg"), title="Pick Skin Color")
+        if rgb and hx:
+            self._tk_ed_set_color((int(rgb[0]), int(rgb[1]), int(rgb[2]), 255), hx)
+
+    def _tk_ed_refresh_pixel(self, x: int, y: int) -> None:
+        i = (y * 64 + x) * 4
+        a = self.tk_ed_rgba[i + 3]
+        if a == 0:
+            fill = "#222630" if ((x // 2 + y // 2) % 2 == 0) else "#181b23"
+        else:
+            fill = f"#{self.tk_ed_rgba[i]:02x}{self.tk_ed_rgba[i+1]:02x}{self.tk_ed_rgba[i+2]:02x}"
+        self.tk_ed_canvas.itemconfigure(self._tk_ed_rects[y][x], fill=fill)
+
+    def _tk_ed_redraw_uv(self) -> None:
+        self.tk_ed_canvas.delete("uv_guide")
+        if not self.tk_ed_uv.get():
+            return
+        cs = self._tk_ed_cell
+        for ux, uy, uw, uh, _lbl in SKIN_UV_REGIONS:
+            self.tk_ed_canvas.create_rectangle(
+                ux * cs, uy * cs, (ux + uw) * cs, (uy + uh) * cs,
+                outline="#38bdf8", width=1, tags="uv_guide",
+            )
+
+    def _tk_ed_refresh_all(self) -> None:
+        for y in range(64):
+            for x in range(64):
+                self._tk_ed_refresh_pixel(x, y)
+        self._tk_ed_redraw_uv()
+
+    def _tk_ed_load_rgba(self, rgba: bytearray, name: str, variant: str | None = None) -> None:
+        self.tk_ed_undo.append(bytes(self.tk_ed_rgba))
+        self.tk_ed_redo.clear()
+        self.tk_ed_rgba = bytearray(rgba)
+        self.tk_ed_name.set(name)
+        if variant:
+            self.tk_ed_variant.set(normalize_skin_variant(variant))
+        self._tk_ed_refresh_all()
+        self._set_status(f"Loaded '{name}' into Skin Editor.")
+
+    def _tk_ed_load_selected_lib(self) -> None:
+        sel = self.skin_tree.selection()
+        if not sel:
+            self._set_status("Select a skin on the My Library tab first.")
+            return
+        sk = find_library_skin(self.meta_dir, sel[0])
+        if not sk:
+            return
+        try:
+            rgba = decode_skin_png_to_rgba64(get_skin_file_path(self.meta_dir, sk).read_bytes())
+            self._tk_ed_load_rgba(rgba, sk.get("name") or "Edited Skin", sk.get("variant"))
+        except Exception as exc:
+            self.messagebox.showerror("Skin Editor", str(exc))
+
+    def _tk_ed_undo(self) -> None:
+        if not self.tk_ed_undo:
+            return
+        self.tk_ed_redo.append(bytes(self.tk_ed_rgba))
+        self.tk_ed_rgba = bytearray(self.tk_ed_undo.pop())
+        self._tk_ed_refresh_all()
+
+    def _tk_ed_redo(self) -> None:
+        if not self.tk_ed_redo:
+            return
+        self.tk_ed_undo.append(bytes(self.tk_ed_rgba))
+        self.tk_ed_rgba = bytearray(self.tk_ed_redo.pop())
+        self._tk_ed_refresh_all()
+
+    def _tk_ed_pointer(self, ev, button: int, is_press: bool) -> None:
+        cs = self._tk_ed_cell
+        px, py = ev.x // cs, ev.y // cs
+        if not (0 <= px < 64 and 0 <= py < 64):
+            return
+        tool = self.tk_ed_tool.get()
+        if button == 3 or tool == "eyedrop":
+            i = (py * 64 + px) * 4
+            if self.tk_ed_rgba[i + 3] > 0:
+                col = (self.tk_ed_rgba[i], self.tk_ed_rgba[i + 1], self.tk_ed_rgba[i + 2], 255)
+                self._tk_ed_set_color(col, f"#{col[0]:02x}{col[1]:02x}{col[2]:02x}")
+            return
+        if is_press:
+            self.tk_ed_undo.append(bytes(self.tk_ed_rgba))
+            if len(self.tk_ed_undo) > 30:
+                self.tk_ed_undo = self.tk_ed_undo[-30:]
+            self.tk_ed_redo.clear()
+        col = (0, 0, 0, 0) if tool == "eraser" else self.tk_ed_color
+        if tool == "fill":
+            if is_press and flood_fill_rgba64(self.tk_ed_rgba, px, py, col):
+                self._tk_ed_refresh_all()
+            return
+        def _put(xx: int, yy: int) -> None:
+            if 0 <= xx < 64 and 0 <= yy < 64:
+                i = (yy * 64 + xx) * 4
+                self.tk_ed_rgba[i : i + 4] = bytes(col)
+                self._tk_ed_refresh_pixel(xx, yy)
+        _put(px, py)
+        if self.tk_ed_mirror.get():
+            for rx, ry, rw, rh in (
+                (8, 8, 8, 8), (24, 8, 8, 8), (40, 8, 8, 8), (56, 8, 8, 8),
+                (20, 20, 8, 12), (32, 20, 8, 12), (20, 36, 8, 12), (32, 36, 8, 12),
+            ):
+                if rx <= px < rx + rw and ry <= py < ry + rh:
+                    _put(rx + (rw - 1 - (px - rx)), py)
+                    break
+
+    def _tk_ed_save(self, apply_now: bool) -> None:
+        try:
+            png_bytes = encode_rgba_png(64, 64, self.tk_ed_rgba)
+            nm = self.tk_ed_name.get().strip() or "Custom Skin"
+            var = normalize_skin_variant(self.tk_ed_variant.get())
+            entry = add_skin_bytes_to_library(self.meta_dir, png_bytes, nm, variant=var)
+            self._refresh_skins_tree()
+            if not apply_now:
+                self._set_status(f"Saved '{entry['name']}' to Skin Library!")
+                return
+            self.runner.start(
+                f"Upload Skin ({nm})",
+                lambda: upload_skin_bytes_to_mojang(self.meta_dir, png_bytes, variant=var, filename=f"{entry['id']}.png"),
+                lambda _r, e: self._set_status(f"Upload failed: {e}" if e else f"Saved & applied '{nm}' to Mojang!"),
+            )
+        except Exception as exc:
+            self.messagebox.showerror("Skin Editor Error", str(exc))
+
 
 
     def _refresh_skins_tree(self) -> None:
@@ -18207,6 +19480,7 @@ WEBUI_HTML = """<!DOCTYPE html>
           <div class="toolbar">
             <button class="btn btn-sm btn-on" id="skinSubLibBtn" onclick="switchSkinSubTab('library')">My Library</button>
             <button class="btn btn-sm" id="skinSubBrowseBtn" onclick="switchSkinSubTab('browse')">Browse Online Skins</button>
+            <button class="btn btn-sm" id="skinSubEditorBtn" onclick="switchSkinSubTab('editor')">Skin Editor</button>
             <span class="mono" style="margin-left:auto;font-size:11px;color:var(--dim);">
               External:
               <a href="https://namemc.com/minecraft-skins" target="_blank" style="color:var(--cyan);">NameMC</a> |
@@ -18244,6 +19518,61 @@ WEBUI_HTML = """<!DOCTYPE html>
               </div>
             </div>
           </div>
+          <div class="panel" id="skinEditorPanel" style="display:none;flex:1;min-height:0;gap:14px;overflow:auto;">
+            <div style="display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap;width:100%;">
+              <!-- Tools & Palette -->
+              <div style="width:205px;display:flex;flex-direction:column;gap:8px;flex-shrink:0;">
+                <div class="mono" style="font-size:10px;color:var(--dim);">TOOLS (Right-Click = Picker)</div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+                  <button class="btn btn-sm btn-on" id="edTool_brush" onclick="setEdTool('brush')">Brush</button>
+                  <button class="btn btn-sm" id="edTool_eraser" onclick="setEdTool('eraser')">Eraser</button>
+                  <button class="btn btn-sm" id="edTool_fill" onclick="setEdTool('fill')">Fill</button>
+                  <button class="btn btn-sm" id="edTool_eyedrop" onclick="setEdTool('eyedrop')">Picker</button>
+                </div>
+                <button class="btn btn-sm mono btn-on" id="edMirrorBtn" onclick="edMirror=!edMirror;this.textContent='Mirror X: '+(edMirror?'ON':'OFF');this.classList.toggle('btn-on',edMirror);">Mirror X: ON</button>
+                <button class="btn btn-sm mono btn-on" id="edGridBtn" onclick="edGrid=!edGrid;this.textContent='Grid: '+(edGrid?'ON':'OFF');this.classList.toggle('btn-on',edGrid);renderSkinEditorCanvas();">Grid: ON</button>
+                <button class="btn btn-sm mono btn-on" id="edUvBtn" onclick="edUv=!edUv;this.textContent='UV Guide: '+(edUv?'ON':'OFF');this.classList.toggle('btn-on',edUv);renderSkinEditorCanvas();">UV Guide: ON</button>
+                <div style="display:flex;gap:6px;">
+                  <button class="btn btn-sm mono" style="flex:1;" onclick="edUndo()">Undo ^Z</button>
+                  <button class="btn btn-sm mono" style="flex:1;" onclick="edRedo()">Redo ^Y</button>
+                </div>
+                <div class="mono" style="font-size:10px;color:var(--dim);margin-top:4px;">COLOR</div>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <input type="color" id="edColorPicker" value="#1bd96a" style="width:42px;height:30px;padding:0;border:1px solid var(--border);background:none;cursor:pointer;" oninput="setEdColor(this.value)" />
+                  <input type="text" id="edColorHex" class="mono" value="#1BD96A" style="flex:1;" onchange="setEdColor(this.value)" />
+                </div>
+                <div id="edSwatches" style="display:grid;grid-template-columns:repeat(4,1fr);gap:5px;"></div>
+              </div>
+
+              <!-- 64x64 Interactive Pixel Canvas -->
+              <div style="display:flex;flex-direction:column;gap:6px;align-items:center;">
+                <div class="mono" style="font-size:10px;color:var(--dim);">64x64 TEXTURE CANVAS (Left-drag: Paint | Right-click: Eyedropper)</div>
+                <canvas id="skinEditorCanvas" width="448" height="448" style="image-rendering:pixelated;border:1px solid var(--border-hi);border-radius:6px;cursor:crosshair;background:#181b23;"></canvas>
+              </div>
+
+              <!-- Live Preview & Save -->
+              <div style="width:220px;display:flex;flex-direction:column;gap:8px;flex-shrink:0;">
+                <div class="mono" style="font-size:10px;color:var(--dim);">LIVE PREVIEW (FRONT / BACK)</div>
+                <div style="display:flex;gap:8px;">
+                  <canvas id="edPreviewFront" width="96" height="192" style="image-rendering:pixelated;background:var(--input);border:1px solid var(--border-hi);border-radius:7px;"></canvas>
+                  <canvas id="edPreviewBack" width="96" height="192" style="image-rendering:pixelated;background:var(--input);border:1px solid var(--border-hi);border-radius:7px;"></canvas>
+                </div>
+                <input type="text" id="edSkinName" value="Custom Skin" placeholder="Skin name" />
+                <select id="edSkinVariant" class="mono" onchange="renderSkinEditorPreview()">
+                  <option value="classic">Classic (Steve)</option>
+                  <option value="slim">Slim (Alex)</option>
+                </select>
+                <div style="display:flex;gap:6px;">
+                  <button class="btn btn-sm" style="flex:1;" onclick="edLoadStarter()">Starter</button>
+                  <button class="btn btn-sm" style="flex:1;" onclick="edClearCanvas()">Blank</button>
+                  <button class="btn btn-sm" style="flex:1;" onclick="edDownloadPng()">Export</button>
+                </div>
+                <button class="btn btn-blue btn-sm" onclick="edSaveSkin(false)">Save to Library</button>
+                <button class="btn btn-primary btn-sm" onclick="edSaveSkin(true)">Save &amp; Apply to Mojang</button>
+              </div>
+            </div>
+          </div>
+
         </section>
       </main>
 
@@ -18453,8 +19782,8 @@ function appendLogs(lines) {
     if (ln.includes("[ERROR]") || ln.includes("Traceback")) div.className = "log-err";
     else if (ln.includes("[WARN]")) div.className = "log-warn";
     else if (ln.startsWith("> ")) div.className = "log-cmd";
-    else if (/\[(AUTH|TUNNEL|PORT-FWD|INSTALL|COMBO)\]/.test(ln)) div.className = "log-info";
-    else if (/\[(HTTP|DOWNLOAD|MODS-CACHE|META)\]/.test(ln)) div.className = "log-dim";
+    else if (/\\[(AUTH|TUNNEL|PORT-FWD|INSTALL|COMBO)\\]/.test(ln)) div.className = "log-info";
+    else if (/\\[(HTTP|DOWNLOAD|MODS-CACHE|META)\\]/.test(ln)) div.className = "log-dim";
     div.textContent = ln;
     el.appendChild(div);
   }
@@ -19162,6 +20491,7 @@ async function loadSkins() {
             <div class="mono" style="font-size:10px;color:var(--dim);">${esc(sk.added_at || "")}</div>
             <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:4px;">
               <button class="btn btn-sm btn-primary" onclick="applyLibrarySkin('${esc(sk.id)}','${esc(sk.name)}')">Apply</button>
+              <button class="btn btn-sm" onclick="editSkinInEditor('/api/skins/file/${encodeURIComponent(sk.id)}.png'+(authToken?'?token='+encodeURIComponent(authToken):''),'${esc(sk.name)}','${esc(sk.variant)}')">Edit</button>
               <button class="btn btn-sm mono" onclick="toggleSkinVariant('${esc(sk.id)}')">${sk.variant === "slim" ? "Slim" : "Classic"}</button>
               <button class="btn btn-sm btn-ghost-danger" onclick="deleteLibrarySkin('${esc(sk.id)}','${esc(sk.name)}')">Del</button>
             </div>
@@ -19258,13 +20588,255 @@ let skinBrowsePage = 1;
 let skinBrowseResults = [];
 
 function switchSkinSubTab(which) {
-  const isLib = which === "library";
-  document.getElementById("skinLibPanel").style.display = isLib ? "block" : "none";
-  document.getElementById("skinBrowsePanel").style.display = isLib ? "flex" : "none";
-  document.getElementById("skinSubLibBtn").classList.toggle("btn-on", isLib);
-  document.getElementById("skinSubBrowseBtn").classList.toggle("btn-on", !isLib);
-  if (!isLib && !skinBrowseResults.length) browseOnlineSkins(1);
+  document.getElementById("skinLibPanel").style.display = which === "library" ? "block" : "none";
+  document.getElementById("skinBrowsePanel").style.display = which === "browse" ? "flex" : "none";
+  document.getElementById("skinEditorPanel").style.display = which === "editor" ? "flex" : "none";
+  document.getElementById("skinSubLibBtn").classList.toggle("btn-on", which === "library");
+  document.getElementById("skinSubBrowseBtn").classList.toggle("btn-on", which === "browse");
+  document.getElementById("skinSubEditorBtn").classList.toggle("btn-on", which === "editor");
+  if (which === "browse" && !skinBrowseResults.length) browseOnlineSkins(1);
+  if (which === "editor") initSkinEditor();
 }
+/* ---------- Interactive 64x64 WebUI Skin Editor ---------- */
+const ED_PALETTE = [
+  "#f4c6a0","#d9a076","#a66f4a","#663e2a",
+  "#181a20","#f2f5fa","#94a3b8","#475569",
+  "#ef4444","#f97316","#facc15","#1bd96a",
+  "#38bdf8","#3b82f6","#a78bfa","#ec4899"
+];
+const ED_UV_BOXES = [
+  [0,0,32,16,"HEAD"],[32,0,32,16,"HAT"],
+  [0,16,16,16,"R.LEG"],[16,16,24,16,"TORSO"],[40,16,16,16,"R.ARM"],
+  [0,32,16,16,"R.PANT"],[16,32,24,16,"JACKET"],[40,32,16,16,"R.SLV"],
+  [0,48,16,16,"L.PANT"],[16,48,16,16,"L.LEG"],[32,48,16,16,"L.ARM"],[48,48,16,16,"L.SLV"]
+];
+const edSrcCanvas = document.createElement("canvas");
+edSrcCanvas.width = 64; edSrcCanvas.height = 64;
+const edSrcCtx = edSrcCanvas.getContext("2d", { willReadFrequently: true });
+let edTool = "brush", edColor = "#1bd96a", edMirror = true, edGrid = true, edUv = true;
+let edUndoStack = [], edRedoStack = [], edDrawing = false, edInitDone = false;
+
+function initSkinEditor() {
+  if (edInitDone) return;
+  edInitDone = true;
+  document.getElementById("edSwatches").innerHTML = ED_PALETTE.map(c =>
+    `<button style="height:24px;border-radius:4px;border:1px solid var(--border);background:${c};cursor:pointer;" onclick="setEdColor('${c}')"></button>`
+  ).join("");
+  const cv = document.getElementById("skinEditorCanvas");
+  cv.addEventListener("contextmenu", e => e.preventDefault());
+  cv.addEventListener("mousedown", e => {
+    edDrawing = true;
+    handleEdPointer(e, e.button === 2 ? 3 : 1, true);
+  });
+  window.addEventListener("mouseup", () => { edDrawing = false; });
+  cv.addEventListener("mousemove", e => {
+    if (edDrawing) handleEdPointer(e, 1, false);
+  });
+  edLoadStarter();
+}
+
+function setEdTool(t) {
+  edTool = t;
+  ["brush","eraser","fill","eyedrop"].forEach(k => {
+    document.getElementById("edTool_" + k)?.classList.toggle("btn-on", k === t);
+  });
+}
+
+function setEdColor(hex) {
+  if (!/^#?[0-9a-f]{6}$/i.test(hex.trim())) return;
+  edColor = (hex.startsWith("#") ? hex : ("#" + hex)).toLowerCase();
+  document.getElementById("edColorPicker").value = edColor;
+  document.getElementById("edColorHex").value = edColor.toUpperCase();
+  if (edTool === "eraser") setEdTool("brush");
+}
+
+function edPushUndo() {
+  edUndoStack.push(edSrcCtx.getImageData(0, 0, 64, 64));
+  if (edUndoStack.length > 40) edUndoStack.shift();
+  edRedoStack = [];
+}
+function edUndo() {
+  if (!edUndoStack.length) return;
+  edRedoStack.push(edSrcCtx.getImageData(0, 0, 64, 64));
+  edSrcCtx.putImageData(edUndoStack.pop(), 0, 0);
+  renderSkinEditorCanvas();
+}
+function edRedo() {
+  if (!edRedoStack.length) return;
+  edUndoStack.push(edSrcCtx.getImageData(0, 0, 64, 64));
+  edSrcCtx.putImageData(edRedoStack.pop(), 0, 0);
+  renderSkinEditorCanvas();
+}
+
+function edClearCanvas() {
+  edPushUndo();
+  edSrcCtx.clearRect(0, 0, 64, 64);
+  renderSkinEditorCanvas();
+}
+
+function edLoadStarter() {
+  edPushUndo();
+  edSrcCtx.clearRect(0, 0, 64, 64);
+  const f = (x, y, w, h, c) => { edSrcCtx.fillStyle = c; edSrcCtx.fillRect(x, y, w, h); };
+  f(0,8,32,8,"#e8ba94"); f(8,0,16,8,"#362820"); f(0,8,32,2,"#362820"); f(16,8,16,6,"#362820");
+  f(9,11,1,1,"#f2f5fa"); f(10,11,1,1,"#2e92e8"); f(13,11,1,1,"#2e92e8"); f(14,11,1,1,"#f2f5fa"); f(11,13,2,1,"#a86c54");
+  f(16,16,24,16,"#1bba60"); f(20,20,8,2,"#138a48"); f(23,22,2,10,"#138a48");
+  [[40,16],[32,48]].forEach(([ax,ay]) => { f(ax,ay,16,12,"#1bba60"); f(ax,ay+12,16,4,"#e8ba94"); });
+  [[0,16],[16,48]].forEach(([lx,ly]) => { f(lx,ly,16,13,"#344e88"); f(lx,ly+13,16,3,"#2a2e38"); });
+  renderSkinEditorCanvas();
+}
+
+function editSkinInEditor(imgUrl, name, variant = "classic") {
+  switchSkinSubTab("editor");
+  initSkinEditor();
+  const img = new Image();
+  img.crossOrigin = "anonymous";
+  img.onload = () => {
+    edPushUndo();
+    edSrcCtx.clearRect(0, 0, 64, 64);
+    edSrcCtx.drawImage(img, 0, 0);
+    document.getElementById("edSkinName").value = name || "Edited Skin";
+    document.getElementById("edSkinVariant").value = variant === "slim" ? "slim" : "classic";
+    renderSkinEditorCanvas();
+    setStatus("Loaded '" + (name || "skin") + "' into Skin Editor.");
+  };
+  img.src = imgUrl;
+}
+
+function handleEdPointer(e, btn, isPress) {
+  const cv = document.getElementById("skinEditorCanvas");
+  const rect = cv.getBoundingClientRect();
+  const px = Math.floor(((e.clientX - rect.left) / rect.width) * 64);
+  const py = Math.floor(((e.clientY - rect.top) / rect.height) * 64);
+  if (px < 0 || px >= 64 || py < 0 || py >= 64) return;
+
+  if (btn === 3 || edTool === "eyedrop") {
+    const d = edSrcCtx.getImageData(px, py, 1, 1).data;
+    if (d[3] > 0) {
+      const hx = "#" + [d[0],d[1],d[2]].map(v => v.toString(16).padStart(2, "0")).join("");
+      setEdColor(hx);
+      if (edTool === "eyedrop") setEdTool("brush");
+    }
+    return;
+  }
+  if (isPress) edPushUndo();
+
+  if (edTool === "fill") {
+    if (!isPress) return;
+    const imgD = edSrcCtx.getImageData(0, 0, 64, 64);
+    const d = imgD.data;
+    const si = (py * 64 + px) * 4;
+    const tr = d[si], tg = d[si+1], tb = d[si+2], ta = d[si+3];
+    const nr = parseInt(edColor.slice(1,3),16), ng = parseInt(edColor.slice(3,5),16), nb = parseInt(edColor.slice(5,7),16), na = 255;
+    if (tr===nr && tg===ng && tb===nb && ta===na) return;
+    const st = [[px, py]], seen = new Uint8Array(4096);
+    while (st.length) {
+      const [x, y] = st.pop();
+      if (x<0||x>=64||y<0||y>=64) continue;
+      const k = y*64+x;
+      if (seen[k]) continue;
+      const i = k*4;
+      if (d[i]!==tr||d[i+1]!==tg||d[i+2]!==tb||d[i+3]!==ta) continue;
+      seen[k] = 1;
+      d[i]=nr; d[i+1]=ng; d[i+2]=nb; d[i+3]=na;
+      st.push([x+1,y],[x-1,y],[x,y+1],[x,y-1]);
+    }
+    edSrcCtx.putImageData(imgD, 0, 0);
+    renderSkinEditorCanvas();
+    return;
+  }
+
+  const paintPx = (xx, yy) => {
+    if (edTool === "eraser") edSrcCtx.clearRect(xx, yy, 1, 1);
+    else { edSrcCtx.fillStyle = edColor; edSrcCtx.fillRect(xx, yy, 1, 1); }
+  };
+  paintPx(px, py);
+  if (edMirror) {
+    const boxes = [[8,8,8,8],[24,8,8,8],[40,8,8,8],[56,8,8,8],[20,20,8,12],[32,20,8,12],[20,36,8,12],[32,36,8,12]];
+    for (const [rx,ry,rw,rh] of boxes) {
+      if (px>=rx && px<rx+rw && py>=ry && py<ry+rh) {
+        paintPx(rx + (rw - 1 - (px - rx)), py);
+        break;
+      }
+    }
+  }
+  renderSkinEditorCanvas();
+}
+
+function renderSkinEditorCanvas() {
+  const cv = document.getElementById("skinEditorCanvas");
+  const ctx = cv.getContext("2d");
+  const s = 7;
+  for (let y = 0; y < 64; y += 2) {
+    for (let x = 0; x < 64; x += 2) {
+      ctx.fillStyle = ((x/2 + y/2) % 2 === 0) ? "#222630" : "#181b23";
+      ctx.fillRect(x * s, y * s, s * 2, s * 2);
+    }
+  }
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(edSrcCanvas, 0, 0, 64 * s, 64 * s);
+  if (edGrid) {
+    ctx.strokeStyle = "rgba(100,116,139,0.22)";
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 64; i++) {
+      ctx.beginPath(); ctx.moveTo(i*s+0.5, 0); ctx.lineTo(i*s+0.5, 64*s); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, i*s+0.5); ctx.lineTo(64*s, i*s+0.5); ctx.stroke();
+    }
+  }
+  if (edUv) {
+    ctx.strokeStyle = "#38bdf8";
+    ctx.fillStyle = "#38bdf8";
+    ctx.font = "bold 9px monospace";
+    for (const [ux,uy,uw,uh,lbl] of ED_UV_BOXES) {
+      ctx.strokeRect(ux*s+0.5, uy*s+0.5, uw*s-1, uh*s-1);
+      ctx.fillText(lbl, ux*s+3, uy*s+10);
+    }
+  }
+  renderSkinEditorPreview();
+}
+
+function renderSkinEditorPreview() {
+  const varName = document.getElementById("edSkinVariant").value || "classic";
+  const armW = varName === "slim" ? 3 : 4;
+  const drawSide = (canvasId, back) => {
+    const cv = document.getElementById(canvasId);
+    const ctx = cv.getContext("2d");
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    ctx.imageSmoothingEnabled = false;
+    const s = 5, ox = 8, oy = 14;
+    const p = (sx,sy,sw,sh,dx,dy) => ctx.drawImage(edSrcCanvas, sx,sy,sw,sh, ox+dx*s, oy+dy*s, sw*s, sh*s);
+    if (!back) {
+      p(8,8,8,8,4,0); p(20,20,8,12,4,8); p(44,20,armW,12,4-armW,8); p(36,52,armW,12,12,8); p(4,20,4,12,4,20); p(20,52,4,12,8,20);
+      p(40,8,8,8,4,0); p(20,36,8,12,4,8); p(44,36,armW,12,4-armW,8); p(52,52,armW,12,12,8); p(4,36,4,12,4,20); p(4,52,4,12,8,20);
+    } else {
+      p(24,8,8,8,4,0); p(32,20,8,12,4,8); p(44+armW+4,20,armW,12,12,8); p(36+armW+4,52,armW,12,4-armW,8); p(12,20,4,12,8,20); p(28,52,4,12,4,20);
+      p(56,8,8,8,4,0); p(32,36,8,12,4,8);
+    }
+  };
+  drawSide("edPreviewFront", false);
+  drawSide("edPreviewBack", true);
+}
+
+function edDownloadPng() {
+  const a = document.createElement("a");
+  a.href = edSrcCanvas.toDataURL("image/png");
+  a.download = (document.getElementById("edSkinName").value.trim() || "minecraft-skin") + ".png";
+  a.click();
+}
+
+async function edSaveSkin(applyNow) {
+  const b64 = edSrcCanvas.toDataURL("image/png").split(",")[1];
+  const name = document.getElementById("edSkinName").value.trim() || "Custom Skin";
+  const variant = document.getElementById("edSkinVariant").value || "classic";
+  try {
+    const endpoint = applyNow ? "/api/skins/upload-file" : "/api/skins/add-file";
+    const res = await api(endpoint, { name, filename: name + ".png", variant, data_b64: b64, save: true });
+    setStatus(res.message || "Saved edited skin!");
+    if (applyNow && !consoleOpen) toggleConsole();
+    loadSkins();
+  } catch (e) { setStatus("Skin editor save error: " + e.message); }
+}
+
 
 async function browseOnlineSkins(page = 1) {
   skinBrowsePage = Math.max(1, page);
@@ -19293,6 +20865,7 @@ async function browseOnlineSkins(page = 1) {
             <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:4px;">
               <button class="btn btn-sm btn-primary" onclick="useOnlineSkin(${idx}, true)">Apply</button>
               <button class="btn btn-sm" onclick="useOnlineSkin(${idx}, false)">Save</button>
+              <button class="btn btn-sm" onclick="editSkinInEditor('/api/skins/proxy?url='+encodeURIComponent(skinBrowseResults[${idx}].skin_url)+(authToken?'&token='+encodeURIComponent(authToken):''),skinBrowseResults[${idx}].name,skinBrowseResults[${idx}].variant)">Edit</button>
               ${it.page_url ? `<a class="btn btn-sm" href="${esc(it.page_url)}" target="_blank">Page</a>` : ""}
             </div>
           </div>
