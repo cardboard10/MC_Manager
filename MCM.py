@@ -13,11 +13,16 @@ Cross-Platform Custom Minecraft Launcher
             Management, Environment Diagnostics (`doctor`), and Interactive CLI Shell (`shell`)
   - Step 6: Interactive Full-Screen TUI (`tui`) using `blessed` if installed, with an automatic
             zero-dependency pure-stdlib cross-platform ANSI fallback
+  - Step 7: Desktop GUI (`gui`) using `pygame` if installed, with an automatic zero-dependency
+            `tkinter` fallback and graceful handling for headless environments
 
-Uses ONLY the Python standard library (Python 3.8+); optionally uses `blessed` for the TUI if installed.
+Uses ONLY the Python standard library (Python 3.8+); optionally uses `blessed` (TUI) or `pygame` (GUI) if installed.
 Works from Bash (Linux/macOS), Batch/CMD (Windows), and PowerShell.
 
 Examples:
+    # Launch the desktop GUI (Step 7: pygame primary, stdlib tkinter fallback)
+    python fabric.py gui
+
     # Launch the full-screen TUI (Step 6)
     python fabric.py tui
 
@@ -58,6 +63,7 @@ import ipaddress
 import json
 import os
 import platform
+import queue
 import re
 import shlex
 import shutil
@@ -167,7 +173,7 @@ MIN_MEMORY = "512M"
 MAX_MEMORY = "2G"
 DEFAULT_JAVA_MAJOR = 21
 
-LAUNCHER_VERSION = "2.4.0"
+LAUNCHER_VERSION = "2.5.0"
 # PaperMC Fill v3 requires a descriptive User-Agent with contact/project URL
 USER_AGENT = f"CustomMinecraftLauncher/{LAUNCHER_VERSION} (+https://github.com/custom-mc-launcher)"
 HTTP_TIMEOUT = 30
@@ -3240,6 +3246,59 @@ def expand_arg_entries(entries: list, variables: dict[str, str]) -> list[str]:
     return expanded
 
 
+def _run_managed_subprocess(
+    cmd: list[str],
+    cwd: Path,
+    is_server: bool = False,
+    process_callback=None,
+    cancel_event: threading.Event | None = None,
+    stream_output: bool = False,
+) -> int:
+    """
+    Runs a Minecraft client or server subprocess.
+    In CLI/TUI mode (default), delegates directly to `subprocess.run` for native
+    terminal I/O. In GUI mode (`stream_output=True` / `process_callback`), pipes
+    stdout/stderr into the Activity Log and registers the Popen handle so the Stop
+    button can gracefully stop servers (`stop\\n`) or terminate/kill processes.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        print("[LAUNCHER] Launch cancelled before process start.")
+        return 130
+
+    if not stream_output and process_callback is None:
+        result = subprocess.run(cmd, cwd=str(cwd))
+        return result.returncode
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdin=subprocess.PIPE if is_server else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    if process_callback is not None:
+        try:
+            process_callback(proc, is_server)
+        except Exception:
+            pass
+
+    try:
+        if proc.stdout is not None:
+            for raw_line in iter(proc.stdout.readline, ""):
+                print(raw_line.rstrip("\r\n"))
+        return proc.wait()
+    finally:
+        if process_callback is not None:
+            try:
+                process_callback(None, is_server)
+            except Exception:
+                pass
+
+
 def build_and_launch_client(
     meta_dir: Path,
     profile_dir: Path,
@@ -3258,6 +3317,9 @@ def build_and_launch_client(
     extra_jvm_args: list[str],
     extra_game_args: list[str],
     debug: bool = False,
+    process_callback=None,
+    cancel_event: threading.Event | None = None,
+    stream_output: bool = False,
 ) -> int:
     """
     Prepares Java, Mojang metadata, selected client loader (vanilla, fabric, quilt,
@@ -3516,8 +3578,14 @@ def build_and_launch_client(
             print(" ", " ".join(cmd))
             print()
 
-        result = subprocess.run(cmd, cwd=str(profile_dir))
-        return result.returncode
+        return _run_managed_subprocess(
+            cmd,
+            cwd=profile_dir,
+            is_server=False,
+            process_callback=process_callback,
+            cancel_event=cancel_event,
+            stream_output=stream_output,
+        )
     finally:
         if argfile_path and argfile_path.exists():
             argfile_path.unlink(missing_ok=True)
@@ -4898,20 +4966,47 @@ def prepare_custom_server(
     )
 
 
-def ensure_server_eula(server_dir: Path, accept_eula: bool = False) -> None:
-    """
-    Ensures `<server_dir>/eula.txt` has `eula=true`.
-    If not yet accepted, accepts via `--accept-eula` or prompts interactively.
-    """
+def is_server_eula_accepted(server_dir: Path) -> bool:
+    """Returns True if `<server_dir>/eula.txt` already contains `eula=true`."""
     eula_path = server_dir / "eula.txt"
-    if eula_path.is_file():
+    if not eula_path.is_file():
+        return False
+    try:
         content = eula_path.read_text(encoding="utf-8", errors="ignore")
         for line in content.splitlines():
             stripped = line.strip()
             if stripped.startswith("#"):
                 continue
             if stripped.lower().replace(" ", "") == "eula=true":
-                return
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _resolve_server_eula_dir(prof: dict) -> Path:
+    """Determines the directory where `eula.txt` resides for a saved server profile."""
+    inst_dir = resolve_path(prof["dir"])
+    if prof.get("loader") == "custom" and prof.get("custom_path"):
+        try:
+            cp = resolve_path(prof["custom_path"])
+            if cp.is_dir():
+                return cp
+            if cp.suffix.lower() in (".sh", ".bat", ".cmd"):
+                return cp.parent
+        except Exception:
+            pass
+    return inst_dir
+
+
+def ensure_server_eula(server_dir: Path, accept_eula: bool = False) -> None:
+    """
+    Ensures `<server_dir>/eula.txt` has `eula=true`.
+    If not yet accepted, accepts via `--accept-eula` or prompts interactively.
+    """
+    eula_path = server_dir / "eula.txt"
+    if is_server_eula_accepted(server_dir):
+        return
 
     if not accept_eula:
         if sys.stdin.isatty():
@@ -5009,6 +5104,9 @@ def build_and_launch_server(
     tunnel_target: str | None = None,
     tunnel_cmd: str | None = None,
     debug: bool = False,
+    process_callback=None,
+    cancel_event: threading.Event | None = None,
+    stream_output: bool = False,
 ) -> int:
     """
     Prepares Java and the selected Minecraft server loader (vanilla, fabric, forge,
@@ -5229,8 +5327,14 @@ def build_and_launch_server(
             print(" ", " ".join(cmd))
             print()
 
-        result = subprocess.run(cmd, cwd=str(launch_cwd))
-        return result.returncode
+        return _run_managed_subprocess(
+            cmd,
+            cwd=launch_cwd,
+            is_server=True,
+            process_callback=process_callback,
+            cancel_event=cancel_event,
+            stream_output=stream_output,
+        )
     finally:
         if tunnel_session:
             tunnel_session.close()
@@ -7685,6 +7789,7 @@ def _search_modrinth(
             "organization": org_name,
             "lead_author": lead_author,
             "description": hit.get("description") or "",
+            "icon_url": str(hit.get("icon_url") or ""),
             "content_type": norm_type,
             "downloads": int(hit.get("downloads") or 0),
             "follows": int(hit.get("follows") or 0),
@@ -7769,6 +7874,8 @@ def _search_curseforge(
         updated_ts = parse_iso_timestamp(mod.get("dateModified"))
         created_ts = parse_iso_timestamp(mod.get("dateCreated"))
         web_url = (mod.get("links") or {}).get("websiteUrl") or f"https://www.curseforge.com/projects/{mid}"
+        logo_obj = mod.get("logo") or {}
+        cf_icon_url = str(logo_obj.get("thumbnailUrl") or logo_obj.get("url") or "")
 
         results.append({
             "source": "curseforge",
@@ -7778,6 +7885,7 @@ def _search_curseforge(
             "title": mod.get("name") or slug,
             "author": author_name,
             "description": mod.get("summary") or "",
+            "icon_url": cf_icon_url,
             "content_type": norm_type,
             "downloads": int(mod.get("downloadCount") or 0),
             "follows": int(mod.get("thumbsUpCount") or 0),
@@ -7864,6 +7972,7 @@ def _search_hangar(
             "title": proj.get("name") or slug,
             "author": owner,
             "description": proj.get("description") or "",
+            "icon_url": str(proj.get("avatarUrl") or ""),
             "content_type": "plugin",
             "downloads": int(stats.get("downloads") or 0),
             "follows": int(stats.get("stars") or 0),
@@ -7900,7 +8009,7 @@ def _search_spiget(
         "size": fetch_size,
         "page": max(1, int(page)),
         "sort": spiget_sort,
-        "fields": "id,name,tag,downloads,likes,releaseDate,updateDate,testedVersions,premium,author",
+        "fields": "id,name,tag,downloads,likes,releaseDate,updateDate,testedVersions,premium,author,icon",
     }
 
     q = query.strip()
@@ -7941,6 +8050,12 @@ def _search_spiget(
         created_ts = parse_iso_timestamp(res.get("releaseDate"))
         author_obj = res.get("author") or {}
         author_id = str(author_obj.get("id") or "spigot")
+        raw_icon = str((res.get("icon") or {}).get("url") or "").strip()
+        spiget_icon = (
+            raw_icon
+            if raw_icon.startswith(("http://", "https://"))
+            else (f"https://www.spigotmc.org/{raw_icon.lstrip('/')}" if raw_icon else "")
+        )
 
         results.append({
             "source": "spiget",
@@ -7950,6 +8065,7 @@ def _search_spiget(
             "title": str(res.get("name") or f"Spigot #{rid}") + (" [PREMIUM]" if is_premium else ""),
             "author": f"author#{author_id}",
             "description": str(res.get("tag") or ""),
+            "icon_url": spiget_icon,
             "content_type": "plugin",
             "downloads": int(res.get("downloads") or 0),
             "follows": int(res.get("likes") or 0),
@@ -8050,6 +8166,7 @@ def _search_github(
             "title": repo.get("name") or full_name,
             "author": owner,
             "description": repo.get("description") or "",
+            "icon_url": str((repo.get("owner") or {}).get("avatar_url") or ""),
             "content_type": inferred_type,
             "downloads": stars,  # GitHub repo search exposes stars rather than release downloads
             "follows": stars,
@@ -8412,6 +8529,7 @@ def inspect_content_info(
             "id": proj.get("id"),
             "author": org_name or lead_member or "unknown",
             "organization": org_name,
+            "icon_url": str(proj.get("icon_url") or ""),
             "project_type": proj.get("project_type"),
             "description": proj.get("description"),
             "body": proj.get("body") or "",
@@ -8488,6 +8606,7 @@ def inspect_content_info(
             "title": proj.get("name"),
             "slug": pslug,
             "id": f"{owner}/{pslug}",
+            "icon_url": str(proj.get("avatarUrl") or ""),
             "project_type": "plugin",
             "description": proj.get("description"),
             "body": proj.get("description") or "",
@@ -8509,9 +8628,16 @@ def inspect_content_info(
         if not ident.isdigit():
             raise RuntimeError(f"Spiget info requires a numeric resource ID (got '{ident}').")
         meta = get_json(f"{SPIGET_API_BASE}/resources/{ident}", quiet=True)
+        raw_sp_icon = str((meta.get("icon") or {}).get("url") or "").strip()
+        sp_icon = (
+            raw_sp_icon
+            if raw_sp_icon.startswith(("http://", "https://"))
+            else (f"https://www.spigotmc.org/{raw_sp_icon.lstrip('/')}" if raw_sp_icon else "")
+        )
         info.update({
             "title": meta.get("name"),
             "id": ident,
+            "icon_url": sp_icon,
             "project_type": "plugin",
             "description": meta.get("tag"),
             "downloads": meta.get("downloads"),
@@ -8535,6 +8661,7 @@ def inspect_content_info(
                 "title": mod.get("name"),
                 "slug": mod.get("slug"),
                 "id": str(mod.get("id")),
+                "icon_url": str((mod.get("logo") or {}).get("thumbnailUrl") or (mod.get("logo") or {}).get("url") or ""),
                 "project_type": CURSEFORGE_CLASS_TO_TYPE.get(int(mod.get("classId") or 0), "mod"),
                 "description": mod.get("summary"),
                 "downloads": mod.get("downloadCount"),
@@ -8555,6 +8682,7 @@ def inspect_content_info(
             info.update({
                 "title": proj.get("title"),
                 "id": str(proj.get("id")),
+                "icon_url": str(proj.get("thumbnail") or ""),
                 "project_type": proj.get("type"),
                 "description": proj.get("summary"),
                 "downloads": (proj.get("downloads") or {}).get("total"),
@@ -8568,6 +8696,7 @@ def inspect_content_info(
         info.update({
             "title": repo.get("full_name"),
             "id": repo.get("full_name"),
+            "icon_url": str((repo.get("owner") or {}).get("avatar_url") or ""),
             "project_type": "github",
             "description": repo.get("description"),
             "body": repo.get("description") or "",
@@ -9023,6 +9152,19 @@ def run_doctor(meta_dir: Path, mods_cache_dir: Path) -> int:
     except Exception:
         print(f"  TUI (blessed)  : {style_text('Not installed', '33')} (pure-stdlib ANSI fallback ready)")
 
+    # Check optional pygame GUI & built-in tkinter fallback
+    try:
+        os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+        import pygame  # type: ignore[import-not-found]
+        print(f"  GUI (pygame)   : {style_text('Installed', '32')} ({getattr(pygame, '__version__', 'ok')})")
+    except Exception:
+        print(f"  GUI (pygame)   : {style_text('Not installed', '33')} (will fall back to built-in tkinter)")
+    try:
+        import tkinter  # noqa: F401
+        print(f"  GUI (tkinter)  : {style_text('Available', '32')} (stdlib fallback ready)")
+    except Exception:
+        print(f"  GUI (tkinter)  : {style_text('Unavailable', '33')} (use `tui` or CLI)")
+
     # Check Git & Tunnel tools
     git_exe = _find_git_executable()
     print(f"  Git (Spigot)   : {style_text('OK', '32') + f' ({git_exe})' if git_exe else style_text('Not found', '33')}")
@@ -9066,18 +9208,20 @@ def run_interactive_wizard(
     mods_cache_dir: Path,
     cf_api_key: str | None = None,
 ) -> int:
-    """No-args step-by-step interactive wizard for client, server, search, or TUI."""
+    """No-args step-by-step interactive wizard for client, server, search, TUI, or GUI."""
     print()
     print("=" * 60)
     print(f" Interactive Minecraft Launcher Wizard (v{LAUNCHER_VERSION})")
     print("=" * 60)
     action = prompt_choice(
         "Action",
-        ("client", "server", "search", "tui"),
+        ("client", "server", "search", "tui", "gui"),
         "client",
     )
     if action == "tui":
         return run_tui(meta_dir=meta_dir, mods_cache_dir=mods_cache_dir, cf_api_key=cf_api_key)
+    if action == "gui":
+        return run_gui(meta_dir=meta_dir, mods_cache_dir=mods_cache_dir, cf_api_key=cf_api_key)
 
     if action == "search":
         q = prompt_value("Search query (blank to browse)", "") or ""
@@ -10781,6 +10925,4827 @@ def run_tui(
 
 
 # ============================================================
+# STEP 7: DESKTOP GUI (pygame PRIMARY + STDLIB tkinter FALLBACK)
+# ============================================================
+
+class _QueueLogWriter:
+    """Thread-safe stream tee that forwards writes to original stream and a GUI log queue."""
+
+    def __init__(self, orig_stream, log_queue: queue.Queue) -> None:
+        self._orig = orig_stream
+        self._queue = log_queue
+        self._buf = ""
+        self._lock = threading.Lock()
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        try:
+            if self._orig is not None:
+                self._orig.write(data)
+        except Exception:
+            pass
+        with self._lock:
+            self._buf += data.replace("\r\n", "\n").replace("\r", "\n")
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                self._queue.put(line)
+        return len(data)
+
+    def flush(self) -> None:
+        try:
+            if self._orig is not None:
+                self._orig.flush()
+        except Exception:
+            pass
+        with self._lock:
+            if self._buf:
+                self._queue.put(self._buf)
+                self._buf = ""
+
+    def isatty(self) -> bool:
+        return False
+
+
+class _GUIBackgroundRunner:
+    """
+    Executes blocking launcher actions (search, install, auth, modpacks, client/server
+    launches) on a daemon thread while streaming logs safely into the GUI and tracking
+    any running Minecraft client/server subprocess so it can be stopped cleanly.
+    """
+
+    def __init__(self) -> None:
+        self.log_queue: queue.Queue = queue.Queue()
+        self.event_queue: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._busy = False
+        self.current_task = ""
+        self._active_proc: subprocess.Popen | None = None
+        self._active_is_server = False
+        self._stop_requested = False
+        self.cancel_event = threading.Event()
+
+    @property
+    def busy(self) -> bool:
+        with self._lock:
+            return self._busy
+
+    @property
+    def has_active_process(self) -> bool:
+        with self._lock:
+            return self._active_proc is not None and self._active_proc.poll() is None
+
+    @property
+    def stop_requested(self) -> bool:
+        with self._lock:
+            return self._stop_requested
+
+    @property
+    def active_pid(self) -> int | None:
+        with self._lock:
+            if self._active_proc is not None and self._active_proc.poll() is None:
+                return self._active_proc.pid
+            return None
+
+    @property
+    def active_is_server(self) -> bool:
+        with self._lock:
+            return (
+                self._active_proc is not None
+                and self._active_proc.poll() is None
+                and self._active_is_server
+            )
+
+    def send_stdin(self, command: str) -> bool:
+        """Sends a command line to a running server's stdin pipe and echoes it to the log."""
+        line = command.strip()
+        if not line:
+            return False
+        with self._lock:
+            proc = self._active_proc
+            is_srv = self._active_is_server
+        if proc is None or proc.poll() is not None or not is_srv or proc.stdin is None:
+            self.log_queue.put("[WARN] No running server console to receive input.")
+            return False
+        try:
+            proc.stdin.write(line + "\n")
+            proc.stdin.flush()
+            self.log_queue.put(f"> {line}")
+            return True
+        except Exception as exc:
+            self.log_queue.put(f"[ERROR] Failed to write to server console: {exc}")
+            return False
+
+    def register_process(self, proc: subprocess.Popen | None, is_server: bool = False) -> None:
+        """Registers or clears the currently running client/server subprocess."""
+        with self._lock:
+            self._active_proc = proc
+            self._active_is_server = bool(is_server)
+            if proc is None:
+                self._stop_requested = False
+
+    def stop_active(self) -> str:
+        """
+        Stops the active client or server process:
+          - 1st click on a server: sends `stop\\n` to stdin for a clean world save.
+          - 1st click on a client: sends terminate().
+          - 2nd click (Force Kill): sends kill().
+          - Before process spawn: sets cancel_event so launch aborts cleanly.
+        """
+        with self._lock:
+            proc = self._active_proc
+            is_srv = self._active_is_server
+            already_stopping = self._stop_requested
+            busy = self._busy
+            self.cancel_event.set()
+            if proc is None or proc.poll() is not None:
+                if busy:
+                    self._stop_requested = True
+                    self.log_queue.put("[GUI] Stop requested; cancelling before process launch...")
+                    return "Cancel requested..."
+                return "No running process to stop."
+            self._stop_requested = True
+
+        if not already_stopping:
+            if is_srv and proc.stdin is not None:
+                try:
+                    proc.stdin.write("stop\n")
+                    proc.stdin.flush()
+                    self.log_queue.put(
+                        "[GUI] Sent 'stop' to Minecraft server (saving world). "
+                        "Click 'Force Kill' if it does not exit."
+                    )
+                    return "Stopping server gracefully..."
+                except Exception:
+                    pass
+            try:
+                proc.terminate()
+                self.log_queue.put(
+                    "[GUI] Sent terminate signal to process. Click 'Force Kill' if it hangs."
+                )
+                return "Stopping process..."
+            except Exception as exc:
+                self.log_queue.put(f"[ERROR] Failed to stop process: {exc}")
+                return f"Stop error: {exc}"
+
+        try:
+            proc.kill()
+            self.log_queue.put("[GUI] Force-killed running process.")
+            return "Force-killed process."
+        except Exception as exc:
+            self.log_queue.put(f"[ERROR] Failed to force-kill process: {exc}")
+            return f"Force-kill error: {exc}"
+
+    def log(self, message: str) -> None:
+        self.log_queue.put(str(message))
+
+    def start(self, label: str, fn, on_done=None) -> bool:
+        """Starts fn() in a background thread if idle. Returns False if another task is running."""
+        with self._lock:
+            if self._busy:
+                self.log(f"[GUI] Busy with '{self.current_task}'. Wait for it to finish.")
+                return False
+            self._busy = True
+            self.current_task = label
+            self._active_proc = None
+            self._active_is_server = False
+            self._stop_requested = False
+            self.cancel_event.clear()
+
+        def _worker() -> None:
+            orig_out, orig_err = sys.stdout, sys.stderr
+            tee_out = _QueueLogWriter(orig_out, self.log_queue)
+            tee_err = _QueueLogWriter(orig_err, self.log_queue)
+            result = None
+            err: Exception | None = None
+            try:
+                sys.stdout = tee_out  # type: ignore[assignment]
+                sys.stderr = tee_err  # type: ignore[assignment]
+                result = fn()
+            except Exception as exc:
+                err = exc
+                self.log_queue.put(f"[ERROR] {exc}")
+            finally:
+                tee_out.flush()
+                tee_err.flush()
+                sys.stdout = orig_out
+                sys.stderr = orig_err
+                with self._lock:
+                    self._busy = False
+                    self.current_task = ""
+                if on_done is not None:
+                    self.event_queue.put((on_done, result, err))
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        return True
+
+
+def _get_clipboard_text(pg_module=None) -> str:
+    """Best-effort cross-platform clipboard read (pygame.scrap -> stdlib tkinter)."""
+    if pg_module is not None:
+        try:
+            if pg_module.scrap.get_init():
+                raw = pg_module.scrap.get(pg_module.SCRAP_TEXT)
+                if raw:
+                    return raw.decode("utf-8", errors="ignore").rstrip("\x00")
+        except Exception:
+            pass
+    try:
+        import tkinter as tk
+        r = tk.Tk()
+        r.withdraw()
+        try:
+            text = r.clipboard_get()
+        finally:
+            r.destroy()
+        return str(text)
+    except Exception:
+        return ""
+
+
+def _browse_modpack_file_dialog() -> str | None:
+    """Opens a native file picker via stdlib tkinter (returns None if unavailable)."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        selected = filedialog.askopenfilename(
+            title="Select Modpack Archive",
+            filetypes=[
+                ("Minecraft Modpacks", "*.mrpack *.zip"),
+                ("Modrinth Modpack", "*.mrpack"),
+                ("ZIP Archive", "*.zip"),
+                ("All Files", "*.*"),
+            ],
+        )
+        root.destroy()
+        return selected or None
+    except Exception:
+        return None
+
+
+def _open_folder_in_os(path: Path) -> bool:
+    """Opens a local directory in the OS file explorer (Explorer / Finder / xdg-open)."""
+    try:
+        target = Path(path).expanduser().resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        os_name = get_os_name()
+        if os_name == "windows":
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        elif os_name == "osx":
+            subprocess.Popen(["open", str(target)])
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+        return True
+    except Exception:
+        return False
+
+
+def _set_clipboard_text(text: str, pg_module=None) -> bool:
+    """Best-effort cross-platform clipboard copy (pygame.scrap -> stdlib tkinter)."""
+    if pg_module is not None:
+        try:
+            if pg_module.scrap.get_init():
+                pg_module.scrap.put(pg_module.SCRAP_TEXT, text.encode("utf-8"))
+                return True
+        except Exception:
+            pass
+    try:
+        import tkinter as tk
+        r = tk.Tk()
+        r.withdraw()
+        try:
+            r.clipboard_clear()
+            r.clipboard_append(text)
+            r.update()
+        finally:
+            r.destroy()
+        return True
+    except Exception:
+        return False
+
+
+def _build_diagnostics_list(meta_dir: Path, mods_cache_dir: Path) -> list[tuple[str, str]]:
+    """Collects (label, value) diagnostic rows shared by both pygame and tkinter GUIs."""
+    rows: list[tuple[str, str]] = []
+    auth_file = meta_dir / "auth_cache.json"
+    if auth_file.is_file():
+        try:
+            ad = json.loads(auth_file.read_text(encoding="utf-8"))
+            valid = ad.get("expires_at", 0) > time.time() + 60
+            rows.append((
+                "Microsoft Account",
+                f"{ad.get('username', '?')} ({'Active' if valid else 'Expired - auto-refresh'})",
+            ))
+        except Exception:
+            rows.append(("Microsoft Account", "Cache unreadable"))
+    else:
+        rows.append(("Microsoft Account", "Not signed in"))
+
+    mc_sz, mc_cnt = _dir_size_and_count(mods_cache_dir)
+    inst_sz, inst_cnt = _dir_size_and_count(meta_dir / "installers")
+    rows.append(("Mods Cache", f"{mods_cache_dir} ({mc_cnt} files, {format_bytes(mc_sz)})"))
+    rows.append(("Installers Cache", f"{meta_dir / 'installers'} ({inst_cnt} files, {format_bytes(inst_sz)})"))
+    rows.append(("Meta Directory", str(meta_dir)))
+
+    for jv in (21, 17, 8):
+        found = find_existing_java(meta_dir, jv)
+        rows.append((
+            f"Java {jv}",
+            f"Found ({found[1]} -> {found[0]})" if found else "Auto-downloads Adoptium when needed",
+        ))
+    rows.append(("Git (Spigot)", _find_git_executable() or "Not found"))
+    rows.append(("Platform", f"{platform.system()} {platform.release()} ({get_os_name()}/{get_os_arch()})"))
+    rows.append(("Python", sys.version.split()[0]))
+    return rows
+
+
+# ---- Asynchronous Real Icon Downloader & Disk Cache (Shared by pygame & tkinter) ----
+
+class _IconCacheManager:
+    """
+    Non-blocking icon fetcher with on-disk caching (`<meta_dir>/icon_cache/`).
+    Downloads remote project icons in a background thread pool and decodes them
+    on-demand into rounded `pygame.Surface` or `tkinter.PhotoImage` objects.
+    """
+
+    MAX_ICON_BYTES = 2 * 1024 * 1024  # 2 MB cap per icon
+
+    def __init__(self, meta_dir: Path) -> None:
+        self.cache_dir = meta_dir / "icon_cache"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._raw_cache: dict[str, bytes | None] = {}
+        self._pending: set[str] = set()
+        self._pg_surfaces: dict[tuple[str, int], object | None] = {}
+        self._tk_images: dict[tuple[str, int], object | None] = {}
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=6,
+            thread_name_prefix="mc_icon",
+        )
+        self.revision = 0
+
+    def _disk_path(self, url: str) -> Path:
+        digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
+        ext = Path(urllib.parse.urlparse(url).path).suffix.lower()
+        if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"):
+            ext = ".img"
+        return self.cache_dir / f"{digest}{ext}"
+
+    def _fetch_url_bytes(self, url: str) -> None:
+        data: bytes | None = None
+        disk = self._disk_path(url)
+        try:
+            if disk.is_file() and 0 < disk.stat().st_size <= self.MAX_ICON_BYTES:
+                data = disk.read_bytes()
+            else:
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": USER_AGENT, "Accept": "image/*,*/*;q=0.8"},
+                )
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    raw = resp.read(self.MAX_ICON_BYTES + 1)
+                    if 0 < len(raw) <= self.MAX_ICON_BYTES:
+                        data = raw
+                        tmp = disk.with_suffix(disk.suffix + f".{os.getpid()}.part")
+                        tmp.write_bytes(data)
+                        os.replace(tmp, disk)
+        except Exception:
+            data = None
+        finally:
+            with self._lock:
+                self._raw_cache[url] = data
+                self._pending.discard(url)
+                self.revision += 1
+
+    def get_raw_bytes(self, source: str) -> bytes | None:
+        """
+        Returns cached bytes for a remote URL or local file path.
+        If a remote URL is not cached yet, queues a background fetch and returns None.
+        """
+        if not source:
+            return None
+        if not is_url(source):
+            with self._lock:
+                if source in self._raw_cache:
+                    return self._raw_cache[source]
+            try:
+                p = Path(source)
+                data = p.read_bytes() if (p.is_file() and p.stat().st_size <= self.MAX_ICON_BYTES) else None
+            except OSError:
+                data = None
+            with self._lock:
+                self._raw_cache[source] = data
+            return data
+
+        with self._lock:
+            if source in self._raw_cache:
+                return self._raw_cache[source]
+            if source not in self._pending:
+                self._pending.add(source)
+                try:
+                    self._pool.submit(self._fetch_url_bytes, source)
+                except RuntimeError:
+                    self._pending.discard(source)
+        return None
+
+    def find_local_profile_icon(self, prof: dict | None) -> str | None:
+        """Checks a saved profile for an explicit icon_path or local icon.png/server-icon.png/pack.png."""
+        if not prof:
+            return None
+        explicit = prof.get("icon_path")
+        if explicit:
+            try:
+                ep = resolve_path(str(explicit))
+                if ep.is_file():
+                    return str(ep)
+            except OSError:
+                pass
+        pdir = prof.get("dir")
+        if pdir:
+            try:
+                base = resolve_path(str(pdir))
+                for fname in ("server-icon.png", "icon.png", "pack.png"):
+                    cand = base / fname
+                    if cand.is_file():
+                        return str(cand)
+            except OSError:
+                pass
+        return None
+
+    def get_pygame_surface(self, pg, source: str, size: int, radius: int = 8):
+        """Returns a rounded (size x size) pygame.Surface for source, or None if loading/unsupported."""
+        if not source:
+            return None
+        key = (source, size)
+        if key in self._pg_surfaces:
+            return self._pg_surfaces[key]
+
+        raw = self.get_raw_bytes(source)
+        if raw is None:
+            # Distinguish permanent failure vs still downloading
+            with self._lock:
+                if source in self._raw_cache and self._raw_cache[source] is None:
+                    self._pg_surfaces[key] = None
+            return None
+
+        loaded = None
+        try:
+            loaded = pg.image.load(io.BytesIO(raw)).convert_alpha()
+        except Exception:
+            # Optional Pillow fallback for formats SDL_image may not support
+            try:
+                from PIL import Image  # type: ignore[import-not-found]
+                im = Image.open(io.BytesIO(raw)).convert("RGBA")
+                im = im.resize((size, size), getattr(Image, "Resampling", Image).LANCZOS)
+                loaded = pg.image.fromstring(im.tobytes(), (size, size), "RGBA").convert_alpha()
+            except Exception:
+                loaded = None
+
+        if loaded is None:
+            self._pg_surfaces[key] = None
+            return None
+
+        try:
+            if loaded.get_width() != size or loaded.get_height() != size:
+                try:
+                    scaled = pg.transform.smoothscale(loaded, (size, size))
+                except Exception:
+                    scaled = pg.transform.scale(loaded, (size, size))
+            else:
+                scaled = loaded
+
+            # Apply rounded-corner alpha mask for Modrinth-style crisp icon tiles
+            out = pg.Surface((size, size), pg.SRCALPHA)
+            mask = pg.Surface((size, size), pg.SRCALPHA)
+            try:
+                pg.draw.rect(mask, (255, 255, 255, 255), pg.Rect(0, 0, size, size), border_radius=radius)
+            except TypeError:
+                pg.draw.rect(mask, (255, 255, 255, 255), pg.Rect(0, 0, size, size))
+            out.blit(scaled, (0, 0))
+            out.blit(mask, (0, 0), special_flags=pg.BLEND_RGBA_MIN)
+            self._pg_surfaces[key] = out
+            return out
+        except Exception:
+            self._pg_surfaces[key] = None
+            return None
+
+    def get_tk_image(self, tk_module, source: str, size: int = 24):
+        """Returns a resized tkinter PhotoImage for source, or None if loading/unsupported."""
+        if not source:
+            return None
+        key = (source, size)
+        if key in self._tk_images:
+            return self._tk_images[key]
+
+        raw = self.get_raw_bytes(source)
+        if raw is None:
+            with self._lock:
+                if source in self._raw_cache and self._raw_cache[source] is None:
+                    self._tk_images[key] = None
+            return None
+
+        photo = None
+        # Prefer Pillow if available (handles WebP, JPEG, PNG + high-quality Lanczos resize)
+        try:
+            from PIL import Image, ImageTk  # type: ignore[import-not-found]
+            im = Image.open(io.BytesIO(raw)).convert("RGBA")
+            im = im.resize((size, size), getattr(Image, "Resampling", Image).LANCZOS)
+            photo = ImageTk.PhotoImage(im)
+        except Exception:
+            # Pure-stdlib tkinter fallback (native PNG/GIF)
+            try:
+                import base64
+                b64 = base64.b64encode(raw).decode("ascii")
+                img = tk_module.PhotoImage(data=b64)
+                w, h = img.width(), img.height()
+                if w > size or h > size:
+                    fx = max(1, (w + size - 1) // size)
+                    fy = max(1, (h + size - 1) // size)
+                    img = img.subsample(fx, fy)
+                photo = img
+            except Exception:
+                photo = None
+
+        self._tk_images[key] = photo
+        return photo
+
+    def shutdown(self) -> None:
+        try:
+            self._pool.shutdown(wait=False)
+        except Exception:
+            pass
+
+
+# ---- Primary Desktop GUI: pygame ----
+
+class LauncherPygameGUI:
+    """
+    Modrinth-inspired, developer/TUI-first desktop launcher built with `pygame`.
+    Design highlights:
+      - Modrinth dark charcoal + emerald palette with crisp 1px borders and clipped scroll views
+      - Left navigation rail with vector icons, section headers, key hints (1-5), and quick-launch dock
+      - Home / Profiles: Responsive Modrinth-style card grid with procedural pixel icons + right-hand
+        instance inspector (folder shortcut, server PortFwd/Tunnel/EULA toggles, offline/MS switch)
+      - Discover / Search: True 2-column Modrinth layout (left Facets filter rail + rich project cards
+        with source badges, descriptions, download/star metrics, Info & Install buttons)
+      - Dev / TUI Superpowers:
+          * Command Palette (`Ctrl+K` or `:` in NORMAL mode) with live fuzzy filtering
+          * Full keyboard/Vim navigation (`1`-`5`, `j`/`k`, `/`, `i`, `n`, `e`, `` ` ``, `?`, `Enter`)
+          * Interactive Dev Console drawer with syntax-colored logs + live server stdin (`>` prompt)
+          * Neovim/tmux-style segmented bottom statusline (`NORMAL`/`INSERT`/`RUNNING`, active profile, PID)
+    """
+
+    NAV_ITEMS = (
+        ("Profiles", "1", "grid"),
+        ("Discover", "2", "search"),
+        ("Library", "3", "layers"),
+        ("Modpacks", "4", "box"),
+        ("System", "5", "sliders"),
+    )
+
+    # Modrinth Dark + Catppuccin/Tokyo-Night inspired dev palette
+    C_BG = (19, 21, 26)
+    C_RAIL = (24, 27, 33)
+    C_SURFACE = (29, 32, 40)
+    C_CARD = (35, 39, 49)
+    C_CARD_HOVER = (43, 48, 60)
+    C_CARD_ACTIVE = (28, 54, 44)
+    C_BORDER = (50, 56, 70)
+    C_BORDER_HI = (70, 78, 96)
+    C_ACCENT = (27, 217, 106)        # Signature Modrinth Emerald
+    C_ACCENT_HOVER = (52, 232, 126)
+    C_ACCENT_DARK = (16, 42, 30)
+    C_CYAN = (56, 189, 248)          # Dev Cyan / Info
+    C_BLUE = (59, 130, 246)
+    C_BLUE_HOVER = (86, 150, 250)
+    C_PURPLE = (167, 139, 250)
+    C_ORANGE = (249, 115, 22)
+    C_AMBER = (245, 158, 11)
+    C_DANGER = (239, 68, 68)
+    C_DANGER_HOVER = (248, 102, 102)
+    C_TEXT = (236, 240, 247)
+    C_MUTED = (154, 165, 184)
+    C_DIM = (104, 114, 134)
+    C_INPUT_BG = (16, 18, 23)
+    C_LOG_BG = (13, 15, 20)
+    C_STATUS_BG = (22, 25, 31)
+
+    SOURCE_COLORS = {
+        "modrinth": (27, 217, 106),
+        "curseforge": (249, 115, 22),
+        "hangar": (56, 189, 248),
+        "spiget": (245, 158, 11),
+        "github": (167, 139, 250),
+    }
+
+    LOADER_COLORS = {
+        "fabric": (219, 198, 160),
+        "quilt": (182, 128, 255),
+        "forge": (98, 138, 212),
+        "neoforge": (244, 136, 72),
+        "paper": (56, 189, 248),
+        "spigot": (245, 158, 11),
+        "arclight": (196, 132, 252),
+        "vanilla": (27, 217, 106),
+        "custom": (148, 163, 184),
+    }
+
+    def __init__(
+        self,
+        pg,
+        meta_dir: Path,
+        mods_cache_dir: Path,
+        cf_api_key: str | None = None,
+        width: int = 1240,
+        height: int = 780,
+    ) -> None:
+        self.pg = pg
+        self.meta_dir = meta_dir
+        self.mods_cache_dir = mods_cache_dir
+        self.cf_api_key = cf_api_key
+        self.width = max(920, width)
+        self.height = max(600, height)
+
+        self.runner = _GUIBackgroundRunner()
+        self.running = True
+        self.tab = 0
+        self.status_msg = "Ready — Press Ctrl+K for Command Palette, / to search, or ? for keybindings."
+
+        # Dev Console Drawer state
+        self.log_lines: list[str] = [
+            f"[SYSTEM] Minecraft Launcher v{LAUNCHER_VERSION} [pygame {getattr(pg, '__version__', '')}] initialized.",
+            "[TIP] Press Ctrl+K for Command Palette, ` to toggle Console, or 1-5 / j / k for TUI-style navigation.",
+        ]
+        self.log_open = True
+        self.log_height = 175
+        self.log_scroll_offset = 0  # 0 = pinned to bottom (auto-scroll)
+        self.console_input = ""
+        self.console_history: list[str] = []
+        self.console_hist_idx = -1
+
+        # Profiles state
+        self.profiles: dict[str, dict] = load_saved_profiles(meta_dir)
+        self.profile_names: list[str] = sorted(self.profiles.keys())
+        self.profile_idx = 0
+        self.active_profile_name: str | None = self.profile_names[0] if self.profile_names else None
+        self.profile_scroll = 0
+
+        # Discover / Search state
+        self.search_query = ""
+        self.search_type = "auto"
+        self.search_source = "auto"
+        self.search_sort = "downloads"
+        self.search_mc: str | None = None
+        self.search_loader: str | None = None
+        self.search_page = 1
+        self.search_results: list[dict] = []
+        self.search_warnings: list[str] = []
+        self.search_idx = 0
+        self.search_scroll = 0
+        self._sync_search_context()
+
+        # Installed / Library state
+        self.installed_items: list[dict] = []
+        self.installed_idx = 0
+        self.installed_scroll = 0
+
+        # Modpacks state
+        self.modpack_input = ""
+        self.modpack_source: str | None = None
+        self.modpack_info: dict | None = None
+
+        # System / Diagnostics state
+        self.diag_rows: list[tuple[str, str]] = []
+
+        # Focus, Interaction & Modal state
+        self.focused_input: str | None = None
+        self.modal: dict | None = None
+        self._hitboxes: list[tuple[object, object]] = []
+        self._scroll_zones: list[tuple[object, object]] = []
+        self._mouse_pos = (0, 0)
+        self._last_click_time = 0.0
+        self._last_click_tag: str | None = None
+
+        # Cache for procedural pixel-art profile icons
+        self._icon_cache: dict[tuple[str, str], object] = {}
+
+        # Toggleable real icons (remote project icons + local profile icons)
+        self.show_real_icons = True
+        self.icon_mgr = _IconCacheManager(meta_dir)
+
+        self._refresh_installed()
+        self._refresh_diagnostics()
+
+    # ---- State helpers ----
+
+    def _active_profile(self) -> dict | None:
+        if self.active_profile_name and self.active_profile_name in self.profiles:
+            return self.profiles[self.active_profile_name]
+        if self.profile_names:
+            self.active_profile_name = self.profile_names[0]
+            return self.profiles[self.active_profile_name]
+        return None
+
+    def _active_instance_dir(self) -> Path:
+        prof = self._active_profile()
+        if prof and prof.get("dir"):
+            return resolve_path(prof["dir"])
+        return self.meta_dir
+
+    def _sync_search_context(self) -> None:
+        prof = self._active_profile()
+        if prof:
+            self.search_mc = prof.get("mc_version") or DEFAULT_MC_VERSION
+            self.search_loader = prof.get("loader") or DEFAULT_CLIENT_LOADER
+        else:
+            self.search_mc = DEFAULT_MC_VERSION
+            self.search_loader = DEFAULT_CLIENT_LOADER
+
+    def _reload_profiles(self, select_name: str | None = None) -> None:
+        self.profiles = load_saved_profiles(self.meta_dir)
+        self.profile_names = sorted(self.profiles.keys())
+        if select_name and select_name in self.profiles:
+            self.active_profile_name = select_name
+            self.profile_idx = self.profile_names.index(select_name)
+        elif self.active_profile_name in self.profiles:
+            self.profile_idx = self.profile_names.index(self.active_profile_name)
+        elif self.profile_names:
+            self.profile_idx = min(self.profile_idx, len(self.profile_names) - 1)
+            self.active_profile_name = self.profile_names[self.profile_idx]
+        else:
+            self.profile_idx = 0
+            self.active_profile_name = None
+        self._sync_search_context()
+        self._refresh_installed()
+
+    def _refresh_installed(self) -> None:
+        self.installed_items = load_installed_manifest(self._active_instance_dir())
+        self.installed_idx = (
+            min(self.installed_idx, len(self.installed_items) - 1)
+            if self.installed_items
+            else 0
+        )
+
+    def _refresh_diagnostics(self) -> None:
+        self.diag_rows = _build_diagnostics_list(self.meta_dir, self.mods_cache_dir)
+
+    # ---- Typography, Vector Icons & Procedural Pixel Badges ----
+
+    def _init_fonts(self) -> None:
+        pg = self.pg
+        ui_family = "inter,segoeui,sfprodisplay,ubuntu,dejavusans,arial"
+        mono_family = "jetbrainsmono,cascadiacode,firacode,consolas,dejavusansmono,monospace"
+        try:
+            self.f_title = pg.font.SysFont(ui_family, 19, bold=True)
+            self.f_heading = pg.font.SysFont(ui_family, 15, bold=True)
+            self.f_body = pg.font.SysFont(ui_family, 13)
+            self.f_bold = pg.font.SysFont(ui_family, 13, bold=True)
+            self.f_small = pg.font.SysFont(ui_family, 11)
+            self.f_small_b = pg.font.SysFont(ui_family, 11, bold=True)
+            self.f_mono = pg.font.SysFont(mono_family, 12)
+            self.f_mono_b = pg.font.SysFont(mono_family, 12, bold=True)
+            self.f_mono_sm = pg.font.SysFont(mono_family, 11)
+        except Exception:
+            self.f_title = pg.font.Font(None, 23)
+            self.f_heading = pg.font.Font(None, 19)
+            self.f_body = pg.font.Font(None, 17)
+            self.f_bold = pg.font.Font(None, 17)
+            self.f_small = pg.font.Font(None, 14)
+            self.f_small_b = pg.font.Font(None, 14)
+            self.f_mono = pg.font.Font(None, 15)
+            self.f_mono_b = pg.font.Font(None, 15)
+            self.f_mono_sm = pg.font.Font(None, 13)
+
+    def _get_profile_icon(self, name: str, loader: str, size: int = 40):
+        """Generates a deterministic Modrinth/Minecraft-style symmetrical pixel tile icon."""
+        key = (name, f"{loader}:{size}")
+        cached = self._icon_cache.get(key)
+        if cached is not None:
+            return cached
+        pg = self.pg
+        surf = pg.Surface((size, size), pg.SRCALPHA)
+        base_col = self.LOADER_COLORS.get(loader.lower(), self.C_ACCENT)
+        dark_col = (
+            max(14, base_col[0] // 5),
+            max(16, base_col[1] // 5),
+            max(20, base_col[2] // 5),
+        )
+        mid_col = (
+            min(255, int(base_col[0] * 0.65)),
+            min(255, int(base_col[1] * 0.65)),
+            min(255, int(base_col[2] * 0.65)),
+        )
+        self._draw_rect(surf, dark_col, pg.Rect(0, 0, size, size), radius=8)
+
+        digest = hashlib.sha256(f"{name}:{loader}".encode("utf-8")).digest()
+        grid = 5
+        pad = 6
+        cell = max(3, (size - pad * 2) // grid)
+        ox = (size - cell * grid) // 2
+        oy = (size - cell * grid) // 2
+        for gy in range(grid):
+            for gx in range((grid + 1) // 2):
+                bit = digest[(gy * 3 + gx) % len(digest)]
+                if bit % 3 != 0:
+                    col = base_col if (bit % 2 == 0) else mid_col
+                    rx1 = ox + gx * cell
+                    rx2 = ox + (grid - 1 - gx) * cell
+                    ry = oy + gy * cell
+                    pg.draw.rect(surf, col, pg.Rect(rx1, ry, cell - 1, cell - 1))
+                    if rx2 != rx1:
+                        pg.draw.rect(surf, col, pg.Rect(rx2, ry, cell - 1, cell - 1))
+
+        self._draw_rect(surf, self.C_BORDER_HI, pg.Rect(0, 0, size, size), radius=8, border=1)
+        self._icon_cache[key] = surf
+        return surf
+
+    def _get_profile_icon_display(self, name: str, prof: dict, size: int = 40):
+        """Returns the profile's real local icon if toggled ON and present, else procedural pixel tile."""
+        if self.show_real_icons:
+            local_icon = self.icon_mgr.find_local_profile_icon(prof)
+            if local_icon:
+                real_surf = self.icon_mgr.get_pygame_surface(self.pg, local_icon, size, radius=8)
+                if real_surf is not None:
+                    return real_surf
+        return self._get_profile_icon(name, str(prof.get("loader") or "vanilla"), size)
+
+    def _toggle_real_icons(self) -> None:
+        self.show_real_icons = not self.show_real_icons
+        self.status_msg = f"Real icons: {'ON' if self.show_real_icons else 'OFF'}"
+
+    def _draw_icon(self, surf, kind: str, cx: int, cy: int, color: tuple[int, int, int], s: int = 7) -> None:
+        """Draws crisp minimalist vector icons for sidebar navigation and action buttons."""
+        pg = self.pg
+        if kind == "grid":
+            for dx in (-s + 1, 1):
+                for dy in (-s + 1, 1):
+                    pg.draw.rect(surf, color, pg.Rect(cx + dx, cy + dy, s - 2, s - 2), 1)
+        elif kind == "search":
+            pg.draw.circle(surf, color, (cx - 2, cy - 2), s - 2, 2)
+            pg.draw.line(surf, color, (cx + 2, cy + 2), (cx + s, cy + s), 2)
+        elif kind == "layers":
+            pg.draw.polygon(surf, color, [(cx, cy - s), (cx + s, cy - 2), (cx, cy + 2), (cx - s, cy - 2)], 1)
+            pg.draw.lines(surf, color, False, [(cx - s, cy + 3), (cx, cy + s), (cx + s, cy + 3)], 1)
+        elif kind == "box":
+            pg.draw.rect(surf, color, pg.Rect(cx - s + 1, cy - s + 2, (s - 1) * 2, (s - 1) * 2 - 1), 1)
+            pg.draw.line(surf, color, (cx - s + 1, cy - 1), (cx + s - 2, cy - 1), 1)
+            pg.draw.line(surf, color, (cx, cy - 1), (cx, cy + s - 1), 1)
+        elif kind == "sliders":
+            for dy, kx in ((-4, -2), (0, 3), (4, -1)):
+                pg.draw.line(surf, color, (cx - s, cy + dy), (cx + s, cy + dy), 1)
+                pg.draw.circle(surf, color, (cx + kx, cy + dy), 2)
+        elif kind == "play":
+            pg.draw.polygon(surf, color, [(cx - 4, cy - 6), (cx + 6, cy), (cx - 4, cy + 6)])
+        elif kind == "stop":
+            pg.draw.rect(surf, color, pg.Rect(cx - 5, cy - 5, 10, 10))
+        elif kind == "terminal":
+            pg.draw.lines(surf, color, False, [(cx - 5, cy - 4), (cx - 1, cy), (cx - 5, cy + 4)], 2)
+            pg.draw.line(surf, color, (cx + 1, cy + 4), (cx + 6, cy + 4), 2)
+        elif kind == "folder":
+            pg.draw.rect(surf, color, pg.Rect(cx - 6, cy - 3, 12, 8), 1)
+            pg.draw.rect(surf, color, pg.Rect(cx - 6, cy - 5, 5, 3), 1)
+
+    def _draw_rect(
+        self,
+        surf,
+        color: tuple[int, int, int],
+        rect,
+        radius: int = 7,
+        border: int = 0,
+    ) -> None:
+        try:
+            self.pg.draw.rect(surf, color, rect, width=border, border_radius=radius)
+        except TypeError:
+            self.pg.draw.rect(surf, color, rect, border)
+
+    def _clip_text(self, font, text: str, max_px: int) -> str:
+        s = str(text or "").replace("\r", "").replace("\n", " ")
+        if max_px <= 8 or not s:
+            return ""
+        if font.size(s)[0] <= max_px:
+            return s
+        ell = "..."
+        ell_w = font.size(ell)[0]
+        if max_px <= ell_w:
+            return ""
+        lo, hi = 0, len(s)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if font.size(s[:mid])[0] + ell_w <= max_px:
+                lo = mid
+            else:
+                hi = mid - 1
+        return s[:lo].rstrip() + ell
+
+    def _draw_text(
+        self,
+        surf,
+        font,
+        text: str,
+        x: int,
+        y: int,
+        color: tuple[int, int, int] = C_TEXT,
+        max_px: int | None = None,
+    ) -> int:
+        shown = self._clip_text(font, text, max_px) if max_px is not None else str(text or "")
+        if not shown:
+            return 0
+        img = font.render(shown, True, color)
+        surf.blit(img, (x, y))
+        return img.get_width()
+
+    def _draw_pill(
+        self,
+        surf,
+        x: int,
+        y: int,
+        text: str,
+        bg: tuple[int, int, int],
+        fg: tuple[int, int, int],
+        border: tuple[int, int, int] | None = None,
+    ) -> int:
+        """Draws a compact Modrinth/dev pill badge and returns its pixel width."""
+        img = self.f_mono_sm.render(str(text), True, fg)
+        pw = img.get_width() + 12
+        ph = 18
+        r = self.pg.Rect(x, y, pw, ph)
+        self._draw_rect(surf, bg, r, radius=5)
+        if border:
+            self._draw_rect(surf, border, r, radius=5, border=1)
+        surf.blit(img, (x + 6, y + (ph - img.get_height()) // 2))
+        return pw
+
+    def _draw_scrollbar(
+        self,
+        surf,
+        track_rect,
+        total_items: int,
+        visible_items: int,
+        scroll_pos: int,
+    ) -> None:
+        """Draws a crisp minimal scrollbar along the right edge of scrollable lists."""
+        if total_items <= visible_items or track_rect.h < 24:
+            return
+        pg = self.pg
+        bar = pg.Rect(track_rect.right - 7, track_rect.y + 6, 4, track_rect.h - 12)
+        self._draw_rect(surf, (30, 34, 44), bar, radius=2)
+        ratio = visible_items / float(total_items)
+        thumb_h = max(24, int(bar.h * ratio))
+        max_sc = max(1, total_items - visible_items)
+        frac = max(0.0, min(1.0, scroll_pos / float(max_sc)))
+        ty = bar.y + int((bar.h - thumb_h) * frac)
+        self._draw_rect(surf, self.C_BORDER_HI, pg.Rect(bar.x, ty, bar.w, thumb_h), radius=2)
+
+    def _button(
+        self,
+        surf,
+        rect,
+        label: str,
+        on_click,
+        bg: tuple[int, int, int] = C_CARD,
+        hover_bg: tuple[int, int, int] = C_CARD_HOVER,
+        fg: tuple[int, int, int] = C_TEXT,
+        border_color: tuple[int, int, int] | None = C_BORDER,
+        font=None,
+        enabled: bool = True,
+        register: bool = True,
+        icon: str | None = None,
+        align: str = "center",
+    ) -> None:
+        fnt = font or self.f_bold
+        hovered = enabled and register and rect.collidepoint(self._mouse_pos)
+        fill = (hover_bg if hovered else bg) if enabled else (24, 27, 34)
+        text_col = fg if enabled else self.C_DIM
+        self._draw_rect(surf, fill, rect, radius=7)
+        if border_color is not None:
+            bcol = self.C_BORDER_HI if (hovered and border_color == self.C_BORDER) else border_color
+            self._draw_rect(surf, bcol, rect, radius=7, border=1)
+
+        pad_icon = 22 if icon else 0
+        shown = self._clip_text(fnt, label, rect.w - 14 - pad_icon)
+        img = fnt.render(shown, True, text_col)
+        ty = rect.y + (rect.h - img.get_height()) // 2
+        if align == "left":
+            tx = rect.x + 12 + pad_icon
+            if icon:
+                self._draw_icon(surf, icon, rect.x + 18, rect.y + rect.h // 2, text_col, s=6)
+        else:
+            total_w = img.get_width() + (18 if icon else 0)
+            start_x = rect.x + (rect.w - total_w) // 2
+            if icon:
+                self._draw_icon(surf, icon, start_x + 6, rect.y + rect.h // 2, text_col, s=5)
+                tx = start_x + 18
+            else:
+                tx = start_x
+        surf.blit(img, (tx, ty))
+        if enabled and register and on_click is not None:
+            self._hitboxes.append((rect, on_click))
+
+    def _input_box(
+        self,
+        surf,
+        rect,
+        key: str,
+        value: str,
+        placeholder: str = "",
+        register: bool = True,
+        mono: bool = False,
+        prefix: str = "",
+    ) -> None:
+        focused = self.focused_input == key
+        self._draw_rect(surf, self.C_INPUT_BG, rect, radius=6)
+        bcol = self.C_ACCENT if focused else self.C_BORDER
+        self._draw_rect(surf, bcol, rect, radius=6, border=2 if focused else 1)
+
+        fnt = self.f_mono if mono else self.f_body
+        px = rect.x + 10
+        if prefix:
+            pw = self._draw_text(
+                surf, self.f_mono_b, prefix, px, rect.y + (rect.h - 14) // 2, self.C_ACCENT
+            )
+            px += pw + 6
+
+        inner_w = max(20, rect.right - px - 10)
+        caret = "_" if (mono and focused and int(time.time() * 2) % 2 == 0) else (
+            "|" if (focused and int(time.time() * 2) % 2 == 0) else ""
+        )
+        if value:
+            shown = value
+            while shown and fnt.size(shown)[0] > inner_w - 8:
+                shown = shown[1:]
+            self._draw_text(
+                surf, fnt, shown + caret, px, rect.y + (rect.h - fnt.get_height()) // 2, self.C_TEXT
+            )
+        else:
+            self._draw_text(
+                surf,
+                fnt,
+                caret + placeholder,
+                px,
+                rect.y + (rect.h - fnt.get_height()) // 2,
+                self.C_DIM,
+                max_px=inner_w,
+            )
+
+        if register:
+            self._hitboxes.append((rect, lambda k=key: setattr(self, "focused_input", k)))
+
+    def _is_double_click(self, tag: str) -> bool:
+        now = time.monotonic()
+        is_dbl = (self._last_click_tag == tag) and ((now - self._last_click_time) <= 0.35)
+        self._last_click_tag = None if is_dbl else tag
+        self._last_click_time = now
+        return is_dbl
+
+    # ---- Background actions ----
+
+    def _stop_active_process(self) -> None:
+        msg = self.runner.stop_active()
+        self.status_msg = msg
+        self.log_open = True
+
+    def _launch_active_profile(self, eula_accepted_override: bool = False) -> None:
+        prof = self._active_profile()
+        if not prof:
+            self.status_msg = "No active profile. Press 'n' or click '+ New Profile' first."
+            return
+        pname = self.active_profile_name or "profile"
+
+        if prof.get("server") and not eula_accepted_override and not prof.get("accept_eula"):
+            eula_dir = _resolve_server_eula_dir(prof)
+            if not is_server_eula_accepted(eula_dir):
+                self.modal = {
+                    "kind": "eula_prompt",
+                    "profile_name": pname,
+                    "eula_path": str(eula_dir / "eula.txt"),
+                }
+                self.focused_input = None
+                self.status_msg = "Review and accept the Minecraft EULA to launch this server."
+                return
+
+        def _task() -> int:
+            inst_dir = resolve_path(prof["dir"])
+            if prof.get("server"):
+                return build_and_launch_server(
+                    meta_dir=self.meta_dir,
+                    server_dir=inst_dir,
+                    loader=prof.get("loader") or DEFAULT_SERVER_LOADER,
+                    mc_version=prof.get("mc_version") or DEFAULT_MC_VERSION,
+                    loader_version=prof.get("loader_version"),
+                    arclight_loader=prof.get("arclight_loader"),
+                    custom_path=prof.get("custom_path"),
+                    java_path=prof.get("java_path"),
+                    min_memory=prof.get("min_mem") or MIN_MEMORY,
+                    max_memory=prof.get("max_mem") or MAX_MEMORY,
+                    extra_jvm_args=[],
+                    extra_server_args=[],
+                    accept_eula=bool(prof.get("accept_eula") or eula_accepted_override),
+                    server_port=prof.get("server_port"),
+                    port_forward=bool(prof.get("port_forward")),
+                    tunnel=prof.get("tunnel"),
+                    process_callback=self.runner.register_process,
+                    cancel_event=self.runner.cancel_event,
+                    stream_output=True,
+                )
+            if prof.get("offline"):
+                off = str(prof["offline"])
+                auth = {
+                    "username": off,
+                    "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{off}").hex,
+                    "access_token": "0",
+                    "user_type": "legacy",
+                }
+            else:
+                auth = authenticate(self.meta_dir, client_id=DEFAULT_MS_CLIENT_ID)
+            return build_and_launch_client(
+                meta_dir=self.meta_dir,
+                profile_dir=inst_dir,
+                loader=prof.get("loader") or DEFAULT_CLIENT_LOADER,
+                mc_version=prof.get("mc_version") or DEFAULT_MC_VERSION,
+                loader_version=prof.get("loader_version"),
+                custom_path=prof.get("custom_path"),
+                custom_main_class=None,
+                java_path=prof.get("java_path"),
+                username=auth["username"],
+                player_uuid=auth["uuid"],
+                access_token=auth["access_token"],
+                user_type=auth.get("user_type", "msa"),
+                min_memory=prof.get("min_mem") or MIN_MEMORY,
+                max_memory=prof.get("max_mem") or MAX_MEMORY,
+                extra_jvm_args=[],
+                extra_game_args=[],
+                process_callback=self.runner.register_process,
+                cancel_event=self.runner.cancel_event,
+                stream_output=True,
+            )
+
+        def _done(code, err) -> None:
+            self._refresh_diagnostics()
+            if err:
+                self.status_msg = f"Launch failed: {err}"
+            else:
+                self.status_msg = f"'{pname}' exited with code {code}."
+
+        if self.runner.start(f"Launch {pname}", _task, _done):
+            self.log_open = True
+            self.log_scroll_offset = 0
+            self.status_msg = f"Preparing & launching '{pname}'..."
+
+    def _run_search(self) -> None:
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        q = self.search_query
+        src = self.search_source
+        ctype = self.search_type
+        mc_v = self.search_mc
+        ld = self.search_loader
+        sort_by = self.search_sort
+        page = self.search_page
+
+        def _task():
+            return search_content(
+                query=q,
+                sources_spec=src,
+                content_type=ctype,
+                mc_version=mc_v,
+                loader=ld,
+                sort_by=sort_by,
+                limit=25,
+                page=page,
+                is_server=is_srv,
+                cf_api_key=self.cf_api_key,
+            )
+
+        def _done(res, err) -> None:
+            if err:
+                self.status_msg = f"Search error: {err}"
+                return
+            items, warns = res
+            self.search_results = items
+            self.search_warnings = warns
+            self.search_idx = 0
+            self.search_scroll = 0
+            self.status_msg = f"Found {len(items)} result(s) on page {page}."
+
+        if self.runner.start("Search", _task, _done):
+            self.status_msg = f'Searching "{q or "(browse)"}"...'
+
+    def _install_spec(self, spec: str, ctype: str = "auto") -> None:
+        prof = self._active_profile()
+        inst_dir = self._active_instance_dir()
+        is_srv = bool(prof.get("server")) if prof else False
+        mc_v = self.search_mc or (prof.get("mc_version") if prof else DEFAULT_MC_VERSION)
+        ld = self.search_loader or (prof.get("loader") if prof else DEFAULT_CLIENT_LOADER)
+
+        def _task():
+            return install_content_spec(
+                raw_spec=spec,
+                instance_dir=inst_dir,
+                content_type=ctype,
+                mc_version=mc_v,
+                loader=ld,
+                is_server=is_srv,
+                mods_cache_dir=self.mods_cache_dir,
+                cf_api_key=self.cf_api_key,
+            )
+
+        def _done(_res, err) -> None:
+            self._refresh_installed()
+            self._refresh_diagnostics()
+            if err:
+                self.status_msg = f"Install failed: {err}"
+            else:
+                self.status_msg = f"Installed {spec} into {inst_dir.name}."
+
+        if self.runner.start(f"Install {spec}", _task, _done):
+            self.log_open = True
+            self.log_scroll_offset = 0
+            self.status_msg = f"Installing {spec}..."
+
+    def _open_project_info(self, item: dict) -> None:
+        spec = item["install_spec"]
+        ctype = item.get("content_type") or self.search_type
+
+        def _task():
+            return inspect_content_info(spec, cf_api_key=self.cf_api_key)
+
+        def _done(info, err) -> None:
+            if err or not info:
+                self.status_msg = f"Could not load project info: {err}"
+                return
+            self.modal = {
+                "kind": "project_info",
+                "info": info,
+                "ctype": ctype,
+                "sub_tab": 0,
+                "scroll": 0,
+                "ver_idx": 0,
+            }
+            self.focused_input = None
+            self.status_msg = f"Inspecting {info.get('title', spec)}."
+
+        if self.runner.start(f"Inspect {spec}", _task, _done):
+            self.status_msg = f"Loading details for {item.get('title', spec)}..."
+
+    def _inspect_modpack(self) -> None:
+        src = strip_quotes(self.modpack_input)
+        if not src:
+            self.status_msg = "Enter or browse a .mrpack/.zip path or URL first."
+            return
+
+        def _task():
+            info, tmp_p, is_tmp = inspect_modpack_source(src)
+            if is_tmp and tmp_p.exists():
+                tmp_p.unlink(missing_ok=True)
+            return info
+
+        def _done(info, err) -> None:
+            if err:
+                self.status_msg = f"Modpack inspect error: {err}"
+                return
+            self.modpack_source = src
+            self.modpack_info = info
+            self.status_msg = f"Loaded {info['format_label']}: {info['name']}"
+
+        if self.runner.start("Inspect Modpack", _task, _done):
+            self.status_msg = "Inspecting modpack..."
+
+    def _install_loaded_modpack(self, create_new: bool = False) -> None:
+        if not self.modpack_source or not self.modpack_info:
+            self.status_msg = "Inspect a modpack first."
+            return
+        if create_new:
+            default_name = self.modpack_info.get("name") or "modpack"
+            self._open_text_input_modal(
+                "Create Profile from Modpack",
+                default_name,
+                self._do_create_profile_from_modpack,
+            )
+            return
+
+        inst_dir = self._active_instance_dir()
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        src = self.modpack_source
+
+        def _task():
+            return install_modpack(
+                src,
+                inst_dir,
+                cf_api_key=self.cf_api_key,
+                mods_cache_dir=self.mods_cache_dir,
+                side="server" if is_srv else "client",
+            )
+
+        def _done(_res, err) -> None:
+            self._refresh_diagnostics()
+            self.status_msg = (
+                f"Modpack install failed: {err}"
+                if err
+                else f"Installed modpack into {inst_dir.name}."
+            )
+
+        if self.runner.start("Install Modpack", _task, _done):
+            self.log_open = True
+            self.status_msg = f"Installing modpack into {inst_dir.name}..."
+
+    def _do_create_profile_from_modpack(self, pname: str) -> None:
+        if not pname or not self.modpack_source or not self.modpack_info:
+            return
+        pdir = str((Path.cwd() / "instances" / sanitize_filename(pname)).resolve())
+        self.profiles[pname] = {
+            "name": pname,
+            "server": False,
+            "loader": self.modpack_info.get("loader") or DEFAULT_CLIENT_LOADER,
+            "loader_version": self.modpack_info.get("loader_version"),
+            "mc_version": self.modpack_info.get("mc_version") or DEFAULT_MC_VERSION,
+            "dir": pdir,
+            "min_mem": MIN_MEMORY,
+            "max_mem": MAX_MEMORY,
+        }
+        save_saved_profiles(self.meta_dir, self.profiles)
+        self._reload_profiles(select_name=pname)
+        src = self.modpack_source
+
+        def _task():
+            return install_modpack(
+                src,
+                Path(pdir),
+                cf_api_key=self.cf_api_key,
+                mods_cache_dir=self.mods_cache_dir,
+                side="client",
+            )
+
+        def _done(_res, err) -> None:
+            self._refresh_diagnostics()
+            self.status_msg = (
+                f"Modpack install failed: {err}"
+                if err
+                else f"Created & installed profile '{pname}'."
+            )
+
+        if self.runner.start(f"Install Modpack -> {pname}", _task, _done):
+            self.log_open = True
+            self.status_msg = f"Installing modpack into new profile '{pname}'..."
+
+    # ---- Command Palette & Modals ----
+
+    def _build_palette_commands(self) -> list[tuple[str, str, object]]:
+        """Builds the live list of (title, category/shortcut, callback) entries for Ctrl+K."""
+        cmds: list[tuple[str, str, object]] = [
+            ("Launch Active Profile", "ACTION | Enter", self._launch_active_profile),
+            ("Stop / Force Kill Running Process", "ACTION", self._stop_active_process),
+            ("Create New Profile", "PROFILE | n", lambda: self._open_profile_modal(edit=False)),
+            ("Edit Active Profile", "PROFILE | e", lambda: self._open_profile_modal(edit=True)),
+            ("Open Active Instance Folder", "PROFILE", self._open_active_folder),
+            ("Focus Discover Search", "NAV | /", self._focus_search_tab),
+            ("Go to Profiles", "NAV | 1", lambda: self._switch_tab(0)),
+            ("Go to Discover (Search)", "NAV | 2", lambda: self._switch_tab(1)),
+            ("Go to Library (Installed)", "NAV | 3", lambda: self._switch_tab(2)),
+            ("Go to Modpacks", "NAV | 4", lambda: self._switch_tab(3)),
+            ("Go to System & Account", "NAV | 5", lambda: self._switch_tab(4)),
+            ("Toggle Dev Console Drawer", "VIEW | `", self._toggle_console_drawer),
+            (
+                f"Toggle Real Icons (currently {'ON' if self.show_real_icons else 'OFF'})",
+                "VIEW",
+                self._toggle_real_icons,
+            ),
+            ("Clear Console Output", "VIEW", self._clear_console),
+            ("Install Content by Spec...", "CONTENT", self._open_install_spec_modal),
+            ("Microsoft Account Sign-In", "AUTH", lambda: self._run_auth(force=False)),
+            ("Force Re-Authenticate Microsoft", "AUTH", lambda: self._run_auth(force=True)),
+            ("Logout Microsoft Session", "AUTH", self._do_logout),
+            ("Clear ~/.mcmodscache", "CACHE", self._confirm_clear_mods_cache),
+            ("Refresh Environment Diagnostics", "SYSTEM", self._refresh_diagnostics),
+            ("Show Keyboard Shortcuts", "HELP | ?", self._open_help_modal),
+        ]
+        for idx, pname in enumerate(self.profile_names):
+            p = self.profiles[pname]
+            tag = f"{'SRV' if p.get('server') else 'CLI'} {p.get('loader', '?')}/{p.get('mc_version', '?')}"
+            cmds.append((f"Select Profile: {pname}", tag, lambda i=idx: self._select_profile_and_show(i)))
+            cmds.append((f"Launch Profile: {pname}", tag, lambda i=idx: self._select_and_launch_profile(i)))
+        return cmds
+
+    def _open_command_palette(self) -> None:
+        self.modal = {
+            "kind": "palette",
+            "query": "",
+            "idx": 0,
+            "commands": self._build_palette_commands(),
+        }
+        self.focused_input = "modal:palette"
+
+    def _palette_filtered(self) -> list[tuple[str, str, object]]:
+        if not self.modal or self.modal.get("kind") != "palette":
+            return []
+        q = self.modal["query"].strip().lower()
+        cmds = self.modal["commands"]
+        if not q:
+            return cmds
+        tokens = q.split()
+        return [
+            c for c in cmds
+            if all(t in f"{c[0]} {c[1]}".lower() for t in tokens)
+        ]
+
+    def _execute_palette_selection(self) -> None:
+        items = self._palette_filtered()
+        if not items or not self.modal:
+            self._close_modal()
+            return
+        idx = max(0, min(self.modal["idx"], len(items) - 1))
+        cb = items[idx][2]
+        self._close_modal()
+        cb()
+
+    def _open_help_modal(self) -> None:
+        self.modal = {"kind": "help"}
+        self.focused_input = None
+
+    def _open_install_spec_modal(self) -> None:
+        self._open_text_input_modal(
+            "Install Spec (modrinth:sodium, hangar:ViaVersion, github:owner/repo, URL)",
+            "",
+            lambda spec: self._install_spec(spec) if spec else None,
+        )
+
+    def _open_profile_modal(self, edit: bool = False) -> None:
+        existing = self._active_profile() if edit else None
+        if edit and not existing:
+            self.status_msg = "No profile selected to edit."
+            return
+        is_srv = bool(existing.get("server")) if existing else False
+        self.modal = {
+            "kind": "profile_form",
+            "edit": edit,
+            "orig_name": self.active_profile_name if edit else None,
+            "server": is_srv,
+            "loader": (existing.get("loader") if existing else None)
+            or (DEFAULT_SERVER_LOADER if is_srv else DEFAULT_CLIENT_LOADER),
+            "fields": {
+                "name": (self.active_profile_name or "") if edit else "",
+                "mc_version": (existing.get("mc_version") if existing else None) or DEFAULT_MC_VERSION,
+                "dir": (existing.get("dir") if existing else None)
+                or str((Path.cwd() / "instances" / "my-profile").resolve()),
+                "max_mem": (existing.get("max_mem") if existing else None) or MAX_MEMORY,
+                "custom_path": (existing.get("custom_path") or "") if existing else "",
+            },
+        }
+        self.focused_input = "modal:mc_version" if edit else "modal:name"
+
+    def _save_profile_modal(self) -> None:
+        if not self.modal or self.modal.get("kind") != "profile_form":
+            return
+        fields = self.modal["fields"]
+        name = fields["name"].strip()
+        if not name:
+            self.status_msg = "Profile name cannot be empty."
+            return
+        if not self.modal["edit"] and name in self.profiles:
+            self.status_msg = f"Profile '{name}' already exists."
+            return
+        inst_dir = strip_quotes(fields["dir"]) or str(
+            (Path.cwd() / ("servers" if self.modal["server"] else "instances") / sanitize_filename(name)).resolve()
+        )
+        orig_name = self.modal.get("orig_name")
+        base = dict(self.profiles.get(orig_name, {})) if orig_name else {}
+        if orig_name and orig_name != name and orig_name in self.profiles:
+            del self.profiles[orig_name]
+        base.update({
+            "name": name,
+            "server": bool(self.modal["server"]),
+            "loader": self.modal["loader"],
+            "mc_version": fields["mc_version"].strip() or DEFAULT_MC_VERSION,
+            "dir": str(resolve_path(inst_dir)),
+            "min_mem": base.get("min_mem") or MIN_MEMORY,
+            "max_mem": fields["max_mem"].strip() or MAX_MEMORY,
+            "custom_path": strip_quotes(fields["custom_path"]) or None,
+        })
+        self.profiles[name] = base
+        save_saved_profiles(self.meta_dir, self.profiles)
+        self._reload_profiles(select_name=name)
+        self.modal = None
+        self.focused_input = None
+        self.status_msg = f"Saved profile '{name}'."
+
+    def _open_text_input_modal(self, title: str, initial: str, on_submit) -> None:
+        self.modal = {
+            "kind": "text_input",
+            "title": title,
+            "value": initial,
+            "on_submit": on_submit,
+        }
+        self.focused_input = "modal:value"
+
+    def _submit_text_modal(self) -> None:
+        if not self.modal or self.modal.get("kind") != "text_input":
+            return
+        cb = self.modal.get("on_submit")
+        val = strip_quotes(self.modal.get("value", ""))
+        self.modal = None
+        self.focused_input = None
+        if cb is not None:
+            cb(val)
+
+    def _open_confirm_modal(self, title: str, message: str, on_confirm) -> None:
+        self.modal = {
+            "kind": "confirm",
+            "title": title,
+            "message": message,
+            "on_confirm": on_confirm,
+        }
+        self.focused_input = None
+
+    def _toggle_console_drawer(self) -> None:
+        self.log_open = not self.log_open
+        if self.log_open:
+            self.log_scroll_offset = 0
+
+    def _clear_console(self) -> None:
+        self.log_lines.clear()
+        self.log_scroll_offset = 0
+
+    def _focus_search_tab(self) -> None:
+        self.tab = 1
+        self.focused_input = "search_query"
+
+    def _open_active_folder(self) -> None:
+        target = self._active_instance_dir()
+        if _open_folder_in_os(target):
+            self.status_msg = f"Opened folder: {target}"
+        else:
+            self.status_msg = f"Could not open folder: {target}"
+
+    def _select_profile_and_show(self, idx: int) -> None:
+        self._select_profile(idx)
+        self.tab = 0
+
+    def _switch_tab(self, idx: int) -> None:
+        if 0 <= idx < len(self.NAV_ITEMS):
+            self.tab = idx
+            self.focused_input = None
+            if idx == 2:
+                self._refresh_installed()
+            elif idx == 4:
+                self._refresh_diagnostics()
+
+    # ---- Main Layout Rendering ----
+
+    def _render(self, screen) -> None:
+        pg = self.pg
+        self._hitboxes = []
+        self._scroll_zones = []
+        screen.fill(self.C_BG)
+
+        rail_w = 212
+        header_h = 54
+        status_h = 26
+        drawer_h = self.log_height if self.log_open else 0
+        main_x = rail_w
+        main_w = self.width - rail_w
+        content_y = header_h
+        content_h = max(200, self.height - header_h - drawer_h - status_h)
+        bg_active = self.modal is None
+
+        # 1. Left Modrinth-Style Navigation Rail
+        pg.draw.rect(screen, self.C_RAIL, pg.Rect(0, 0, rail_w, self.height - status_h))
+        pg.draw.line(screen, self.C_BORDER, (rail_w - 1, 0), (rail_w - 1, self.height - status_h))
+
+        # Brand badge + title
+        brand_box = pg.Rect(14, 12, 30, 30)
+        self._draw_rect(screen, self.C_ACCENT_DARK, brand_box, radius=8)
+        self._draw_rect(screen, self.C_ACCENT, brand_box, radius=8, border=1)
+        self._draw_icon(screen, "grid", brand_box.centerx, brand_box.centery, self.C_ACCENT, s=6)
+        self._draw_text(screen, self.f_heading, "MC Launcher", 52, 11, self.C_TEXT)
+        self._draw_text(screen, self.f_mono_sm, f"v{LAUNCHER_VERSION} // dev", 52, 29, self.C_ACCENT)
+
+        # Command Palette quick bar (VS Code / Modrinth / TUI style)
+        pal_rect = pg.Rect(14, 54, rail_w - 28, 30)
+        self._button(
+            screen,
+            pal_rect,
+            "Commands...   ^K",
+            self._open_command_palette,
+            bg=self.C_INPUT_BG,
+            hover_bg=self.C_CARD,
+            fg=self.C_MUTED,
+            border_color=self.C_BORDER,
+            font=self.f_mono_sm,
+            icon="terminal",
+            align="left",
+            register=bg_active,
+        )
+
+        self._draw_text(screen, self.f_mono_sm, "WORKSPACE", 16, 98, self.C_DIM)
+        nav_y = 116
+        for idx, (label, key_hint, icon_name) in enumerate(self.NAV_ITEMS):
+            r = pg.Rect(12, nav_y + idx * 40, rail_w - 24, 34)
+            is_cur = idx == self.tab
+            hovered = bg_active and r.collidepoint(self._mouse_pos)
+            fill = self.C_CARD_ACTIVE if is_cur else (self.C_CARD if hovered else self.C_RAIL)
+            self._draw_rect(screen, fill, r, radius=7)
+            if is_cur:
+                pg.draw.rect(screen, self.C_ACCENT, pg.Rect(r.x, r.y + 6, 3, r.h - 12))
+                self._draw_rect(screen, (36, 92, 64), r, radius=7, border=1)
+            icon_col = self.C_ACCENT if is_cur else (self.C_TEXT if hovered else self.C_MUTED)
+            txt_col = self.C_TEXT if (is_cur or hovered) else self.C_MUTED
+            self._draw_icon(screen, icon_name, r.x + 20, r.y + r.h // 2, icon_col, s=6)
+            self._draw_text(screen, self.f_bold if is_cur else self.f_body, label, r.x + 36, r.y + 9, txt_col)
+            # Keyboard hint badge on right
+            kh_img = self.f_mono_sm.render(key_hint, True, self.C_ACCENT if is_cur else self.C_DIM)
+            screen.blit(kh_img, (r.right - kh_img.get_width() - 10, r.y + 10))
+            if bg_active:
+                self._hitboxes.append((r, lambda i=idx: self._switch_tab(i)))
+
+        # Running / Active Instance Dock pinned near bottom of sidebar
+        dock_h = 112
+        dock_y = self.height - status_h - dock_h - 46
+        if dock_y > nav_y + len(self.NAV_ITEMS) * 40 + 10:
+            dock = pg.Rect(12, dock_y, rail_w - 24, dock_h)
+            self._draw_rect(screen, self.C_SURFACE, dock, radius=8)
+            self._draw_rect(
+                screen,
+                self.C_ACCENT if self.runner.has_active_process else self.C_BORDER,
+                dock,
+                radius=8,
+                border=1,
+            )
+            prof = self._active_profile()
+            dot_col = self.C_ACCENT if self.runner.has_active_process else (
+                self.C_AMBER if self.runner.busy else self.C_DIM
+            )
+            pg.draw.circle(screen, dot_col, (dock.x + 15, dock.y + 16), 4)
+            hdr_lbl = "RUNNING" if self.runner.has_active_process else ("BUSY" if self.runner.busy else "ACTIVE INSTANCE")
+            self._draw_text(screen, self.f_mono_sm, hdr_lbl, dock.x + 25, dock.y + 10, dot_col)
+            if prof and self.active_profile_name:
+                icon_s = self._get_profile_icon_display(self.active_profile_name, prof, 32)
+                screen.blit(icon_s, (dock.x + 10, dock.y + 30))
+                self._draw_text(
+                    screen, self.f_bold, self.active_profile_name, dock.x + 48, dock.y + 30, self.C_TEXT, max_px=dock.w - 56
+                )
+                self._draw_text(
+                    screen,
+                    self.f_mono_sm,
+                    f"{prof.get('loader', '?')} {prof.get('mc_version', '?')}",
+                    dock.x + 48,
+                    dock.y + 47,
+                    self.C_MUTED,
+                    max_px=dock.w - 56,
+                )
+                self._button(
+                    screen,
+                    pg.Rect(dock.x + 10, dock.bottom - 32, dock.w - 20, 24),
+                    "Open Folder",
+                    self._open_active_folder,
+                    bg=self.C_CARD,
+                    hover_bg=self.C_CARD_HOVER,
+                    fg=self.C_MUTED,
+                    font=self.f_small,
+                    icon="folder",
+                    register=bg_active,
+                )
+            else:
+                self._draw_text(screen, self.f_small, "No profile selected", dock.x + 12, dock.y + 38, self.C_MUTED)
+                self._draw_text(screen, self.f_mono_sm, "Press 'n' to create", dock.x + 12, dock.y + 56, self.C_DIM)
+
+        # Console drawer toggle button at bottom of sidebar
+        con_btn = pg.Rect(12, self.height - status_h - 36, rail_w - 24, 28)
+        # Header Right Actions: Real Icons Toggle, Help (?), Stop/Force Kill, Play/Launch
+        self._button(
+            screen,
+            pg.Rect(self.width - 428, 11, 88, 32),
+            f"Icons: {'ON' if self.show_real_icons else 'OFF'}",
+            self._toggle_real_icons,
+            bg=self.C_CARD_ACTIVE if self.show_real_icons else self.C_CARD,
+            hover_bg=self.C_CARD_ACTIVE if self.show_real_icons else self.C_CARD_HOVER,
+            fg=self.C_ACCENT if self.show_real_icons else self.C_MUTED,
+            border_color=self.C_ACCENT if self.show_real_icons else self.C_BORDER,
+            font=self.f_mono_sm,
+            register=bg_active,
+        )
+
+        self._button(
+            screen,
+            pg.Rect(self.width - 332, 11, 32, 32),
+            "?",
+            self._open_help_modal,
+            bg=self.C_CARD,
+            hover_bg=self.C_CARD_HOVER,
+            fg=self.C_MUTED,
+            font=self.f_mono_b,
+            register=bg_active,
+        )
+
+        stop_label = (
+            "Force Kill"
+            if (self.runner.stop_requested and self.runner.has_active_process)
+            else "Stop"
+        )
+        self._button(
+            screen,
+            pg.Rect(self.width - 292, 11, 112, 32),
+            stop_label,
+            self._stop_active_process,
+            bg=self.C_DANGER,
+            hover_bg=self.C_DANGER_HOVER,
+            fg=self.C_TEXT,
+            border_color=None,
+            icon="stop",
+            enabled=(self.runner.has_active_process or self.runner.busy),
+            register=bg_active,
+        )
+
+        self._button(
+            screen,
+            pg.Rect(self.width - 172, 11, 156, 32),
+            "Launch Active",
+            self._launch_active_profile,
+            bg=self.C_ACCENT,
+            hover_bg=self.C_ACCENT_HOVER,
+            fg=(10, 20, 14),
+            border_color=None,
+            icon="play",
+            enabled=(self._active_profile() is not None and not self.runner.busy),
+            register=bg_active,
+        )
+
+        # 3. Main Content Workspace
+        body_rect = pg.Rect(main_x, content_y, main_w, content_h)
+        if self.tab == 0:
+            self._render_profiles(screen, body_rect, bg_active)
+        elif self.tab == 1:
+            self._render_search(screen, body_rect, bg_active)
+        elif self.tab == 2:
+            self._render_installed(screen, body_rect, bg_active)
+        elif self.tab == 3:
+            self._render_modpacks(screen, body_rect, bg_active)
+        else:
+            self._render_account(screen, body_rect, bg_active)
+
+        # 4. Interactive Dev Console Drawer
+        if self.log_open and drawer_h > 0:
+            drawer_rect = pg.Rect(main_x, self.height - status_h - drawer_h, main_w, drawer_h)
+            self._render_console_drawer(screen, drawer_rect, bg_active)
+
+        # 5. Neovim / tmux-Style Bottom Statusline
+        self._render_statusline(screen, pg.Rect(0, self.height - status_h, self.width, status_h))
+
+        # 6. Modal Overlay
+        if self.modal is not None:
+            self._render_modal(screen)
+
+    def _render_console_drawer(self, screen, rect, active: bool) -> None:
+        pg = self.pg
+        pg.draw.rect(screen, self.C_LOG_BG, rect)
+        pg.draw.line(screen, self.C_BORDER, (rect.x, rect.y), (rect.right, rect.y))
+
+        # Console header strip
+        hdr = pg.Rect(rect.x, rect.y, rect.w, 26)
+        pg.draw.rect(screen, self.C_SURFACE, hdr)
+        self._draw_icon(screen, "terminal", hdr.x + 14, hdr.centery, self.C_ACCENT, s=5)
+        lbl = "DEV CONSOLE"
+        if self.runner.active_is_server and self.runner.active_pid:
+            lbl += f"  (SERVER PID {self.runner.active_pid} — stdin live)"
+        elif self.runner.active_pid:
+            lbl += f"  (CLIENT PID {self.runner.active_pid})"
+        self._draw_text(screen, self.f_mono_b, lbl, hdr.x + 26, hdr.y + 6, self.C_TEXT, max_px=hdr.w - 220)
+
+        self._button(
+            screen,
+            pg.Rect(hdr.right - 148, hdr.y + 3, 66, 20),
+            "Bottom",
+            lambda: setattr(self, "log_scroll_offset", 0),
+            bg=self.C_CARD,
+            hover_bg=self.C_CARD_HOVER,
+            fg=self.C_MUTED,
+            font=self.f_mono_sm,
+            enabled=self.log_scroll_offset > 0,
+            register=active,
+        )
+        self._button(
+            screen,
+            pg.Rect(hdr.right - 76, hdr.y + 3, 66, 20),
+            "Clear",
+            self._clear_console,
+            bg=self.C_CARD,
+            hover_bg=self.C_CARD_HOVER,
+            fg=self.C_MUTED,
+            font=self.f_mono_sm,
+            register=active,
+        )
+
+        # Log lines viewport (clipped)
+        inp_h = 28
+        log_view = pg.Rect(rect.x, hdr.bottom, rect.w, max(24, rect.h - hdr.h - inp_h))
+        line_h = 16
+        avail_lines = max(1, (log_view.h - 8) // line_h)
+        max_off = max(0, len(self.log_lines) - avail_lines)
+        self.log_scroll_offset = max(0, min(self.log_scroll_offset, max_off))
+
+        if active:
+            self._scroll_zones.append(
+                (
+                    log_view,
+                    lambda d, mo=max_off: setattr(
+                        self, "log_scroll_offset", max(0, min(mo, self.log_scroll_offset + d * 2))
+                    ),
+                )
+            )
+
+        end_idx = len(self.log_lines) - self.log_scroll_offset
+        start_idx = max(0, end_idx - avail_lines)
+        old_clip = screen.get_clip()
+        screen.set_clip(log_view)
+        ly = log_view.y + 4
+        for ln in self.log_lines[start_idx:end_idx]:
+            if "[ERROR]" in ln or "Exception" in ln or "Traceback" in ln:
+                col = self.C_DANGER
+            elif "[WARN]" in ln:
+                col = self.C_AMBER
+            elif ln.startswith("> "):
+                col = self.C_ACCENT
+            elif any(k in ln for k in ("[AUTH]", "[TUNNEL", "[PORT-FWD]", "[INSTALL]", "[COMBO]")):
+                col = self.C_CYAN
+            elif any(k in ln for k in ("[HTTP]", "[DOWNLOAD]", "[MODS-CACHE]", "[META]")):
+                col = self.C_DIM
+            else:
+                col = self.C_MUTED
+            self._draw_text(screen, self.f_mono, ln, log_view.x + 12, ly, col, max_px=log_view.w - 28)
+            ly += line_h
+        screen.set_clip(old_clip)
+        self._draw_scrollbar(
+            screen,
+            log_view,
+            len(self.log_lines),
+            avail_lines,
+            max(0, max_off - self.log_scroll_offset),
+        )
+
+        # Interactive server command input bar
+        inp_rect = pg.Rect(rect.x + 8, rect.bottom - inp_h + 1, rect.w - 88, inp_h - 4)
+        ph = (
+            "Type server command (e.g. list, say hi, op Steve, stop) + Enter..."
+            if self.runner.active_is_server
+            else "Server console input (active when a Minecraft server is running)..."
+        )
+        self._input_box(
+            screen,
+            inp_rect,
+            "console_input",
+            self.console_input,
+            ph,
+            register=active,
+            mono=True,
+            prefix="mc>",
+        )
+        self._button(
+            screen,
+            pg.Rect(inp_rect.right + 6, rect.bottom - inp_h + 1, 66, inp_h - 4),
+            "Send",
+            self._send_console_input,
+            bg=self.C_ACCENT_DARK if self.runner.active_is_server else self.C_CARD,
+            hover_bg=self.C_CARD_ACTIVE,
+            fg=self.C_ACCENT if self.runner.active_is_server else self.C_DIM,
+            border_color=self.C_ACCENT if self.runner.active_is_server else self.C_BORDER,
+            font=self.f_mono_sm,
+            enabled=self.runner.active_is_server,
+            register=active,
+        )
+
+    def _send_console_input(self) -> None:
+        cmd = self.console_input.strip()
+        if not cmd:
+            return
+        if self.runner.send_stdin(cmd):
+            self.console_history.append(cmd)
+            self.console_hist_idx = -1
+            self.console_input = ""
+            self.log_scroll_offset = 0
+
+    def _render_statusline(self, screen, rect) -> None:
+        pg = self.pg
+        pg.draw.rect(screen, self.C_STATUS_BG, rect)
+        pg.draw.line(screen, self.C_BORDER, (rect.x, rect.y), (rect.right, rect.y))
+
+        # Mode segment (Vim/lualine style)
+        if self.runner.has_active_process:
+            mode_txt, mode_bg, mode_fg = " RUNNING ", self.C_ACCENT, (10, 20, 14)
+        elif self.focused_input:
+            mode_txt, mode_bg, mode_fg = " INSERT ", self.C_CYAN, (10, 18, 26)
+        else:
+            mode_txt, mode_bg, mode_fg = " NORMAL ", self.C_BLUE, self.C_TEXT
+
+        m_img = self.f_mono_b.render(mode_txt, True, mode_fg)
+        mx = rect.x
+        mw = m_img.get_width() + 8
+        pg.draw.rect(screen, mode_bg, pg.Rect(mx, rect.y + 1, mw, rect.h - 1))
+        screen.blit(m_img, (mx + 4, rect.y + (rect.h - m_img.get_height()) // 2))
+        cx = mx + mw
+
+        # Active profile segment
+        prof = self._active_profile()
+        seg2 = (
+            f" {self.active_profile_name} ({prof.get('loader', '?')}/{prof.get('mc_version', '?')}) "
+            if (prof and self.active_profile_name)
+            else " no-profile "
+        )
+        s2_img = self.f_mono_sm.render(seg2, True, self.C_TEXT)
+        s2_w = s2_img.get_width() + 8
+        pg.draw.rect(screen, self.C_CARD, pg.Rect(cx, rect.y + 1, s2_w, rect.h - 1))
+        screen.blit(s2_img, (cx + 4, rect.y + (rect.h - s2_img.get_height()) // 2))
+        cx += s2_w + 10
+
+        # Right-aligned keybinding hints
+        hints = "^K:Palette  /:Search  `:Console  ?:Keys"
+        h_img = self.f_mono_sm.render(hints, True, self.C_DIM)
+        hx = rect.right - h_img.get_width() - 12
+        if hx > cx + 80:
+            screen.blit(h_img, (hx, rect.y + (rect.h - h_img.get_height()) // 2))
+
+        # Status message in center
+        max_msg_w = max(40, hx - cx - 14)
+        self._draw_text(
+            screen,
+            self.f_mono_sm,
+            self.status_msg,
+            cx,
+            rect.y + (rect.h - 13) // 2,
+            self.C_MUTED,
+            max_px=max_msg_w,
+        )
+
+    # ---- Tab 0: Profiles (Modrinth Card Grid + Dev Inspector) ----
+
+    def _render_profiles(self, screen, area, active: bool) -> None:
+        pg = self.pg
+        pad = 16
+        x, y, w, h = area.x + pad, area.y + 12, area.w - pad * 2, area.h - 20
+
+        # Top action bar
+        self._button(
+            screen,
+            pg.Rect(x, y, 134, 32),
+            "+ New Profile",
+            lambda: self._open_profile_modal(edit=False),
+            bg=self.C_ACCENT,
+            hover_bg=self.C_ACCENT_HOVER,
+            fg=(10, 20, 14),
+            border_color=None,
+            register=active,
+        )
+        self._draw_text(
+            screen,
+            self.f_mono_sm,
+            f"{len(self.profile_names)} instance(s)  |  j/k:select  Enter:launch  n:new  e:edit",
+            x + 148,
+            y + 9,
+            self.C_DIM,
+            max_px=max(80, w - 160),
+        )
+
+        body_y = y + 44
+        body_h = max(100, h - 44)
+        inspector_w = 278 if w >= 720 else 0
+        grid_w = w - (inspector_w + 14 if inspector_w else 0)
+
+        grid_rect = pg.Rect(x, body_y, grid_w, body_h)
+        self._draw_rect(screen, self.C_SURFACE, grid_rect, radius=9)
+        self._draw_rect(screen, self.C_BORDER, grid_rect, radius=9, border=1)
+
+        if not self.profile_names:
+            self._draw_text(
+                screen,
+                self.f_heading,
+                "No profiles yet",
+                grid_rect.x + 24,
+                grid_rect.y + 28,
+                self.C_TEXT,
+            )
+            self._draw_text(
+                screen,
+                self.f_body,
+                "Click '+ New Profile' (or press 'n') to create a Minecraft client or server instance.",
+                grid_rect.x + 24,
+                grid_rect.y + 54,
+                self.C_MUTED,
+                max_px=grid_rect.w - 48,
+            )
+        else:
+            cols = 3 if grid_rect.w >= 760 else (2 if grid_rect.w >= 460 else 1)
+            gap = 12
+            card_h = 104
+            card_w = (grid_rect.w - 28 - gap * (cols - 1)) // cols
+            total_rows = (len(self.profile_names) + cols - 1) // cols
+            visible_rows = max(1, (grid_rect.h - 20) // (card_h + gap))
+            max_scroll = max(0, total_rows - visible_rows)
+            self.profile_scroll = max(0, min(self.profile_scroll, max_scroll))
+
+            if active:
+                self._scroll_zones.append(
+                    (
+                        grid_rect,
+                        lambda d, ms=max_scroll: setattr(
+                            self, "profile_scroll", max(0, min(ms, self.profile_scroll - d))
+                        ),
+                    )
+                )
+
+            old_clip = screen.get_clip()
+            screen.set_clip(pg.Rect(grid_rect.x + 2, grid_rect.y + 2, grid_rect.w - 4, grid_rect.h - 4))
+            start_i = self.profile_scroll * cols
+            end_i = min(len(self.profile_names), (self.profile_scroll + visible_rows + 1) * cols)
+            for idx in range(start_i, end_i):
+                name = self.profile_names[idx]
+                p = self.profiles[name]
+                rel_row = (idx // cols) - self.profile_scroll
+                col_i = idx % cols
+                cx = grid_rect.x + 12 + col_i * (card_w + gap)
+                cy = grid_rect.y + 12 + rel_row * (card_h + gap)
+                card = pg.Rect(cx, cy, card_w, card_h)
+                if card.y > grid_rect.bottom:
+                    break
+
+                is_sel = idx == self.profile_idx
+                hovered = active and card.collidepoint(self._mouse_pos)
+                fill = self.C_CARD_ACTIVE if is_sel else (self.C_CARD_HOVER if hovered else self.C_CARD)
+                self._draw_rect(screen, fill, card, radius=9)
+                self._draw_rect(
+                    screen,
+                    self.C_ACCENT if is_sel else (self.C_BORDER_HI if hovered else self.C_BORDER),
+                    card,
+                    radius=9,
+                    border=2 if is_sel else 1,
+                )
+
+                # Register card hitbox FIRST so child Play button intercepts clicks properly
+                if active and card.bottom <= grid_rect.bottom + 20:
+                    self._hitboxes.append((card, lambda i=idx: self._on_profile_card_click(i)))
+
+                # Profile icon tile (real local icon if enabled & found, else procedural)
+                loader_name = str(p.get("loader") or "vanilla")
+                icon_surf = self._get_profile_icon_display(name, p, 42)
+                screen.blit(icon_surf, (card.x + 12, card.y + 12))
+
+                # Title + Pills
+                self._draw_text(
+                    screen,
+                    self.f_heading,
+                    name,
+                    card.x + 64,
+                    card.y + 12,
+                    self.C_TEXT,
+                    max_px=card.w - 116,
+                )
+                px = card.x + 64
+                side_bg = (30, 52, 86) if p.get("server") else self.C_ACCENT_DARK
+                side_fg = self.C_CYAN if p.get("server") else self.C_ACCENT
+                px += self._draw_pill(screen, px, card.y + 36, "SRV" if p.get("server") else "CLI", side_bg, side_fg) + 6
+                ld_col = self.LOADER_COLORS.get(loader_name.lower(), self.C_MUTED)
+                self._draw_pill(screen, px, card.y + 36, f"{loader_name} {p.get('mc_version', '?')}", (26, 30, 38), ld_col)
+
+                # Bottom path + RAM metadata
+                self._draw_text(
+                    screen,
+                    self.f_mono_sm,
+                    f"RAM {p.get('min_mem', MIN_MEMORY)}-{p.get('max_mem', MAX_MEMORY)}  |  {Path(p.get('dir', '')).name}",
+                    card.x + 12,
+                    card.bottom - 24,
+                    self.C_DIM,
+                    max_px=card.w - 64,
+                )
+
+                # Compact round-ish Play button on card corner (Modrinth style)
+                play_r = pg.Rect(card.right - 42, card.bottom - 40, 30, 28)
+                self._button(
+                    screen,
+                    play_r,
+                    "",
+                    lambda i=idx: self._select_and_launch_profile(i),
+                    bg=self.C_ACCENT if (is_sel or hovered) else self.C_SURFACE,
+                    hover_bg=self.C_ACCENT_HOVER,
+                    fg=(10, 20, 14) if (is_sel or hovered) else self.C_ACCENT,
+                    border_color=None if (is_sel or hovered) else self.C_BORDER,
+                    icon="play",
+                    enabled=not self.runner.busy,
+                    register=active,
+                )
+            screen.set_clip(old_clip)
+            self._draw_scrollbar(screen, grid_rect, total_rows, visible_rows, self.profile_scroll)
+
+        # Right-hand Instance Inspector Panel
+        if inspector_w > 0:
+            insp = pg.Rect(grid_rect.right + 14, body_y, inspector_w, body_h)
+            self._draw_rect(screen, self.C_SURFACE, insp, radius=9)
+            self._draw_rect(screen, self.C_BORDER, insp, radius=9, border=1)
+            self._render_profile_inspector(screen, insp, active)
+
+    def _render_profile_inspector(self, screen, rect, active: bool) -> None:
+        pg = self.pg
+        sel = self._active_profile()
+        self._draw_text(screen, self.f_mono_sm, "INSTANCE INSPECTOR", rect.x + 14, rect.y + 12, self.C_DIM)
+        pg.draw.line(screen, self.C_BORDER, (rect.x + 12, rect.y + 30), (rect.right - 12, rect.y + 30))
+
+        if not sel or not self.active_profile_name:
+            self._draw_text(screen, self.f_body, "Select a profile card to inspect settings.", rect.x + 14, rect.y + 44, self.C_MUTED, max_px=rect.w - 28)
+            return
+
+        y = rect.y + 40
+        icon_s = self._get_profile_icon_display(self.active_profile_name, sel, 38)
+        screen.blit(icon_s, (rect.x + 14, y))
+        self._draw_text(screen, self.f_heading, self.active_profile_name, rect.x + 62, y + 2, self.C_TEXT, max_px=rect.w - 76)
+        self._draw_text(
+            screen,
+            self.f_mono_sm,
+            f"{'Dedicated Server' if sel.get('server') else 'Game Client'}",
+            rect.x + 62,
+            y + 22,
+            self.C_CYAN if sel.get("server") else self.C_ACCENT,
+        )
+        y += 50
+
+        meta_rows = [
+            ("Loader", f"{sel.get('loader', '?')} ({sel.get('loader_version') or 'latest'})"),
+            ("MC Ver", str(sel.get("mc_version", "?"))),
+            ("Memory", f"{sel.get('min_mem', MIN_MEMORY)} -> {sel.get('max_mem', MAX_MEMORY)}"),
+            ("Folder", str(sel.get("dir", ""))),
+        ]
+        if sel.get("custom_path"):
+            meta_rows.append(("Custom", str(sel["custom_path"])))
+        for k, v in meta_rows:
+            self._draw_text(screen, self.f_mono_sm, f"{k:<7}", rect.x + 14, y, self.C_DIM)
+            self._draw_text(screen, self.f_mono_sm, v, rect.x + 70, y, self.C_TEXT, max_px=rect.w - 84)
+            y += 20
+
+        y += 8
+        pg.draw.line(screen, self.C_BORDER, (rect.x + 12, y), (rect.right - 12, y))
+        y += 12
+
+        # Context-specific toggles
+        bw = rect.w - 28
+        if sel.get("server"):
+            pf_on = bool(sel.get("port_forward"))
+            eula_on = bool(sel.get("accept_eula"))
+            tun = sel.get("tunnel") or "OFF"
+            self._button(
+                screen,
+                pg.Rect(rect.x + 14, y, bw, 28),
+                f"UPnP Port Forward : {'ON' if pf_on else 'OFF'}",
+                self._toggle_profile_port_forward,
+                bg=self.C_CARD_ACTIVE if pf_on else self.C_CARD,
+                fg=self.C_ACCENT if pf_on else self.C_TEXT,
+                font=self.f_mono_sm,
+                align="left",
+                register=active,
+            )
+            y += 34
+            self._button(
+                screen,
+                pg.Rect(rect.x + 14, y, bw, 28),
+                f"Port Tunnel       : {tun}",
+                self._cycle_profile_tunnel,
+                bg=self.C_CARD_ACTIVE if sel.get("tunnel") else self.C_CARD,
+                fg=self.C_ACCENT if sel.get("tunnel") else self.C_TEXT,
+                font=self.f_mono_sm,
+                align="left",
+                register=active,
+            )
+            y += 34
+            self._button(
+                screen,
+                pg.Rect(rect.x + 14, y, bw, 28),
+                f"Auto-Accept EULA  : {'ON' if eula_on else 'Prompt'}",
+                self._toggle_profile_eula,
+                bg=self.C_CARD_ACTIVE if eula_on else self.C_CARD,
+                fg=self.C_ACCENT if eula_on else self.C_TEXT,
+                font=self.f_mono_sm,
+                align="left",
+                register=active,
+            )
+            y += 38
+        else:
+            off_lbl = f"Auth: Offline ({sel['offline']})" if sel.get("offline") else "Auth: Microsoft Account"
+            self._button(
+                screen,
+                pg.Rect(rect.x + 14, y, bw, 28),
+                off_lbl,
+                lambda: self._open_text_input_modal(
+                    "Offline Username (leave blank for Microsoft)",
+                    sel.get("offline") or "",
+                    self._set_profile_offline,
+                ),
+                font=self.f_mono_sm,
+                align="left",
+                register=active,
+            )
+            y += 38
+
+        # Edit / Folder / Delete actions pinned neatly
+        half = (bw - 8) // 2
+        if y + 68 <= rect.bottom:
+            self._button(
+                screen,
+                pg.Rect(rect.x + 14, y, half, 30),
+                "Edit [e]",
+                lambda: self._open_profile_modal(edit=True),
+                font=self.f_small_b,
+                register=active,
+            )
+            self._button(
+                screen,
+                pg.Rect(rect.x + 14 + half + 8, y, half, 30),
+                "Folder",
+                self._open_active_folder,
+                font=self.f_small_b,
+                icon="folder",
+                register=active,
+            )
+            y += 38
+            self._button(
+                screen,
+                pg.Rect(rect.x + 14, y, bw, 30),
+                "Delete Profile",
+                self._confirm_delete_profile,
+                bg=(52, 24, 28),
+                hover_bg=self.C_DANGER,
+                fg=self.C_DANGER_HOVER,
+                border_color=(110, 42, 46),
+                font=self.f_small_b,
+                register=active,
+            )
+
+    def _on_profile_card_click(self, idx: int) -> None:
+        self._select_profile(idx)
+        if self._is_double_click(f"profile:{idx}") and not self.runner.busy:
+            self._launch_active_profile()
+
+    def _select_profile(self, idx: int) -> None:
+        if 0 <= idx < len(self.profile_names):
+            self.profile_idx = idx
+            self.active_profile_name = self.profile_names[idx]
+            self._sync_search_context()
+            self._refresh_installed()
+
+    def _select_and_launch_profile(self, idx: int) -> None:
+        self._select_profile(idx)
+        self._launch_active_profile()
+
+    def _confirm_delete_profile(self) -> None:
+        if not self.active_profile_name:
+            return
+        pname = self.active_profile_name
+
+        def _do() -> None:
+            if pname in self.profiles:
+                del self.profiles[pname]
+                save_saved_profiles(self.meta_dir, self.profiles)
+                self._reload_profiles()
+                self.status_msg = f"Removed profile '{pname}' (files kept on disk)."
+
+        self._open_confirm_modal("Delete Profile", f"Remove saved profile '{pname}'? (Files on disk are kept)", _do)
+
+    def _toggle_profile_port_forward(self) -> None:
+        prof = self._active_profile()
+        if prof and prof.get("server"):
+            prof["port_forward"] = not bool(prof.get("port_forward"))
+            save_saved_profiles(self.meta_dir, self.profiles)
+            self.status_msg = f"Port forwarding: {'ON' if prof['port_forward'] else 'OFF'}"
+
+    def _toggle_profile_eula(self) -> None:
+        prof = self._active_profile()
+        if prof and prof.get("server"):
+            prof["accept_eula"] = not bool(prof.get("accept_eula"))
+            save_saved_profiles(self.meta_dir, self.profiles)
+            self.status_msg = f"Auto-accept EULA: {'ON' if prof['accept_eula'] else 'OFF'}"
+
+    def _cycle_profile_tunnel(self) -> None:
+        prof = self._active_profile()
+        if prof and prof.get("server"):
+            opts = (None,) + TUNNEL_PROVIDERS
+            cur = prof.get("tunnel")
+            nxt = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else opts[1]
+            prof["tunnel"] = nxt
+            save_saved_profiles(self.meta_dir, self.profiles)
+            self.status_msg = f"Tunnel provider: {nxt or 'OFF'}"
+
+    def _set_profile_offline(self, val: str) -> None:
+        prof = self._active_profile()
+        if prof and not prof.get("server"):
+            prof["offline"] = val.strip() or None
+            save_saved_profiles(self.meta_dir, self.profiles)
+            self.status_msg = f"Offline mode: {prof['offline'] or 'disabled (Microsoft)'}"
+
+    # ---- Tab 1: Discover / Search (True Modrinth 2-Column Facet Layout) ----
+
+    def _render_search(self, screen, area, active: bool) -> None:
+        pg = self.pg
+        pad = 14
+        x, y, w, h = area.x + pad, area.y + 12, area.w - pad * 2, area.h - 20
+
+        facet_w = 212 if w >= 720 else 0
+        feed_x = x + (facet_w + 14 if facet_w else 0)
+        feed_w = w - (facet_w + 14 if facet_w else 0)
+
+        # Left Facet Filter Sidebar (Modrinth App style)
+        if facet_w > 0:
+            facet_rect = pg.Rect(x, y, facet_w, h)
+            self._draw_rect(screen, self.C_SURFACE, facet_rect, radius=9)
+            self._draw_rect(screen, self.C_BORDER, facet_rect, radius=9, border=1)
+            self._render_search_facets(screen, facet_rect, active)
+
+        # Top Search Bar + Sort + Pagination
+        q_w = max(140, feed_w - 222)
+        self._input_box(
+            screen,
+            pg.Rect(feed_x, y, q_w, 34),
+            "search_query",
+            self.search_query,
+            "Search mods, plugins, packs, shaders... (Enter)",
+            register=active,
+            prefix="/",
+        )
+        self._button(
+            screen,
+            pg.Rect(feed_x + q_w + 8, y, 88, 34),
+            "Search",
+            self._run_search,
+            bg=self.C_ACCENT,
+            hover_bg=self.C_ACCENT_HOVER,
+            fg=(10, 20, 14),
+            border_color=None,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+        # Pagination pills
+        px = feed_x + q_w + 104
+        self._button(
+            screen,
+            pg.Rect(px, y, 32, 34),
+            "<",
+            self._prev_search_page,
+            font=self.f_mono_b,
+            enabled=(self.search_page > 1 and not self.runner.busy),
+            register=active,
+        )
+        self._draw_text(screen, self.f_mono_sm, f"P{self.search_page}", px + 40, y + 10, self.C_MUTED)
+        self._button(
+            screen,
+            pg.Rect(px + 76, y, 32, 34),
+            ">",
+            self._next_search_page,
+            font=self.f_mono_b,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+
+        # Results Feed Container
+        list_rect = pg.Rect(feed_x, y + 44, feed_w, max(80, h - 44))
+        self._draw_rect(screen, self.C_SURFACE, list_rect, radius=9)
+        self._draw_rect(screen, self.C_BORDER, list_rect, radius=9, border=1)
+
+        if not self.search_results:
+            msg = (
+                self.search_warnings[0]
+                if self.search_warnings
+                else "Enter a query (or leave blank to browse popular projects) and press Enter."
+            )
+            self._draw_text(
+                screen,
+                self.f_body,
+                msg,
+                list_rect.x + 18,
+                list_rect.y + 22,
+                self.C_AMBER if self.search_warnings else self.C_MUTED,
+                max_px=list_rect.w - 36,
+            )
+            self._draw_text(
+                screen,
+                self.f_mono_sm,
+                "Shortcuts: [/] focus query  |  [j/k] select  |  [i] inspect  |  [Enter] install",
+                list_rect.x + 18,
+                list_rect.y + 46,
+                self.C_DIM,
+                max_px=list_rect.w - 36,
+            )
+            return
+
+        row_h = 84
+        visible = max(1, (list_rect.h - 14) // row_h)
+        max_scroll = max(0, len(self.search_results) - visible)
+        self.search_scroll = max(0, min(self.search_scroll, max_scroll))
+        if active:
+            self._scroll_zones.append(
+                (
+                    list_rect,
+                    lambda d, ms=max_scroll: setattr(
+                        self, "search_scroll", max(0, min(ms, self.search_scroll - d))
+                    ),
+                )
+            )
+
+        old_clip = screen.get_clip()
+        screen.set_clip(pg.Rect(list_rect.x + 2, list_rect.y + 2, list_rect.w - 4, list_rect.h - 4))
+        for i in range(self.search_scroll, min(len(self.search_results), self.search_scroll + visible + 1)):
+            it = self.search_results[i]
+            ry = list_rect.y + 8 + (i - self.search_scroll) * row_h
+            card = pg.Rect(list_rect.x + 10, ry, list_rect.w - 24, row_h - 8)
+            if card.y > list_rect.bottom:
+                break
+            is_sel = i == self.search_idx
+            hovered = active and card.collidepoint(self._mouse_pos)
+            fill = self.C_CARD_ACTIVE if is_sel else (self.C_CARD_HOVER if hovered else self.C_CARD)
+            self._draw_rect(screen, fill, card, radius=8)
+            self._draw_rect(
+                screen,
+                self.C_ACCENT if is_sel else (self.C_BORDER_HI if hovered else self.C_BORDER),
+                card,
+                radius=8,
+                border=1,
+            )
+
+            # Register card hitbox BEFORE Info/Install buttons
+            if active and card.bottom <= list_rect.bottom + 12:
+                self._hitboxes.append((card, lambda idx=i: self._on_search_card_click(idx)))
+
+            # Left Icon Tile (real remote project icon when toggled ON, else colored source emblem)
+            src = it["source"]
+            scol = self.SOURCE_COLORS.get(src, self.C_CYAN)
+            emblem = pg.Rect(card.x + 10, card.y + 12, 46, 46)
+            real_icon = (
+                self.icon_mgr.get_pygame_surface(pg, it.get("icon_url") or "", 46, radius=8)
+                if self.show_real_icons
+                else None
+            )
+            if real_icon is not None:
+                screen.blit(real_icon, (emblem.x, emblem.y))
+                self._draw_rect(screen, self.C_BORDER_HI, emblem, radius=8, border=1)
+            else:
+                mono_code = {"modrinth": "M", "curseforge": "CF", "hangar": "H", "spiget": "SP", "github": "GH"}.get(src, "?")
+                self._draw_rect(screen, (scol[0] // 6, scol[1] // 6, scol[2] // 6), emblem, radius=8)
+                self._draw_rect(screen, scol, emblem, radius=8, border=1)
+                e_img = self.f_title.render(mono_code, True, scol)
+                screen.blit(e_img, (emblem.centerx - e_img.get_width() // 2, emblem.centery - e_img.get_height() // 2))
+
+            # Title + Author
+            tx = card.x + 66
+            text_max = card.w - 252
+            tw = self._draw_text(screen, self.f_heading, it["title"], tx, card.y + 8, self.C_TEXT, max_px=max(80, text_max - 90))
+            self._draw_text(
+                screen,
+                self.f_small,
+                f"by {it['author']}",
+                tx + tw + 8,
+                card.y + 11,
+                self.C_MUTED,
+                max_px=max(40, text_max - tw - 12),
+            )
+
+            # Description line
+            self._draw_text(
+                screen,
+                self.f_small,
+                it.get("description", ""),
+                tx,
+                card.y + 30,
+                self.C_MUTED,
+                max_px=text_max,
+            )
+
+            # Bottom tags + metrics bar
+            bx = tx
+            bx += self._draw_pill(screen, bx, card.bottom - 24, it["content_type"], (24, 28, 36), scol) + 6
+            dl_lbl = (
+                f"*{format_compact_count(it['follows'])} stars"
+                if src == "github"
+                else f"{format_compact_count(it['downloads'])} DL"
+            )
+            bx += self._draw_pill(screen, bx, card.bottom - 24, dl_lbl, (24, 28, 36), self.C_TEXT) + 6
+            self._draw_text(screen, self.f_mono_sm, f"upd {it['updated_str']}", bx + 2, card.bottom - 21, self.C_DIM)
+
+            # Action buttons
+            self._button(
+                screen,
+                pg.Rect(card.right - 170, card.y + 21, 72, 32),
+                "Info",
+                lambda item=it: self._open_project_info(item),
+                bg=self.C_SURFACE,
+                hover_bg=self.C_BLUE,
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+                register=active,
+            )
+            self._button(
+                screen,
+                pg.Rect(card.right - 90, card.y + 21, 80, 32),
+                "Install",
+                lambda item=it: self._install_spec(item["install_spec"], item.get("content_type") or self.search_type),
+                bg=self.C_ACCENT,
+                hover_bg=self.C_ACCENT_HOVER,
+                fg=(10, 20, 14),
+                border_color=None,
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+                register=active,
+            )
+        screen.set_clip(old_clip)
+        self._draw_scrollbar(screen, list_rect, len(self.search_results), visible, self.search_scroll)
+
+    def _render_search_facets(self, screen, rect, active: bool) -> None:
+        pg = self.pg
+        x = rect.x + 12
+        y = rect.y + 12
+        bw = rect.w - 24
+
+        self._draw_text(screen, self.f_mono_sm, "FILTERS & FACETS", x, y, self.C_DIM)
+        y += 22
+
+        # Helper to render compact 2-column facet chip groups
+        def _chip_group(title: str, options: tuple[str, ...], current: str, attr: str) -> None:
+            nonlocal y
+            if y + 40 > rect.bottom:
+                return
+            self._draw_text(screen, self.f_small_b, title, x, y, self.C_MUTED)
+            y += 18
+            cw = (bw - 6) // 2
+            for idx, opt in enumerate(options):
+                if y + 24 > rect.bottom:
+                    break
+                cx = x + (idx % 2) * (cw + 6)
+                is_on = opt == current
+                self._button(
+                    screen,
+                    pg.Rect(cx, y, cw, 23),
+                    opt,
+                    lambda a=attr, v=opt: self._set_facet(a, v),
+                    bg=self.C_CARD_ACTIVE if is_on else self.C_CARD,
+                    hover_bg=self.C_CARD_ACTIVE if is_on else self.C_CARD_HOVER,
+                    fg=self.C_ACCENT if is_on else self.C_MUTED,
+                    border_color=self.C_ACCENT if is_on else self.C_BORDER,
+                    font=self.f_mono_sm,
+                    register=active,
+                )
+                if idx % 2 == 1 or idx == len(options) - 1:
+                    y += 27
+            y += 6
+
+        _chip_group("Content Type", CONTENT_TYPES, self.search_type, "search_type")
+        _chip_group("Repository", SEARCH_SOURCES, self.search_source, "search_source")
+        _chip_group("Sort By", SEARCH_SORT_OPTIONS, self.search_sort, "search_sort")
+
+        # Environment filters (MC Version & Loader)
+        if y + 84 <= rect.bottom:
+            self._draw_text(screen, self.f_small_b, "Compatibility", x, y, self.C_MUTED)
+            y += 18
+            self._button(
+                screen,
+                pg.Rect(x, y, bw, 26),
+                f"MC Version : {self.search_mc or 'any'}",
+                lambda: self._open_text_input_modal(
+                    "Minecraft Version Filter (blank = any)",
+                    self.search_mc or "",
+                    lambda v: self._set_search_filter("search_mc", v),
+                ),
+                font=self.f_mono_sm,
+                align="left",
+                register=active,
+            )
+            y += 30
+            self._button(
+                screen,
+                pg.Rect(x, y, bw, 26),
+                f"Loader     : {self.search_loader or 'any'}",
+                lambda: self._open_text_input_modal(
+                    "Loader Filter (blank = any)",
+                    self.search_loader or "",
+                    lambda v: self._set_search_filter("search_loader", v.lower()),
+                ),
+                font=self.f_mono_sm,
+                align="left",
+                register=active,
+            )
+            y += 30
+            if y + 24 <= rect.bottom:
+                self._button(
+                    screen,
+                    pg.Rect(x, y, bw, 24),
+                    "Sync to Active Profile",
+                    self._sync_search_and_run,
+                    bg=self.C_INPUT_BG,
+                    hover_bg=self.C_CARD,
+                    fg=self.C_CYAN,
+                    font=self.f_mono_sm,
+                    register=active,
+                )
+
+    def _set_facet(self, attr: str, value: str) -> None:
+        setattr(self, attr, value)
+        self.search_page = 1
+        self._run_search()
+
+    def _sync_search_and_run(self) -> None:
+        self._sync_search_context()
+        self.search_page = 1
+        self.status_msg = f"Synced filters to {self.search_loader}/{self.search_mc}."
+        if self.search_results or self.search_query:
+            self._run_search()
+
+    def _on_search_card_click(self, idx: int) -> None:
+        self.search_idx = idx
+        if self._is_double_click(f"search:{idx}") and not self.runner.busy and 0 <= idx < len(self.search_results):
+            self._open_project_info(self.search_results[idx])
+
+    def _set_search_filter(self, attr: str, value: str) -> None:
+        setattr(self, attr, value.strip() or None)
+        self.search_page = 1
+        self._run_search()
+
+    def _prev_search_page(self) -> None:
+        if self.search_page > 1:
+            self.search_page -= 1
+            self._run_search()
+
+    def _next_search_page(self) -> None:
+        self.search_page += 1
+        self._run_search()
+
+    # ---- Tab 2: Library / Installed Content ----
+
+    def _render_installed(self, screen, area, active: bool) -> None:
+        pg = self.pg
+        x, y, w, h = area.x + 16, area.y + 12, area.w - 32, area.h - 20
+
+        self._button(
+            screen,
+            pg.Rect(x, y, 154, 32),
+            "+ Install by Spec",
+            self._open_install_spec_modal,
+            bg=self.C_ACCENT,
+            hover_bg=self.C_ACCENT_HOVER,
+            fg=(10, 20, 14),
+            border_color=None,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+        self._button(
+            screen,
+            pg.Rect(x + 164, y, 92, 32),
+            "Refresh",
+            self._refresh_installed,
+            register=active,
+        )
+        self._button(
+            screen,
+            pg.Rect(x + 266, y, 118, 32),
+            "Open Folder",
+            self._open_active_folder,
+            icon="folder",
+            register=active,
+        )
+        self._draw_text(
+            screen,
+            self.f_mono_sm,
+            f"{len(self.installed_items)} item(s) in {self._active_instance_dir()}",
+            x + 398,
+            y + 9,
+            self.C_DIM,
+            max_px=max(60, w - 404),
+        )
+
+        list_rect = pg.Rect(x, y + 44, w, max(80, h - 44))
+        self._draw_rect(screen, self.C_SURFACE, list_rect, radius=9)
+        self._draw_rect(screen, self.C_BORDER, list_rect, radius=9, border=1)
+
+        if not self.installed_items:
+            self._draw_text(
+                screen,
+                self.f_body,
+                "No tracked content installed in this profile yet. Open Discover (2) or click '+ Install by Spec'.",
+                list_rect.x + 18,
+                list_rect.y + 22,
+                self.C_MUTED,
+            )
+            return
+
+        row_h = 58
+        visible = max(1, (list_rect.h - 14) // row_h)
+        max_scroll = max(0, len(self.installed_items) - visible)
+        self.installed_scroll = max(0, min(self.installed_scroll, max_scroll))
+        if active:
+            self._scroll_zones.append(
+                (
+                    list_rect,
+                    lambda d, ms=max_scroll: setattr(
+                        self, "installed_scroll", max(0, min(ms, self.installed_scroll - d))
+                    ),
+                )
+            )
+
+        old_clip = screen.get_clip()
+        screen.set_clip(pg.Rect(list_rect.x + 2, list_rect.y + 2, list_rect.w - 4, list_rect.h - 4))
+        for i in range(self.installed_scroll, min(len(self.installed_items), self.installed_scroll + visible + 1)):
+            e = self.installed_items[i]
+            ry = list_rect.y + 8 + (i - self.installed_scroll) * row_h
+            card = pg.Rect(list_rect.x + 10, ry, list_rect.w - 24, row_h - 6)
+            if card.y > list_rect.bottom:
+                break
+            is_sel = i == self.installed_idx
+            self._draw_rect(screen, self.C_CARD_ACTIVE if is_sel else self.C_CARD, card, radius=7)
+            self._draw_rect(screen, self.C_ACCENT if is_sel else self.C_BORDER, card, radius=7, border=1)
+
+            if active:
+                self._hitboxes.append((card, lambda idx=i: setattr(self, "installed_idx", idx)))
+
+            scol = self.SOURCE_COLORS.get(str(e.get("source") or ""), self.C_CYAN)
+            pw = self._draw_pill(screen, card.x + 12, card.y + 8, e.get("content_type", "?"), (24, 28, 36), scol)
+            self._draw_text(
+                screen,
+                self.f_bold,
+                f"{e.get('title', '?')}  ({e.get('version', '?')})",
+                card.x + 18 + pw,
+                card.y + 8,
+                self.C_TEXT,
+                max_px=card.w - 150 - pw,
+            )
+            files_str = ", ".join(e.get("files") or [])
+            self._draw_text(
+                screen,
+                self.f_mono_sm,
+                f"{e.get('key', '?')}  ->  {files_str}",
+                card.x + 12,
+                card.y + 31,
+                self.C_DIM,
+                max_px=card.w - 130,
+            )
+            self._button(
+                screen,
+                pg.Rect(card.right - 96, card.y + 11, 84, 30),
+                "Remove",
+                lambda entry=e: self._confirm_uninstall(entry),
+                bg=(52, 24, 28),
+                hover_bg=self.C_DANGER,
+                fg=self.C_DANGER_HOVER,
+                border_color=(110, 42, 46),
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+                register=active,
+            )
+        screen.set_clip(old_clip)
+        self._draw_scrollbar(screen, list_rect, len(self.installed_items), visible, self.installed_scroll)
+
+    def _confirm_uninstall(self, entry: dict) -> None:
+        title = entry.get("title") or entry.get("key") or "item"
+
+        def _do() -> None:
+            try:
+                uninstall_content(self._active_instance_dir(), entry.get("key") or title)
+                self._refresh_installed()
+                self.status_msg = f"Uninstalled {title}."
+            except Exception as exc:
+                self.status_msg = f"Uninstall error: {exc}"
+
+        self._open_confirm_modal("Uninstall Content", f"Delete installed files for '{title}'?", _do)
+
+    # ---- Tab 3: Modpacks ----
+
+    def _render_modpacks(self, screen, area, active: bool) -> None:
+        pg = self.pg
+        x, y, w, h = area.x + 16, area.y + 12, area.w - 32, area.h - 20
+
+        self._draw_text(
+            screen,
+            self.f_mono_sm,
+            "FORMATS: " + "  |  ".join(SUPPORTED_MODPACK_FORMATS),
+            x,
+            y,
+            self.C_DIM,
+            max_px=w,
+        )
+
+        inp_y = y + 22
+        inp_rect = pg.Rect(x, inp_y, w - 214, 34)
+        self._input_box(
+            screen,
+            inp_rect,
+            "modpack_input",
+            self.modpack_input,
+            "Local .mrpack/.zip path or URL...",
+            register=active,
+            mono=True,
+        )
+        self._button(
+            screen,
+            pg.Rect(inp_rect.right + 8, inp_y, 94, 34),
+            "Browse...",
+            self._browse_modpack,
+            register=active,
+        )
+        self._button(
+            screen,
+            pg.Rect(inp_rect.right + 110, inp_y, 104, 34),
+            "Inspect",
+            self._inspect_modpack,
+            bg=self.C_BLUE,
+            hover_bg=self.C_BLUE_HOVER,
+            border_color=None,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+
+        card = pg.Rect(x, inp_y + 46, w, max(140, h - 72))
+        self._draw_rect(screen, self.C_SURFACE, card, radius=9)
+        self._draw_rect(screen, self.C_BORDER, card, radius=9, border=1)
+
+        if not self.modpack_info:
+            self._draw_text(
+                screen,
+                self.f_body,
+                "Browse or paste a modpack path/URL and click Inspect to auto-extract its Minecraft version & loader.",
+                card.x + 20,
+                card.y + 24,
+                self.C_MUTED,
+                max_px=card.w - 40,
+            )
+            return
+
+        info = self.modpack_info
+        rows = [
+            ("Source", str(self.modpack_source or "")),
+            ("Format", str(info.get("format_label", "?"))),
+            ("Pack Name", f"{info.get('name', '?')} {info.get('version_id', '')}".strip()),
+            ("Minecraft", str(info.get("mc_version") or "unknown")),
+            ("Loader", f"{info.get('loader') or 'unknown'} ({info.get('loader_version') or 'latest'})"),
+        ]
+        ry = card.y + 20
+        for k, v in rows:
+            self._draw_text(screen, self.f_mono_b, f"{k:<12}", card.x + 20, ry, self.C_DIM)
+            self._draw_text(screen, self.f_body, v, card.x + 145, ry, self.C_TEXT, max_px=card.w - 165)
+            ry += 28
+
+        by = ry + 14
+        self._button(
+            screen,
+            pg.Rect(card.x + 20, by, 215, 36),
+            "Install into Active Profile",
+            lambda: self._install_loaded_modpack(create_new=False),
+            bg=self.C_BLUE,
+            hover_bg=self.C_BLUE_HOVER,
+            border_color=None,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+        self._button(
+            screen,
+            pg.Rect(card.x + 248, by, 245, 36),
+            "Create New Profile & Install",
+            lambda: self._install_loaded_modpack(create_new=True),
+            bg=self.C_ACCENT,
+            hover_bg=self.C_ACCENT_HOVER,
+            fg=(10, 20, 14),
+            border_color=None,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+
+    def _browse_modpack(self) -> None:
+        chosen = _browse_modpack_file_dialog()
+        if chosen:
+            self.modpack_input = chosen
+            self._inspect_modpack()
+        else:
+            self.status_msg = "Paste or type a .mrpack/.zip path (file dialog cancelled or unavailable)."
+
+    # ---- Tab 4: System, Account & Diagnostics ----
+
+    def _render_account(self, screen, area, active: bool) -> None:
+        pg = self.pg
+        x, y, w, h = area.x + 16, area.y + 12, area.w - 32, area.h - 20
+
+        bx = x
+        self._button(
+            screen,
+            pg.Rect(bx, y, 166, 34),
+            "Sign In (Microsoft)",
+            lambda: self._run_auth(force=False),
+            bg=self.C_ACCENT,
+            hover_bg=self.C_ACCENT_HOVER,
+            fg=(10, 20, 14),
+            border_color=None,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+        bx += 174
+        self._button(
+            screen,
+            pg.Rect(bx, y, 122, 34),
+            "Force Re-Auth",
+            lambda: self._run_auth(force=True),
+            enabled=not self.runner.busy,
+            register=active,
+        )
+        bx += 130
+        self._button(
+            screen,
+            pg.Rect(bx, y, 88, 34),
+            "Logout",
+            self._do_logout,
+            bg=(52, 24, 28),
+            hover_bg=self.C_DANGER,
+            fg=self.C_DANGER_HOVER,
+            border_color=(110, 42, 46),
+            register=active,
+        )
+        bx += 102
+        self._button(
+            screen,
+            pg.Rect(bx, y, 148, 34),
+            "Clear Mods Cache",
+            self._confirm_clear_mods_cache,
+            enabled=not self.runner.busy,
+            register=active,
+        )
+        bx += 156
+        self._button(
+            screen,
+            pg.Rect(bx, y, 96, 34),
+            "Refresh",
+            self._refresh_diagnostics,
+            register=active,
+        )
+
+        card = pg.Rect(x, y + 48, w, max(140, h - 52))
+        self._draw_rect(screen, self.C_SURFACE, card, radius=9)
+        self._draw_rect(screen, self.C_BORDER, card, radius=9, border=1)
+
+        self._draw_text(screen, self.f_mono_sm, "ENVIRONMENT DIAGNOSTICS", card.x + 18, card.y + 14, self.C_DIM)
+        pg.draw.line(screen, self.C_BORDER, (card.x + 16, card.y + 34), (card.right - 16, card.y + 34))
+
+        ry = card.y + 44
+        for k, v in self.diag_rows:
+            if ry + 24 > card.bottom:
+                break
+            self._draw_text(screen, self.f_mono_b, f"{k:<18}", card.x + 18, ry, self.C_CYAN)
+            vcol = self.C_ACCENT if ("Found" in v or "Active" in v) else self.C_TEXT
+            self._draw_text(screen, self.f_mono, v, card.x + 184, ry, vcol, max_px=card.w - 202)
+            ry += 25
+
+    def _run_auth(self, force: bool = False) -> None:
+        def _task():
+            return authenticate(self.meta_dir, client_id=DEFAULT_MS_CLIENT_ID, force_reauth=force)
+
+        def _done(res, err) -> None:
+            self._refresh_diagnostics()
+            if err:
+                self.status_msg = f"Auth failed: {err}"
+            else:
+                self.status_msg = f"Signed in as {res.get('username', '?')}."
+
+        if self.runner.start("Microsoft Sign-In", _task, _done):
+            self.log_open = True
+            self.status_msg = "Check your browser & Dev Console to complete Microsoft sign-in..."
+
+    def _do_logout(self) -> None:
+        auth_file = self.meta_dir / "auth_cache.json"
+        if auth_file.is_file():
+            auth_file.unlink(missing_ok=True)
+            self._refresh_diagnostics()
+            self.status_msg = "Logged out (removed auth_cache.json)."
+        else:
+            self.status_msg = "No cached Microsoft session found."
+
+    def _confirm_clear_mods_cache(self) -> None:
+        def _do() -> None:
+            if self.mods_cache_dir.is_dir():
+                shutil.rmtree(self.mods_cache_dir, ignore_errors=True)
+            self._refresh_diagnostics()
+            self.status_msg = "Cleared ~/.mcmodscache."
+
+        self._open_confirm_modal("Clear Mods Cache", f"Delete all cached files in {self.mods_cache_dir}?", _do)
+
+    # ---- Modal Rendering ----
+
+    def _draw_modal_frame(self, screen, bw: int, bh: int, border_col=None):
+        pg = self.pg
+        box = pg.Rect((self.width - bw) // 2, (self.height - bh) // 2, bw, bh)
+        shadow = pg.Rect(box.x + 6, box.y + 8, box.w, box.h)
+        s_surf = pg.Surface((shadow.w, shadow.h), pg.SRCALPHA)
+        self._draw_rect(s_surf, (0, 0, 0, 110), pg.Rect(0, 0, shadow.w, shadow.h), radius=12)
+        screen.blit(s_surf, (shadow.x, shadow.y))
+        self._draw_rect(screen, self.C_SURFACE, box, radius=10)
+        self._draw_rect(screen, border_col or self.C_BORDER_HI, box, radius=10, border=1)
+        return box
+
+    def _render_modal(self, screen) -> None:
+        pg = self.pg
+        assert self.modal is not None
+
+        dim = pg.Surface((self.width, self.height), pg.SRCALPHA)
+        dim.fill((6, 8, 12, 175))
+        screen.blit(dim, (0, 0))
+
+        kind = self.modal["kind"]
+
+        if kind == "palette":
+            bw = min(620, self.width - 60)
+            items = self._palette_filtered()
+            vis = min(9, max(1, len(items)))
+            bh = 82 + vis * 36
+            box = pg.Rect((self.width - bw) // 2, max(48, (self.height - bh) // 3), bw, bh)
+            self._draw_rect(screen, self.C_SURFACE, box, radius=10)
+            self._draw_rect(screen, self.C_ACCENT, box, radius=10, border=1)
+
+            self._input_box(
+                screen,
+                pg.Rect(box.x + 14, box.y + 14, bw - 28, 36),
+                "modal:palette",
+                self.modal["query"],
+                "Type a command or profile name... (Up/Down, Enter, Esc)",
+                mono=True,
+                prefix=">",
+            )
+            pg.draw.line(screen, self.C_BORDER, (box.x + 10, box.y + 58), (box.right - 10, box.y + 58))
+
+            if not items:
+                self._draw_text(screen, self.f_mono, "No matching commands.", box.x + 20, box.y + 72, self.C_DIM)
+                return
+
+            self.modal["idx"] = max(0, min(self.modal["idx"], len(items) - 1))
+            start = max(0, self.modal["idx"] - vis // 2)
+            for j, (title, badge, cb) in enumerate(items[start : start + vis]):
+                real_i = start + j
+                row_r = pg.Rect(box.x + 12, box.y + 66 + j * 36, bw - 24, 32)
+                is_sel = real_i == self.modal["idx"]
+                hovered = row_r.collidepoint(self._mouse_pos)
+                if is_sel or hovered:
+                    self._draw_rect(screen, self.C_CARD_ACTIVE if is_sel else self.C_CARD, row_r, radius=6)
+                self._draw_text(
+                    screen,
+                    self.f_bold if is_sel else self.f_body,
+                    title,
+                    row_r.x + 12,
+                    row_r.y + 8,
+                    self.C_ACCENT if is_sel else self.C_TEXT,
+                    max_px=row_r.w - 170,
+                )
+                b_img = self.f_mono_sm.render(badge, True, self.C_DIM)
+                screen.blit(b_img, (row_r.right - b_img.get_width() - 10, row_r.y + 9))
+                self._hitboxes.append((row_r, lambda fn=cb: (self._close_modal(), fn())))
+            return
+
+        if kind == "help":
+            box = self._draw_modal_frame(screen, 580, 410, self.C_CYAN)
+            self._draw_text(screen, self.f_title, "Keyboard & TUI Shortcuts", box.x + 20, box.y + 16, self.C_TEXT)
+            rows = [
+                ("Ctrl + K  or  :", "Open Command Palette (fuzzy search actions & profiles)"),
+                ("1 - 5", "Switch Workspace Tabs (Profiles, Discover, Library, Modpacks, System)"),
+                ("`  (backtick)", "Toggle Dev Console Drawer (supports live server stdin)"),
+                ("/", "Jump to Discover & focus Search input"),
+                ("j / k  or  Up / Down", "Move selection in Profiles, Discover, or Library"),
+                ("Enter  /  Double-Click", "Launch Profile / Open Info / Install selected"),
+                ("i", "Open Modrinth-style Project Info for selected Discover result"),
+                ("n  /  e", "New Profile / Edit Active Profile"),
+                ("Ctrl + V / C / A", "Paste / Copy / Clear while typing in any input field"),
+                ("Esc", "Close modal or exit INSERT mode -> NORMAL mode"),
+            ]
+            ry = box.y + 56
+            for k, desc in rows:
+                self._draw_pill(screen, box.x + 20, ry, k, self.C_INPUT_BG, self.C_CYAN, border=self.C_BORDER)
+                self._draw_text(screen, self.f_body, desc, box.x + 195, ry + 1, self.C_TEXT, max_px=box.w - 215)
+                ry += 30
+            self._button(screen, pg.Rect(box.right - 108, box.bottom - 48, 88, 32), "Close", self._close_modal)
+            return
+
+        if kind == "eula_prompt":
+            box = self._draw_modal_frame(screen, 560, 235, self.C_ACCENT)
+            self._draw_text(screen, self.f_title, "Accept Minecraft Server EULA", box.x + 20, box.y + 16, self.C_TEXT)
+            self._draw_text(
+                screen,
+                self.f_body,
+                f"To launch server '{self.modal['profile_name']}', you must agree to Mojang's EULA:",
+                box.x + 20,
+                box.y + 56,
+                self.C_MUTED,
+                max_px=box.w - 40,
+            )
+            self._draw_text(screen, self.f_bold, "https://aka.ms/MinecraftEULA", box.x + 20, box.y + 82, self.C_CYAN)
+            self._draw_text(screen, self.f_small, "Clicking 'Accept & Launch' writes eula=true to:", box.x + 20, box.y + 114, self.C_MUTED)
+            self._draw_text(screen, self.f_mono, self.modal["eula_path"], box.x + 20, box.y + 134, self.C_TEXT, max_px=box.w - 40)
+            self._button(
+                screen,
+                pg.Rect(box.x + 20, box.bottom - 50, 175, 34),
+                "Open EULA in Browser",
+                lambda: webbrowser.open("https://aka.ms/MinecraftEULA"),
+                font=self.f_small_b,
+            )
+            self._button(
+                screen,
+                pg.Rect(box.right - 252, box.bottom - 50, 92, 34),
+                "Decline",
+                self._decline_eula_modal,
+                font=self.f_small_b,
+            )
+            self._button(
+                screen,
+                pg.Rect(box.right - 152, box.bottom - 50, 132, 34),
+                "Accept & Launch",
+                self._accept_eula_modal,
+                bg=self.C_ACCENT,
+                hover_bg=self.C_ACCENT_HOVER,
+                fg=(10, 20, 14),
+                border_color=None,
+                font=self.f_small_b,
+            )
+            return
+
+        if kind == "confirm":
+            box = self._draw_modal_frame(screen, 480, 175)
+            self._draw_text(screen, self.f_title, self.modal["title"], box.x + 20, box.y + 16, self.C_TEXT)
+            self._draw_text(screen, self.f_body, self.modal["message"], box.x + 20, box.y + 62, self.C_MUTED, max_px=box.w - 40)
+            cb = self.modal["on_confirm"]
+            self._button(screen, pg.Rect(box.right - 208, box.bottom - 48, 92, 34), "Cancel", self._close_modal)
+            self._button(
+                screen,
+                pg.Rect(box.right - 108, box.bottom - 48, 92, 34),
+                "Confirm",
+                lambda: self._finish_confirm(cb),
+                bg=self.C_DANGER,
+                hover_bg=self.C_DANGER_HOVER,
+                border_color=None,
+            )
+            return
+
+        if kind == "text_input":
+            box = self._draw_modal_frame(screen, 560, 178)
+            self._draw_text(screen, self.f_heading, self.modal["title"], box.x + 20, box.y + 18, self.C_TEXT, max_px=box.w - 40)
+            self._input_box(screen, pg.Rect(box.x + 20, box.y + 56, box.w - 40, 36), "modal:value", self.modal["value"], mono=True)
+            self._button(screen, pg.Rect(box.right - 208, box.bottom - 48, 92, 34), "Cancel", self._close_modal)
+            self._button(
+                screen,
+                pg.Rect(box.right - 108, box.bottom - 48, 92, 34),
+                "OK",
+                self._submit_text_modal,
+                bg=self.C_ACCENT,
+                hover_bg=self.C_ACCENT_HOVER,
+                fg=(10, 20, 14),
+                border_color=None,
+            )
+            return
+
+        if kind == "profile_form":
+            box = self._draw_modal_frame(screen, 600, 425)
+            title = "Edit Profile" if self.modal["edit"] else "Create New Profile"
+            self._draw_text(screen, self.f_title, title, box.x + 20, box.y + 16, self.C_TEXT)
+
+            f = self.modal["fields"]
+            y = box.y + 58
+
+            self._draw_text(screen, self.f_mono_sm, "Profile Name", box.x + 20, y + 9, self.C_MUTED)
+            self._input_box(screen, pg.Rect(box.x + 150, y, box.w - 170, 32), "modal:name", f["name"], "e.g. survival")
+            y += 44
+
+            self._draw_text(screen, self.f_mono_sm, "Side / Loader", box.x + 20, y + 9, self.C_MUTED)
+            side_lbl = "Server" if self.modal["server"] else "Client"
+            self._button(
+                screen,
+                pg.Rect(box.x + 150, y, 114, 32),
+                f"Side: {side_lbl}",
+                self._toggle_modal_side,
+                bg=self.C_BLUE if self.modal["server"] else self.C_CARD_ACTIVE,
+                font=self.f_mono_sm,
+            )
+            self._button(
+                screen,
+                pg.Rect(box.x + 272, y, box.w - 292, 32),
+                f"Loader: {self.modal['loader']} (click to cycle)",
+                self._cycle_modal_loader,
+                font=self.f_mono_sm,
+            )
+            y += 44
+
+            self._draw_text(screen, self.f_mono_sm, "MC Version", box.x + 20, y + 9, self.C_MUTED)
+            self._input_box(screen, pg.Rect(box.x + 150, y, 165, 32), "modal:mc_version", f["mc_version"], DEFAULT_MC_VERSION, mono=True)
+            self._draw_text(screen, self.f_mono_sm, "Max RAM", box.x + 332, y + 9, self.C_MUTED)
+            self._input_box(screen, pg.Rect(box.x + 404, y, box.w - 424, 32), "modal:max_mem", f["max_mem"], MAX_MEMORY, mono=True)
+            y += 44
+
+            self._draw_text(screen, self.f_mono_sm, "Directory", box.x + 20, y + 9, self.C_MUTED)
+            self._input_box(screen, pg.Rect(box.x + 150, y, box.w - 170, 32), "modal:dir", f["dir"], mono=True)
+            y += 44
+
+            self._draw_text(screen, self.f_mono_sm, "Custom Path", box.x + 20, y + 9, self.C_MUTED)
+            self._input_box(
+                screen,
+                pg.Rect(box.x + 150, y, box.w - 170, 32),
+                "modal:custom_path",
+                f["custom_path"],
+                "(only when loader=custom)",
+                mono=True,
+            )
+
+            self._draw_text(screen, self.f_mono_sm, "Tab: next field  |  Enter: save  |  Esc: cancel", box.x + 20, box.bottom - 38, self.C_DIM)
+            self._button(screen, pg.Rect(box.right - 210, box.bottom - 50, 92, 34), "Cancel", self._close_modal)
+            self._button(
+                screen,
+                pg.Rect(box.right - 110, box.bottom - 50, 92, 34),
+                "Save",
+                self._save_profile_modal,
+                bg=self.C_ACCENT,
+                hover_bg=self.C_ACCENT_HOVER,
+                fg=(10, 20, 14),
+                border_color=None,
+            )
+            return
+
+        if kind == "project_info":
+            info = self.modal["info"]
+            versions = info.get("recent_versions") or []
+            bw = min(860, self.width - 60)
+            bh = min(610, self.height - 60)
+            box = self._draw_modal_frame(screen, bw, bh)
+
+            maker = info.get("author") or (info.get("creators") or ["?"])[0]
+            info_icon = (
+                self.icon_mgr.get_pygame_surface(pg, info.get("icon_url") or "", 48, radius=8)
+                if self.show_real_icons
+                else None
+            )
+            title_x = box.x + 20
+            if info_icon is not None:
+                screen.blit(info_icon, (box.x + 20, box.y + 12))
+                self._draw_rect(screen, self.C_BORDER_HI, pg.Rect(box.x + 20, box.y + 12, 48, 48), radius=8, border=1)
+                title_x = box.x + 78
+
+            self._draw_text(
+                screen,
+                self.f_title,
+                f"{info.get('title', '?')}  by {maker}",
+                title_x,
+                box.y + 14,
+                self.C_TEXT,
+                max_px=box.right - title_x - 20,
+            )
+            self._draw_text(
+                screen,
+                self.f_mono_sm,
+                f"[{info.get('source', '?')}]  {format_compact_count(info.get('downloads'))} DL  |  "
+                f"{format_compact_count(info.get('follows'))} follows  |  Updated {info.get('updated', '-')}",
+                title_x,
+                box.y + 42,
+                self.C_ACCENT,
+                max_px=box.right - title_x - 20,
+            )
+
+            sub = self.modal["sub_tab"]
+            sub_labels = ("Description", f"Versions ({len(versions)})", "Details & Links")
+            tx = box.x + 20
+            for idx, sl in enumerate(sub_labels):
+                self._button(
+                    screen,
+                    pg.Rect(tx, box.y + 68, 144, 28),
+                    sl,
+                    lambda i=idx: self._set_info_subtab(i),
+                    bg=self.C_CARD_ACTIVE if idx == sub else self.C_CARD,
+                    fg=self.C_ACCENT if idx == sub else self.C_TEXT,
+                    border_color=self.C_ACCENT if idx == sub else self.C_BORDER,
+                    font=self.f_small_b,
+                )
+                tx += 152
+
+            view_rect = pg.Rect(box.x + 20, box.y + 106, bw - 40, bh - 168)
+            self._draw_rect(screen, self.C_INPUT_BG, view_rect, radius=7)
+            self._draw_rect(screen, self.C_BORDER, view_rect, radius=7, border=1)
+
+            old_clip = screen.get_clip()
+            screen.set_clip(pg.Rect(view_rect.x + 2, view_rect.y + 2, view_rect.w - 4, view_rect.h - 4))
+            if sub == 0:
+                lines = _markdown_to_lines(
+                    info.get("body") or info.get("description") or "",
+                    max(42, (view_rect.w - 30) // 7),
+                )
+                line_h = 19
+                vis = max(1, (view_rect.h - 16) // line_h)
+                max_sc = max(0, len(lines) - vis)
+                self.modal["scroll"] = max(0, min(self.modal["scroll"], max_sc))
+                self._scroll_zones.append(
+                    (view_rect, lambda d, ms=max_sc: self.modal.__setitem__("scroll", max(0, min(ms, self.modal["scroll"] - d))))
+                )
+                ly = view_rect.y + 10
+                for ln in lines[self.modal["scroll"] : self.modal["scroll"] + vis]:
+                    lcol = self.C_CYAN if ln.startswith("=== ") else self.C_TEXT
+                    self._draw_text(screen, self.f_body, ln, view_rect.x + 12, ly, lcol, max_px=view_rect.w - 28)
+                    ly += line_h
+                screen.set_clip(old_clip)
+                self._draw_scrollbar(screen, view_rect, len(lines), vis, self.modal["scroll"])
+
+            elif sub == 1:
+                if not versions:
+                    self._draw_text(screen, self.f_body, "No version list returned by this source.", view_rect.x + 14, view_rect.y + 16, self.C_MUTED)
+                    screen.set_clip(old_clip)
+                else:
+                    row_h = 48
+                    vis = max(1, (view_rect.h - 14) // row_h)
+                    max_sc = max(0, len(versions) - vis)
+                    self.modal["scroll"] = max(0, min(self.modal["scroll"], max_sc))
+                    self._scroll_zones.append(
+                        (view_rect, lambda d, ms=max_sc: self.modal.__setitem__("scroll", max(0, min(ms, self.modal["scroll"] - d))))
+                    )
+                    for i in range(self.modal["scroll"], min(len(versions), self.modal["scroll"] + vis)):
+                        v = versions[i]
+                        ry = view_rect.y + 7 + (i - self.modal["scroll"]) * row_h
+                        vr = pg.Rect(view_rect.x + 8, ry, view_rect.w - 20, row_h - 6)
+                        is_v = i == self.modal["ver_idx"]
+                        self._draw_rect(screen, self.C_CARD_ACTIVE if is_v else self.C_CARD, vr, radius=6)
+                        self._draw_rect(screen, self.C_ACCENT if is_v else self.C_BORDER, vr, radius=6, border=1)
+                        v_ld = ", ".join(v.get("loaders") or []) or "-"
+                        v_mc = ", ".join((v.get("mc") or [])[-4:]) or "-"
+                        self._draw_text(
+                            screen,
+                            self.f_mono_b,
+                            f"{v.get('version', '?')}  [{v.get('version_type', 'release')}]",
+                            vr.x + 10,
+                            vr.y + 5,
+                            self.C_ACCENT if is_v else self.C_TEXT,
+                            max_px=vr.w - 20,
+                        )
+                        self._draw_text(
+                            screen,
+                            self.f_mono_sm,
+                            f"loaders: {v_ld}  |  mc: {v_mc}  |  {v.get('date', '-')}",
+                            vr.x + 10,
+                            vr.y + 24,
+                            self.C_MUTED,
+                            max_px=vr.w - 20,
+                        )
+                        self._hitboxes.append((vr, lambda idx=i: self.modal.__setitem__("ver_idx", idx)))
+                    screen.set_clip(old_clip)
+                    self._draw_scrollbar(screen, view_rect, len(versions), vis, self.modal["scroll"])
+            else:
+                det_rows = [
+                    ("Install Spec", info.get("install_spec", "-")),
+                    ("Type", info.get("project_type", "-")),
+                    ("Creators", ", ".join(info.get("creators") or [maker])),
+                    ("Loaders", ", ".join(info.get("loaders") or ["-"])),
+                    ("MC Versions", ", ".join((info.get("game_versions") or ["-"])[-14:])),
+                    ("Categories", ", ".join(str(c) for c in (info.get("categories") or ["-"]))),
+                    ("Environment", f"client={info.get('client_side', '?')} / server={info.get('server_side', '?')}"),
+                    ("License", info.get("license") or "-"),
+                    ("Page URL", info.get("url") or "-"),
+                ]
+                for lk, lu in (info.get("links") or {}).items():
+                    det_rows.append((f"Link ({lk})", lu))
+                ly = view_rect.y + 14
+                for k, v in det_rows:
+                    if ly + 22 > view_rect.bottom:
+                        break
+                    self._draw_text(screen, self.f_mono_b, f"{k:<15}", view_rect.x + 14, ly, self.C_CYAN)
+                    self._draw_text(screen, self.f_body, str(v), view_rect.x + 150, ly, self.C_TEXT, max_px=view_rect.w - 166)
+                    ly += 24
+                screen.set_clip(old_clip)
+
+            if info.get("url"):
+                self._button(
+                    screen,
+                    pg.Rect(box.x + 20, box.bottom - 48, 148, 34),
+                    "Open in Browser",
+                    lambda u=info["url"]: webbrowser.open(u),
+                    font=self.f_small_b,
+                )
+            inst_lbl = "Install Selected Ver" if (sub == 1 and versions) else "Install Latest"
+            self._button(
+                screen,
+                pg.Rect(box.right - 266, box.bottom - 48, 154, 34),
+                inst_lbl,
+                self._install_from_info_modal,
+                bg=self.C_ACCENT,
+                hover_bg=self.C_ACCENT_HOVER,
+                fg=(10, 20, 14),
+                border_color=None,
+                font=self.f_small_b,
+                enabled=not self.runner.busy,
+            )
+            self._button(
+                screen,
+                pg.Rect(box.right - 102, box.bottom - 48, 82, 34),
+                "Close",
+                self._close_modal,
+                font=self.f_small_b,
+            )
+
+    def _finish_confirm(self, cb) -> None:
+        self.modal = None
+        cb()
+
+    def _close_modal(self) -> None:
+        self.modal = None
+        self.focused_input = None
+
+    def _decline_eula_modal(self) -> None:
+        self.modal = None
+        self.focused_input = None
+        self.status_msg = "Minecraft EULA declined. Server launch cancelled."
+
+    def _accept_eula_modal(self) -> None:
+        self.modal = None
+        self.focused_input = None
+        self._launch_active_profile(eula_accepted_override=True)
+
+    def _toggle_modal_side(self) -> None:
+        if not self.modal:
+            return
+        self.modal["server"] = not bool(self.modal["server"])
+        loaders = SERVER_LOADERS if self.modal["server"] else CLIENT_LOADERS
+        if self.modal["loader"] not in loaders:
+            self.modal["loader"] = DEFAULT_SERVER_LOADER if self.modal["server"] else DEFAULT_CLIENT_LOADER
+
+    def _cycle_modal_loader(self) -> None:
+        if not self.modal:
+            return
+        loaders = SERVER_LOADERS if self.modal["server"] else CLIENT_LOADERS
+        cur = self.modal["loader"]
+        self.modal["loader"] = loaders[(loaders.index(cur) + 1) % len(loaders)] if cur in loaders else loaders[0]
+
+    def _set_info_subtab(self, idx: int) -> None:
+        if self.modal:
+            self.modal["sub_tab"] = idx
+            self.modal["scroll"] = 0
+
+    def _install_from_info_modal(self) -> None:
+        if not self.modal or self.modal.get("kind") != "project_info":
+            return
+        info = self.modal["info"]
+        ctype = self.modal["ctype"]
+        versions = info.get("recent_versions") or []
+        if self.modal["sub_tab"] == 1 and versions:
+            spec = versions[self.modal["ver_idx"]].get("install_spec") or info.get("install_spec")
+        else:
+            spec = info.get("install_spec")
+        self._close_modal()
+        if spec:
+            self._install_spec(spec, ctype)
+
+    # ---- Keyboard & TUI Navigation Routing ----
+
+    def _get_focused_value(self) -> str:
+        if self.focused_input == "search_query":
+            return self.search_query
+        if self.focused_input == "modpack_input":
+            return self.modpack_input
+        if self.focused_input == "console_input":
+            return self.console_input
+        if self.modal and self.focused_input and self.focused_input.startswith("modal:"):
+            subk = self.focused_input.split(":", 1)[1]
+            if self.modal["kind"] == "palette" and subk == "palette":
+                return self.modal["query"]
+            if self.modal["kind"] == "text_input" and subk == "value":
+                return self.modal["value"]
+            if self.modal["kind"] == "profile_form" and subk in self.modal["fields"]:
+                return self.modal["fields"][subk]
+        return ""
+
+    def _set_focused_value(self, new_val: str) -> None:
+        if self.focused_input == "search_query":
+            self.search_query = new_val
+        elif self.focused_input == "modpack_input":
+            self.modpack_input = new_val
+        elif self.focused_input == "console_input":
+            self.console_input = new_val
+        elif self.modal and self.focused_input and self.focused_input.startswith("modal:"):
+            subk = self.focused_input.split(":", 1)[1]
+            if self.modal["kind"] == "palette" and subk == "palette":
+                self.modal["query"] = new_val
+                self.modal["idx"] = 0
+            elif self.modal["kind"] == "text_input" and subk == "value":
+                self.modal["value"] = new_val
+            elif self.modal["kind"] == "profile_form" and subk in self.modal["fields"]:
+                self.modal["fields"][subk] = new_val
+
+    def _handle_keydown(self, event) -> None:
+        pg = self.pg
+        mods = pg.key.get_mods()
+        ctrl = bool(mods & (pg.KMOD_CTRL | pg.KMOD_META))
+
+        # Global Ctrl+K Command Palette toggle
+        if ctrl and event.key == pg.K_k:
+            if self.modal and self.modal.get("kind") == "palette":
+                self._close_modal()
+            else:
+                self._open_command_palette()
+            return
+
+        if event.key == pg.K_ESCAPE:
+            if self.modal is not None:
+                self._close_modal()
+            else:
+                self.focused_input = None
+            return
+
+        # Command Palette navigation while typing
+        if self.modal and self.modal.get("kind") == "palette":
+            if event.key == pg.K_DOWN:
+                items = self._palette_filtered()
+                if items:
+                    self.modal["idx"] = (self.modal["idx"] + 1) % len(items)
+                return
+            if event.key == pg.K_UP:
+                items = self._palette_filtered()
+                if items:
+                    self.modal["idx"] = (self.modal["idx"] - 1) % len(items)
+                return
+            if event.key in (pg.K_RETURN, pg.K_KP_ENTER):
+                self._execute_palette_selection()
+                return
+
+        if event.key in (pg.K_RETURN, pg.K_KP_ENTER):
+            if self.modal:
+                if self.modal["kind"] == "text_input":
+                    self._submit_text_modal()
+                elif self.modal["kind"] == "profile_form":
+                    self._save_profile_modal()
+                elif self.modal["kind"] == "eula_prompt":
+                    self._accept_eula_modal()
+                elif self.modal["kind"] == "help":
+                    self._close_modal()
+                return
+            if self.focused_input == "search_query":
+                self.search_page = 1
+                self._run_search()
+                return
+            if self.focused_input == "modpack_input":
+                self._inspect_modpack()
+                return
+            if self.focused_input == "console_input":
+                self._send_console_input()
+                return
+
+        # INSERT MODE: Text editing in focused inputs
+        if self.focused_input:
+            # Console command history with Up/Down
+            if self.focused_input == "console_input" and self.console_history:
+                if event.key == pg.K_UP:
+                    if self.console_hist_idx < 0:
+                        self.console_hist_idx = len(self.console_history) - 1
+                    else:
+                        self.console_hist_idx = max(0, self.console_hist_idx - 1)
+                    self.console_input = self.console_history[self.console_hist_idx]
+                    return
+                if event.key == pg.K_DOWN:
+                    if self.console_hist_idx >= 0:
+                        self.console_hist_idx += 1
+                        if self.console_hist_idx >= len(self.console_history):
+                            self.console_hist_idx = -1
+                            self.console_input = ""
+                        else:
+                            self.console_input = self.console_history[self.console_hist_idx]
+                    return
+
+            if event.key == pg.K_TAB and self.modal and self.modal["kind"] == "profile_form":
+                order = ("modal:name", "modal:mc_version", "modal:max_mem", "modal:dir", "modal:custom_path")
+                if self.focused_input in order:
+                    self.focused_input = order[(order.index(self.focused_input) + 1) % len(order)]
+                return
+
+            if ctrl and event.key == pg.K_v:
+                clip = _get_clipboard_text(pg).replace("\r", "").replace("\n", "")
+                if clip:
+                    self._set_focused_value(self._get_focused_value() + clip)
+                return
+            if ctrl and event.key == pg.K_c:
+                _set_clipboard_text(self._get_focused_value(), pg)
+                return
+            if ctrl and event.key == pg.K_a:
+                self._set_focused_value("")
+                return
+            if event.key == pg.K_BACKSPACE:
+                cur = self._get_focused_value()
+                if ctrl:
+                    # Delete last word like a terminal
+                    self._set_focused_value(re.sub(r"\S+\s*$", "", cur))
+                elif cur:
+                    self._set_focused_value(cur[:-1])
+                return
+            if event.unicode and event.unicode.isprintable():
+                self._set_focused_value(self._get_focused_value() + event.unicode)
+            return
+
+        # NORMAL MODE (no text input focused): Dev / TUI Keyboard Navigation!
+        if self.modal is not None:
+            if self.modal.get("kind") == "project_info":
+                if event.unicode in ("1", "2", "3"):
+                    self._set_info_subtab(int(event.unicode) - 1)
+                elif event.key in (pg.K_DOWN, pg.K_j):
+                    if self.modal["sub_tab"] == 1:
+                        vs = self.modal["info"].get("recent_versions") or []
+                        if vs:
+                            self.modal["ver_idx"] = (self.modal["ver_idx"] + 1) % len(vs)
+                    else:
+                        self.modal["scroll"] += 2
+                elif event.key in (pg.K_UP, pg.K_k):
+                    if self.modal["sub_tab"] == 1:
+                        vs = self.modal["info"].get("recent_versions") or []
+                        if vs:
+                            self.modal["ver_idx"] = (self.modal["ver_idx"] - 1) % len(vs)
+                    else:
+                        self.modal["scroll"] = max(0, self.modal["scroll"] - 2)
+            return
+
+        ch = event.unicode or ""
+        if ch in ("1", "2", "3", "4", "5"):
+            self._switch_tab(int(ch) - 1)
+            return
+        if ch == ":":
+            self._open_command_palette()
+            return
+        if ch == "?":
+            self._open_help_modal()
+            return
+        if ch == "`" or event.key == pg.K_BACKQUOTE:
+            self._toggle_console_drawer()
+            return
+        if ch == "/":
+            self._focus_search_tab()
+            return
+        if ch == "n":
+            self._open_profile_modal(edit=False)
+            return
+        if ch == "e" and self.tab == 0:
+            self._open_profile_modal(edit=True)
+            return
+
+        # Tab-specific Vim/Arrow navigation
+        if self.tab == 0 and self.profile_names:
+            if event.key in (pg.K_DOWN, pg.K_RIGHT, pg.K_j):
+                self._select_profile((self.profile_idx + 1) % len(self.profile_names))
+            elif event.key in (pg.K_UP, pg.K_LEFT, pg.K_k):
+                self._select_profile((self.profile_idx - 1) % len(self.profile_names))
+            elif event.key in (pg.K_RETURN, pg.K_KP_ENTER) and not self.runner.busy:
+                self._launch_active_profile()
+        elif self.tab == 1 and self.search_results:
+            if event.key in (pg.K_DOWN, pg.K_j):
+                self.search_idx = (self.search_idx + 1) % len(self.search_results)
+            elif event.key in (pg.K_UP, pg.K_k):
+                self.search_idx = (self.search_idx - 1) % len(self.search_results)
+            elif ch == "i" and not self.runner.busy:
+                self._open_project_info(self.search_results[self.search_idx])
+            elif event.key in (pg.K_RETURN, pg.K_KP_ENTER) and not self.runner.busy:
+                it = self.search_results[self.search_idx]
+                self._install_spec(it["install_spec"], it.get("content_type") or self.search_type)
+        elif self.tab == 2 and self.installed_items:
+            if event.key in (pg.K_DOWN, pg.K_j):
+                self.installed_idx = (self.installed_idx + 1) % len(self.installed_items)
+            elif event.key in (pg.K_UP, pg.K_k):
+                self.installed_idx = (self.installed_idx - 1) % len(self.installed_items)
+
+    # ---- Main pygame loop ----
+
+    def run(self) -> int:
+        pg = self.pg
+        pg.init()
+        pg.font.init()
+        try:
+            screen = pg.display.set_mode((self.width, self.height), pg.RESIZABLE)
+            pg.display.set_caption(f"Minecraft Launcher v{LAUNCHER_VERSION}")
+            try:
+                pg.scrap.init()
+            except Exception:
+                pass
+            pg.key.set_repeat(320, 32)
+            self._init_fonts()
+            clock = pg.time.Clock()
+
+            while self.running:
+                while True:
+                    try:
+                        ln = self.runner.log_queue.get_nowait()
+                        self.log_lines.append(ln)
+                        if len(self.log_lines) > 600:
+                            self.log_lines = self.log_lines[-600:]
+                    except queue.Empty:
+                        break
+                while True:
+                    try:
+                        cb, res, err = self.runner.event_queue.get_nowait()
+                        cb(res, err)
+                    except queue.Empty:
+                        break
+
+                self._mouse_pos = pg.mouse.get_pos()
+
+                for event in pg.event.get():
+                    if event.type == pg.QUIT:
+                        self.running = False
+                    elif event.type == pg.VIDEORESIZE:
+                        self.width = max(920, event.w)
+                        self.height = max(600, event.h)
+                        screen = pg.display.set_mode((self.width, self.height), pg.RESIZABLE)
+                    elif event.type == pg.KEYDOWN:
+                        self._handle_keydown(event)
+                    elif hasattr(pg, "MOUSEWHEEL") and event.type == pg.MOUSEWHEEL:
+                        for z_rect, z_cb in reversed(self._scroll_zones):
+                            if z_rect.collidepoint(self._mouse_pos):
+                                z_cb(event.y)
+                                break
+                    elif event.type == pg.MOUSEBUTTONDOWN:
+                        if event.button == 1:
+                            clicked_any = False
+                            for rect, cb in reversed(self._hitboxes):
+                                if rect.collidepoint(event.pos):
+                                    cb()
+                                    clicked_any = True
+                                    break
+                            if not clicked_any:
+                                self.focused_input = None
+                        elif event.button in (4, 5):
+                            delta = 1 if event.button == 4 else -1
+                            for z_rect, z_cb in reversed(self._scroll_zones):
+                                if z_rect.collidepoint(event.pos):
+                                    z_cb(delta)
+                                    break
+
+                self._render(screen)
+                pg.display.flip()
+                clock.tick(30)
+            return 0
+        finally:
+            self.icon_mgr.shutdown()
+            try:
+                pg.quit()
+            except Exception:
+                pass
+
+
+# ---- Zero-Dependency Stdlib Fallback GUI: tkinter ----
+
+class LauncherTkGUI:
+    """
+    Zero-dependency fallback desktop GUI using Python's built-in `tkinter` + `ttk`.
+    Automatically used when `pygame` is not installed (or when `--no-pygame` is passed).
+    """
+
+    def __init__(
+        self,
+        meta_dir: Path,
+        mods_cache_dir: Path,
+        cf_api_key: str | None = None,
+        width: int = 1080,
+        height: int = 720,
+    ) -> None:
+        import tkinter as tk
+        from tkinter import ttk, messagebox, simpledialog, filedialog
+
+        self.tk = tk
+        self.ttk = ttk
+        self.messagebox = messagebox
+        self.simpledialog = simpledialog
+        self.filedialog = filedialog
+
+        self.meta_dir = meta_dir
+        self.mods_cache_dir = mods_cache_dir
+        self.cf_api_key = cf_api_key
+        self.runner = _GUIBackgroundRunner()
+
+        self.profiles: dict[str, dict] = load_saved_profiles(meta_dir)
+        self.active_profile_name: str | None = sorted(self.profiles.keys())[0] if self.profiles else None
+        self.search_results: list[dict] = []
+        self.search_page = 1
+        self.modpack_source: str | None = None
+        self.modpack_info: dict | None = None
+        self.console_history: list[str] = []
+        self.console_hist_idx = -1
+        self._console_expanded = False
+        self._saved_sash_pos: int | None = None
+        self.icon_mgr = _IconCacheManager(meta_dir)
+        self._last_icon_rev = -1
+        self._tk_icon_refs: list = []
+
+        try:
+            self.root = tk.Tk()
+        except Exception as exc:
+            raise RuntimeError(
+                f"Cannot open graphical display ({exc}). Use `fabric.py tui` or `fabric.py wizard`."
+            ) from exc
+
+        self.root.title(f"Minecraft Launcher v{LAUNCHER_VERSION} [tkinter fallback]")
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(820, 560)
+        self.show_real_icons_var = tk.BooleanVar(value=True)
+        try:
+            style = ttk.Style(self.root)
+            style.configure("Treeview", rowheight=30)
+        except Exception:
+            pass
+
+        self._build_ui()
+        self._refresh_profiles_tree()
+        self._refresh_installed_tree()
+        self._refresh_diag_box()
+        self.root.after(100, self._poll_worker)
+
+    def _active_profile(self) -> dict | None:
+        if self.active_profile_name and self.active_profile_name in self.profiles:
+            return self.profiles[self.active_profile_name]
+        return None
+
+    def _active_instance_dir(self) -> Path:
+        prof = self._active_profile()
+        return resolve_path(prof["dir"]) if (prof and prof.get("dir")) else self.meta_dir
+
+    def _set_status(self, text: str) -> None:
+        self.status_var.set(text)
+
+    def _append_log(self, line: str) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", line + "\n")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _poll_worker(self) -> None:
+        while True:
+            try:
+                ln = self.runner.log_queue.get_nowait()
+                self._append_log(ln)
+            except queue.Empty:
+                break
+        while True:
+            try:
+                cb, res, err = self.runner.event_queue.get_nowait()
+                cb(res, err)
+            except queue.Empty:
+                break
+        if hasattr(self, "launch_btn") and hasattr(self, "stop_btn"):
+            self.launch_btn.configure(
+                state="disabled" if (self.runner.busy or self._active_profile() is None) else "normal"
+            )
+            can_stop = self.runner.has_active_process or self.runner.busy
+            stop_txt = (
+                "Force Kill"
+                if (self.runner.stop_requested and self.runner.has_active_process)
+                else "Stop"
+            )
+            self.stop_btn.configure(
+                state="normal" if can_stop else "disabled",
+                text=stop_txt,
+            )
+        if hasattr(self, "console_entry") and hasattr(self, "console_send_btn"):
+            srv_live = self.runner.active_is_server
+            desired_state = "normal" if srv_live else "disabled"
+            if str(self.console_entry.cget("state")) != desired_state:
+                self.console_entry.configure(state=desired_state)
+                self.console_send_btn.configure(state=desired_state)
+            if hasattr(self, "log_frame"):
+                pid = self.runner.active_pid
+                title = (
+                    f"Activity Log & Server Console (PID {pid} — stdin live)"
+                    if (srv_live and pid)
+                    else (f"Activity Log (Client PID {pid})" if pid else "Activity Log & Server Console")
+                )
+                if self.log_frame.cget("text") != title:
+                    self.log_frame.configure(text=title)
+        if self.show_real_icons_var.get() and self.icon_mgr.revision != self._last_icon_rev:
+            self._last_icon_rev = self.icon_mgr.revision
+            self._apply_tk_search_icons()
+        self.root.after(100, self._poll_worker)
+
+    def _on_toggle_real_icons_tk(self) -> None:
+        """Toggles real project/profile icons on or off in the tkinter GUI."""
+        enabled = bool(self.show_real_icons_var.get())
+        self.srch_tree.configure(show="tree headings" if enabled else "headings")
+        self.prof_tree.configure(show="tree headings" if enabled else "headings")
+        if enabled:
+            self._apply_tk_profile_icons()
+            self._apply_tk_search_icons()
+        else:
+            for iid in self.srch_tree.get_children():
+                self.srch_tree.item(iid, image="")
+            for iid in self.prof_tree.get_children():
+                self.prof_tree.item(iid, image="")
+        self._set_status(f"Real icons: {'ON' if enabled else 'OFF'}")
+
+    def _apply_tk_profile_icons(self) -> None:
+        if not self.show_real_icons_var.get():
+            return
+        for name in self.prof_tree.get_children():
+            prof = self.profiles.get(name)
+            local_icon = self.icon_mgr.find_local_profile_icon(prof)
+            if local_icon:
+                img = self.icon_mgr.get_tk_image(self.tk, local_icon, size=24)
+                if img is not None:
+                    self._tk_icon_refs.append(img)
+                    self.prof_tree.item(name, image=img)
+
+    def _apply_tk_search_icons(self) -> None:
+        if not self.show_real_icons_var.get() or not self.search_results:
+            return
+        for idx, it in enumerate(self.search_results):
+            iid = str(idx)
+            if not self.srch_tree.exists(iid):
+                continue
+            url = it.get("icon_url") or ""
+            if not url:
+                continue
+            img = self.icon_mgr.get_tk_image(self.tk, url, size=24)
+            if img is not None:
+                self._tk_icon_refs.append(img)
+                self.srch_tree.item(iid, image=img)
+
+    def _send_console_input(self, _ev=None) -> None:
+        """Sends the command in the tkinter console input box to the running server's stdin."""
+        cmd = self.console_var.get().strip()
+        if not cmd:
+            return
+        if self.runner.send_stdin(cmd):
+            self.console_history.append(cmd)
+            self.console_hist_idx = -1
+            self.console_var.set("")
+            self._set_status(f"Sent server command: {cmd}")
+        else:
+            self._set_status("No running server console to receive input.")
+
+    def _console_history_up(self, _ev=None) -> str:
+        """Cycles backward through previously sent server commands."""
+        if not self.console_history:
+            return "break"
+        if self.console_hist_idx < 0:
+            self.console_hist_idx = len(self.console_history) - 1
+        else:
+            self.console_hist_idx = max(0, self.console_hist_idx - 1)
+        self.console_var.set(self.console_history[self.console_hist_idx])
+        self.console_entry.icursor("end")
+        return "break"
+
+    def _console_history_down(self, _ev=None) -> str:
+        """Cycles forward through previously sent server commands."""
+        if not self.console_history or self.console_hist_idx < 0:
+            return "break"
+        self.console_hist_idx += 1
+        if self.console_hist_idx >= len(self.console_history):
+            self.console_hist_idx = -1
+            self.console_var.set("")
+        else:
+            self.console_var.set(self.console_history[self.console_hist_idx])
+            self.console_entry.icursor("end")
+        return "break"
+
+    def _clear_log(self) -> None:
+        """Clears the tkinter Activity Log output box."""
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+
+    def _toggle_console_expand(self) -> None:
+        """Toggles the resizable console pane between expanded (~78% height) and normal."""
+        try:
+            total_h = self.paned.winfo_height()
+            if total_h <= 120:
+                return
+            if not self._console_expanded:
+                self._saved_sash_pos = self.paned.sashpos(0)
+                self.paned.sashpos(0, max(80, int(total_h * 0.22)))
+                self._console_expanded = True
+                self.console_expand_btn.configure(text="Restore")
+            else:
+                target = (
+                    self._saved_sash_pos
+                    if self._saved_sash_pos is not None
+                    else int(total_h * 0.68)
+                )
+                target = max(100, min(total_h - 120, target))
+                self.paned.sashpos(0, target)
+                self._console_expanded = False
+                self.console_expand_btn.configure(text="Expand")
+        except Exception:
+            pass
+
+    def _build_ui(self) -> None:
+        tk, ttk = self.tk, self.ttk
+
+        # Top bar
+        top = ttk.Frame(self.root, padding=8)
+        top.pack(fill="x")
+        self.active_lbl_var = tk.StringVar(value="Active: (none)")
+        ttk.Label(top, textvariable=self.active_lbl_var, font=("", 11, "bold")).pack(side="left")
+        self.launch_btn = ttk.Button(top, text="Launch Active", command=self._launch_active)
+        self.launch_btn.pack(side="right", padx=(4, 0))
+        self.stop_btn = ttk.Button(top, text="Stop", command=self._stop_active, state="disabled")
+        self.stop_btn.pack(side="right", padx=(4, 0))
+        ttk.Checkbutton(
+            top,
+            text="Real Icons",
+            variable=self.show_real_icons_var,
+            command=self._on_toggle_real_icons_tk,
+        ).pack(side="right", padx=(0, 10))
+
+        # Status bar (packed at bottom first so it stays visible at any split ratio)
+        self.status_var = tk.StringVar(value=f"Minecraft Launcher GUI v{LAUNCHER_VERSION} [tkinter] ready.")
+        ttk.Label(self.root, textvariable=self.status_var, relief="sunken", anchor="w", padding=4).pack(
+            side="bottom", fill="x"
+        )
+
+        # Resizable vertical split between Main Tabs and Activity Log / Server Console
+        self.paned = ttk.PanedWindow(self.root, orient="vertical")
+        self.paned.pack(fill="both", expand=True, padx=8, pady=(0, 4))
+
+        # Main Notebook (top pane)
+        self.notebook = ttk.Notebook(self.paned)
+        self.paned.add(self.notebook, weight=3)
+
+        self._build_profiles_tab()
+        self._build_search_tab()
+        self._build_installed_tab()
+        self._build_modpacks_tab()
+        self._build_account_tab()
+
+        # Resizable Activity Log + Interactive Server Console (bottom pane)
+        self.log_frame = ttk.LabelFrame(self.paned, text="Activity Log & Server Console", padding=4)
+        self.paned.add(self.log_frame, weight=1)
+
+        log_box = ttk.Frame(self.log_frame)
+        log_box.pack(fill="both", expand=True)
+        log_scroll = ttk.Scrollbar(log_box, orient="vertical")
+        self.log_text = tk.Text(
+            log_box,
+            height=8,
+            bg="#11141b",
+            fg="#dce4f0",
+            state="disabled",
+            wrap="word",
+            yscrollcommand=log_scroll.set,
+        )
+        log_scroll.configure(command=self.log_text.yview)
+        self.log_text.pack(side="left", fill="both", expand=True)
+        log_scroll.pack(side="right", fill="y")
+
+        cmd_bar = ttk.Frame(self.log_frame)
+        cmd_bar.pack(fill="x", pady=(4, 0))
+        ttk.Label(cmd_bar, text="mc>", font=("Consolas", 10, "bold")).pack(side="left", padx=(2, 6))
+        self.console_var = tk.StringVar()
+        self.console_entry = ttk.Entry(cmd_bar, textvariable=self.console_var, state="disabled")
+        self.console_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.console_entry.bind("<Return>", self._send_console_input)
+        self.console_entry.bind("<Up>", self._console_history_up)
+        self.console_entry.bind("<Down>", self._console_history_down)
+        self.console_send_btn = ttk.Button(
+            cmd_bar, text="Send", command=self._send_console_input, state="disabled"
+        )
+        self.console_send_btn.pack(side="left", padx=(0, 4))
+        self.console_expand_btn = ttk.Button(
+            cmd_bar, text="Expand", command=self._toggle_console_expand
+        )
+        self.console_expand_btn.pack(side="left", padx=(0, 4))
+        ttk.Button(cmd_bar, text="Clear Log", command=self._clear_log).pack(side="left")
+
+    def _build_profiles_tab(self) -> None:
+        ttk = self.ttk
+        tab = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(tab, text="1. Profiles")
+
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", pady=(0, 6))
+        ttk.Button(bar, text="+ New Profile", command=lambda: self._profile_dialog(False)).pack(side="left", padx=2)
+        ttk.Button(bar, text="Edit", command=lambda: self._profile_dialog(True)).pack(side="left", padx=2)
+        ttk.Button(bar, text="Delete", command=self._delete_profile).pack(side="left", padx=2)
+        ttk.Button(bar, text="Toggle PortFwd", command=self._toggle_pf).pack(side="left", padx=6)
+        ttk.Button(bar, text="Cycle Tunnel", command=self._cycle_tun).pack(side="left", padx=2)
+        ttk.Button(bar, text="Toggle EULA", command=self._toggle_eula).pack(side="left", padx=2)
+        ttk.Button(bar, text="Set Offline", command=self._set_offline).pack(side="left", padx=2)
+
+        cols = ("name", "side", "loader", "mc", "ram", "dir")
+        self.prof_tree = ttk.Treeview(tab, columns=cols, show="tree headings")
+        self.prof_tree.heading("#0", text="")
+        self.prof_tree.column("#0", width=40, minwidth=36, stretch=False, anchor="center")
+        for c, txt, w in (
+            ("name", "Name", 150),
+            ("side", "Side", 70),
+            ("loader", "Loader", 95),
+            ("mc", "MC Ver", 85),
+            ("ram", "RAM", 100),
+            ("dir", "Directory", 380),
+        ):
+            self.prof_tree.heading(c, text=txt)
+            self.prof_tree.column(c, width=w)
+        self.prof_tree.pack(fill="both", expand=True)
+        self.prof_tree.bind("<<TreeviewSelect>>", self._on_profile_select)
+        self.prof_tree.bind("<Double-1>", lambda _e: self._launch_active())
+
+    def _build_search_tab(self) -> None:
+        tk, ttk = self.tk, self.ttk
+        tab = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(tab, text="2. Search")
+
+        r1 = ttk.Frame(tab)
+        r1.pack(fill="x", pady=(0, 4))
+        self.q_var = tk.StringVar()
+        ent = ttk.Entry(r1, textvariable=self.q_var)
+        ent.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ent.bind("<Return>", lambda _e: self._run_search())
+        ttk.Button(r1, text="Search", command=self._run_search).pack(side="left")
+
+        r2 = ttk.Frame(tab)
+        r2.pack(fill="x", pady=(0, 6))
+        self.st_type = tk.StringVar(value="auto")
+        self.st_src = tk.StringVar(value="auto")
+        self.st_sort = tk.StringVar(value="downloads")
+        self.st_mc = tk.StringVar(value=DEFAULT_MC_VERSION)
+        self.st_ld = tk.StringVar(value=DEFAULT_CLIENT_LOADER)
+        for lbl, var, vals, w in (
+            ("Type:", self.st_type, CONTENT_TYPES, 11),
+            ("Src:", self.st_src, SEARCH_SOURCES, 10),
+            ("Sort:", self.st_sort, SEARCH_SORT_OPTIONS, 10),
+        ):
+            ttk.Label(r2, text=lbl).pack(side="left")
+            ttk.Combobox(r2, textvariable=var, values=vals, width=w, state="readonly").pack(side="left", padx=(2, 8))
+        ttk.Label(r2, text="MC:").pack(side="left")
+        ttk.Entry(r2, textvariable=self.st_mc, width=9).pack(side="left", padx=(2, 8))
+        ttk.Label(r2, text="Loader:").pack(side="left")
+        ttk.Entry(r2, textvariable=self.st_ld, width=10).pack(side="left", padx=(2, 8))
+        ttk.Button(r2, text="Info", command=self._inspect_selected_search).pack(side="right", padx=2)
+        ttk.Button(r2, text="Install Selected", command=self._install_selected_search).pack(side="right", padx=2)
+
+        cols = ("src", "type", "title", "author", "dl", "updated")
+        self.srch_tree = ttk.Treeview(tab, columns=cols, show="tree headings")
+        self.srch_tree.heading("#0", text="")
+        self.srch_tree.column("#0", width=40, minwidth=36, stretch=False, anchor="center")
+        for c, txt, w in (
+            ("src", "Source", 85),
+            ("type", "Type", 95),
+            ("title", "Title", 320),
+            ("author", "Author", 150),
+            ("dl", "DL / Stars", 85),
+            ("updated", "Updated", 95),
+        ):
+            self.srch_tree.heading(c, text=txt)
+            self.srch_tree.column(c, width=w)
+        self.srch_tree.pack(fill="both", expand=True)
+
+    def _build_installed_tab(self) -> None:
+        ttk = self.ttk
+        tab = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(tab, text="3. Installed")
+
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", pady=(0, 6))
+        ttk.Button(bar, text="+ Install Spec", command=self._prompt_install_spec).pack(side="left", padx=2)
+        ttk.Button(bar, text="Uninstall Selected", command=self._uninstall_selected).pack(side="left", padx=2)
+        ttk.Button(bar, text="Refresh", command=self._refresh_installed_tree).pack(side="left", padx=2)
+
+        cols = ("type", "title", "key", "ver", "files")
+        self.inst_tree = ttk.Treeview(tab, columns=cols, show="headings")
+        for c, txt, w in (
+            ("type", "Type", 95),
+            ("title", "Title", 220),
+            ("key", "Source:ID", 190),
+            ("ver", "Version", 130),
+            ("files", "Files", 260),
+        ):
+            self.inst_tree.heading(c, text=txt)
+            self.inst_tree.column(c, width=w)
+        self.inst_tree.pack(fill="both", expand=True)
+
+    def _build_modpacks_tab(self) -> None:
+        tk, ttk = self.tk, self.ttk
+        tab = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(tab, text="4. Modpacks")
+
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", pady=(0, 6))
+        self.mp_var = tk.StringVar()
+        ttk.Entry(bar, textvariable=self.mp_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Button(bar, text="Browse...", command=self._browse_mp).pack(side="left", padx=2)
+        ttk.Button(bar, text="Inspect", command=self._inspect_mp).pack(side="left", padx=2)
+
+        self.mp_text = tk.Text(tab, height=10, state="disabled", wrap="word")
+        self.mp_text.pack(fill="both", expand=True, pady=(0, 6))
+
+        acts = ttk.Frame(tab)
+        acts.pack(fill="x")
+        ttk.Button(acts, text="Install into Active Profile", command=lambda: self._install_mp(False)).pack(side="left", padx=2)
+        ttk.Button(acts, text="Create New Profile & Install", command=lambda: self._install_mp(True)).pack(side="left", padx=4)
+
+    def _build_account_tab(self) -> None:
+        tk, ttk = self.tk, self.ttk
+        tab = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(tab, text="5. Account & Tools")
+
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", pady=(0, 6))
+        ttk.Button(bar, text="Sign In (Microsoft)", command=lambda: self._tk_auth(False)).pack(side="left", padx=2)
+        ttk.Button(bar, text="Force Re-Auth", command=lambda: self._tk_auth(True)).pack(side="left", padx=2)
+        ttk.Button(bar, text="Logout", command=self._tk_logout).pack(side="left", padx=2)
+        ttk.Button(bar, text="Clear Mods Cache", command=self._tk_clear_cache).pack(side="left", padx=8)
+        ttk.Button(bar, text="Refresh", command=self._refresh_diag_box).pack(side="left", padx=2)
+
+        self.diag_text = tk.Text(tab, height=12, state="disabled", wrap="word")
+        self.diag_text.pack(fill="both", expand=True)
+
+    # ---- Tkinter callbacks ----
+
+    def _refresh_profiles_tree(self) -> None:
+        self.profiles = load_saved_profiles(self.meta_dir)
+        for item in self.prof_tree.get_children():
+            self.prof_tree.delete(item)
+        for name in sorted(self.profiles.keys()):
+            p = self.profiles[name]
+            side = "server" if p.get("server") else "client"
+            ram = f"{p.get('min_mem', MIN_MEMORY)}-{p.get('max_mem', MAX_MEMORY)}"
+            self.prof_tree.insert("", "end", iid=name, values=(name, side, p.get("loader", "?"), p.get("mc_version", "?"), ram, p.get("dir", "")))
+        self._apply_tk_profile_icons()
+        if self.active_profile_name in self.profiles:
+            self.prof_tree.selection_set(self.active_profile_name)
+        elif self.profiles:
+            self.active_profile_name = sorted(self.profiles.keys())[0]
+            self.prof_tree.selection_set(self.active_profile_name)
+        else:
+            self.active_profile_name = None
+        self._update_active_header()
+
+    def _update_active_header(self) -> None:
+        p = self._active_profile()
+        if p and self.active_profile_name:
+            self.active_lbl_var.set(
+                f"Active: {self.active_profile_name} ({'server' if p.get('server') else 'client'} | {p.get('loader')}/{p.get('mc_version')})"
+            )
+            self.st_mc.set(p.get("mc_version") or DEFAULT_MC_VERSION)
+            self.st_ld.set(p.get("loader") or DEFAULT_CLIENT_LOADER)
+        else:
+            self.active_lbl_var.set("Active: (none)")
+
+    def _on_profile_select(self, _ev=None) -> None:
+        sel = self.prof_tree.selection()
+        if sel:
+            self.active_profile_name = sel[0]
+            self._update_active_header()
+            self._refresh_installed_tree()
+
+    def _profile_dialog(self, edit: bool) -> None:
+        tk, ttk = self.tk, self.ttk
+        existing = self._active_profile() if edit else None
+        if edit and not existing:
+            return
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Edit Profile" if edit else "New Profile")
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        v_name = tk.StringVar(value=(self.active_profile_name or "") if edit else "")
+        v_side = tk.StringVar(value="server" if (existing and existing.get("server")) else "client")
+        v_ld = tk.StringVar(value=(existing.get("loader") if existing else None) or DEFAULT_CLIENT_LOADER)
+        v_mc = tk.StringVar(value=(existing.get("mc_version") if existing else None) or DEFAULT_MC_VERSION)
+        v_dir = tk.StringVar(value=(existing.get("dir") if existing else None) or str((Path.cwd() / "instances" / "my-profile").resolve()))
+        v_mem = tk.StringVar(value=(existing.get("max_mem") if existing else None) or MAX_MEMORY)
+        v_custom = tk.StringVar(value=(existing.get("custom_path") or "") if existing else "")
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill="both", expand=True)
+        ld_combo = None
+
+        def _sync_loaders(*_a) -> None:
+            if ld_combo is not None:
+                vals = SERVER_LOADERS if v_side.get() == "server" else CLIENT_LOADERS
+                ld_combo.configure(values=vals)
+                if v_ld.get() not in vals:
+                    v_ld.set(vals[0])
+
+        rows = [
+            ("Name:", ttk.Entry(frm, textvariable=v_name, width=38)),
+            ("Side:", ttk.Combobox(frm, textvariable=v_side, values=("client", "server"), state="readonly", width=35)),
+            ("Loader:", ttk.Combobox(frm, textvariable=v_ld, values=CLIENT_LOADERS, state="readonly", width=35)),
+            ("MC Version:", ttk.Entry(frm, textvariable=v_mc, width=38)),
+            ("Directory:", ttk.Entry(frm, textvariable=v_dir, width=38)),
+            ("Max RAM:", ttk.Entry(frm, textvariable=v_mem, width=38)),
+            ("Custom Path:", ttk.Entry(frm, textvariable=v_custom, width=38)),
+        ]
+        ld_combo = rows[2][1]
+        v_side.trace_add("write", _sync_loaders)
+        _sync_loaders()
+
+        for r_idx, (lbl, widget) in enumerate(rows):
+            ttk.Label(frm, text=lbl).grid(row=r_idx, column=0, sticky="w", pady=3, padx=(0, 8))
+            widget.grid(row=r_idx, column=1, sticky="ew", pady=3)
+
+        def _save() -> None:
+            nm = v_name.get().strip()
+            if not nm:
+                self.messagebox.showerror("Error", "Profile name is required.", parent=dlg)
+                return
+            rec = dict(existing or {})
+            if edit and self.active_profile_name and self.active_profile_name != nm:
+                self.profiles.pop(self.active_profile_name, None)
+            rec.update({
+                "name": nm,
+                "server": v_side.get() == "server",
+                "loader": v_ld.get(),
+                "mc_version": v_mc.get().strip() or DEFAULT_MC_VERSION,
+                "dir": str(resolve_path(v_dir.get() or str(Path.cwd() / "instances" / sanitize_filename(nm)))),
+                "min_mem": rec.get("min_mem") or MIN_MEMORY,
+                "max_mem": v_mem.get().strip() or MAX_MEMORY,
+                "custom_path": strip_quotes(v_custom.get()) or None,
+            })
+            self.profiles[nm] = rec
+            save_saved_profiles(self.meta_dir, self.profiles)
+            self.active_profile_name = nm
+            self._refresh_profiles_tree()
+            dlg.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=len(rows), column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="left", padx=4)
+        ttk.Button(btns, text="Save", command=_save).pack(side="left")
+
+    def _delete_profile(self) -> None:
+        if not self.active_profile_name:
+            return
+        if self.messagebox.askyesno("Delete Profile", f"Remove saved profile '{self.active_profile_name}'?"):
+            self.profiles.pop(self.active_profile_name, None)
+            save_saved_profiles(self.meta_dir, self.profiles)
+            self._refresh_profiles_tree()
+
+    def _toggle_pf(self) -> None:
+        p = self._active_profile()
+        if p and p.get("server"):
+            p["port_forward"] = not bool(p.get("port_forward"))
+            save_saved_profiles(self.meta_dir, self.profiles)
+            self._set_status(f"Port forwarding: {'ON' if p['port_forward'] else 'OFF'}")
+
+    def _toggle_eula(self) -> None:
+        p = self._active_profile()
+        if p and p.get("server"):
+            p["accept_eula"] = not bool(p.get("accept_eula"))
+            save_saved_profiles(self.meta_dir, self.profiles)
+            self._set_status(f"Auto-accept EULA: {'ON' if p['accept_eula'] else 'OFF'}")
+
+    def _cycle_tun(self) -> None:
+        p = self._active_profile()
+        if p and p.get("server"):
+            opts = (None,) + TUNNEL_PROVIDERS
+            cur = p.get("tunnel")
+            p["tunnel"] = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else opts[1]
+            save_saved_profiles(self.meta_dir, self.profiles)
+            self._set_status(f"Tunnel provider: {p['tunnel'] or 'OFF'}")
+
+    def _set_offline(self) -> None:
+        p = self._active_profile()
+        if p and not p.get("server"):
+            val = self.simpledialog.askstring(
+                "Offline Username",
+                "Enter offline username (blank = Microsoft):",
+                initialvalue=p.get("offline") or "",
+            )
+            if val is not None:
+                p["offline"] = val.strip() or None
+                save_saved_profiles(self.meta_dir, self.profiles)
+                self._set_status(f"Offline mode: {p['offline'] or 'disabled (Microsoft)'}")
+
+    def _stop_active(self) -> None:
+        msg = self.runner.stop_active()
+        self._set_status(msg)
+
+    def _show_eula_dialog(self, pname: str, eula_dir: Path) -> None:
+        tk, ttk = self.tk, self.ttk
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Accept Minecraft Server EULA")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(
+            frm,
+            text=f"To launch server '{pname}', you must agree to Mojang's Minecraft EULA:",
+            wraplength=460,
+        ).pack(anchor="w", pady=(0, 6))
+        ttk.Label(
+            frm,
+            text="https://aka.ms/MinecraftEULA",
+            foreground="#2563eb",
+            font=("", 10, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
+        ttk.Label(
+            frm,
+            text=f"Clicking 'Accept & Launch' writes eula=true to:\n{eula_dir / 'eula.txt'}",
+            wraplength=460,
+        ).pack(anchor="w", pady=(0, 12))
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x")
+        ttk.Button(
+            btns,
+            text="Open EULA in Browser",
+            command=lambda: webbrowser.open("https://aka.ms/MinecraftEULA"),
+        ).pack(side="left")
+
+        def _accept() -> None:
+            dlg.destroy()
+            self._launch_active(eula_accepted_override=True)
+
+        def _decline() -> None:
+            dlg.destroy()
+            self._set_status("Minecraft EULA declined. Server launch cancelled.")
+
+        ttk.Button(btns, text="Accept & Launch", command=_accept).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Decline", command=_decline).pack(side="right")
+
+    def _launch_active(self, eula_accepted_override: bool = False) -> None:
+        prof = self._active_profile()
+        if not prof:
+            self._set_status("Create or select a profile first.")
+            return
+        pname = self.active_profile_name or "profile"
+
+        if prof.get("server") and not eula_accepted_override and not prof.get("accept_eula"):
+            eula_dir = _resolve_server_eula_dir(prof)
+            if not is_server_eula_accepted(eula_dir):
+                self._show_eula_dialog(pname, eula_dir)
+                return
+
+        def _task():
+            inst_dir = resolve_path(prof["dir"])
+            if prof.get("server"):
+                return build_and_launch_server(
+                    meta_dir=self.meta_dir,
+                    server_dir=inst_dir,
+                    loader=prof.get("loader") or DEFAULT_SERVER_LOADER,
+                    mc_version=prof.get("mc_version") or DEFAULT_MC_VERSION,
+                    loader_version=prof.get("loader_version"),
+                    arclight_loader=prof.get("arclight_loader"),
+                    custom_path=prof.get("custom_path"),
+                    java_path=prof.get("java_path"),
+                    min_memory=prof.get("min_mem") or MIN_MEMORY,
+                    max_memory=prof.get("max_mem") or MAX_MEMORY,
+                    extra_jvm_args=[],
+                    extra_server_args=[],
+                    accept_eula=bool(prof.get("accept_eula") or eula_accepted_override),
+                    server_port=prof.get("server_port"),
+                    port_forward=bool(prof.get("port_forward")),
+                    tunnel=prof.get("tunnel"),
+                    process_callback=self.runner.register_process,
+                    cancel_event=self.runner.cancel_event,
+                    stream_output=True,
+                )
+            if prof.get("offline"):
+                off = str(prof["offline"])
+                auth = {
+                    "username": off,
+                    "uuid": uuid.uuid3(uuid.NAMESPACE_DNS, f"OfflinePlayer:{off}").hex,
+                    "access_token": "0",
+                    "user_type": "legacy",
+                }
+            else:
+                auth = authenticate(self.meta_dir, client_id=DEFAULT_MS_CLIENT_ID)
+            return build_and_launch_client(
+                meta_dir=self.meta_dir,
+                profile_dir=inst_dir,
+                loader=prof.get("loader") or DEFAULT_CLIENT_LOADER,
+                mc_version=prof.get("mc_version") or DEFAULT_MC_VERSION,
+                loader_version=prof.get("loader_version"),
+                custom_path=prof.get("custom_path"),
+                custom_main_class=None,
+                java_path=prof.get("java_path"),
+                username=auth["username"],
+                player_uuid=auth["uuid"],
+                access_token=auth["access_token"],
+                user_type=auth.get("user_type", "msa"),
+                min_memory=prof.get("min_mem") or MIN_MEMORY,
+                max_memory=prof.get("max_mem") or MAX_MEMORY,
+                extra_jvm_args=[],
+                extra_game_args=[],
+                process_callback=self.runner.register_process,
+                cancel_event=self.runner.cancel_event,
+                stream_output=True,
+            )
+
+        if self.runner.start(
+            f"Launch {pname}",
+            _task,
+            lambda c, e: self._set_status(f"Launch failed: {e}" if e else f"'{pname}' exited ({c})."),
+        ):
+            self._set_status(f"Launching '{pname}'...")
+
+    def _run_search(self) -> None:
+        prof = self._active_profile()
+        is_srv = bool(prof.get("server")) if prof else False
+        q, src, ct, sort_b = self.q_var.get(), self.st_src.get(), self.st_type.get(), self.st_sort.get()
+        mc_v = self.st_mc.get().strip() or None
+        ld = self.st_ld.get().strip().lower() or None
+
+        def _task():
+            return search_content(
+                query=q,
+                sources_spec=src,
+                content_type=ct,
+                mc_version=mc_v,
+                loader=ld,
+                sort_by=sort_b,
+                limit=25,
+                page=self.search_page,
+                is_server=is_srv,
+                cf_api_key=self.cf_api_key,
+            )
+
+        def _done(res, err) -> None:
+            if err:
+                self._set_status(f"Search error: {err}")
+                return
+            items, warns = res
+            self.search_results = items
+            for row in self.srch_tree.get_children():
+                self.srch_tree.delete(row)
+            for idx, it in enumerate(items):
+                dl = f"*{format_compact_count(it['follows'])}" if it["source"] == "github" else format_compact_count(it["downloads"])
+                self.srch_tree.insert("", "end", iid=str(idx), values=(it["source"], it["content_type"], it["title"], it["author"], dl, it["updated_str"]))
+            self._tk_icon_refs.clear()
+            self._apply_tk_profile_icons()
+            self._apply_tk_search_icons()
+            for w in warns:
+                self._append_log(f"[WARN] {w}")
+            self._set_status(f"Found {len(items)} result(s).")
+
+        if self.runner.start("Search", _task, _done):
+            self._set_status("Searching...")
+
+    def _install_selected_search(self) -> None:
+        sel = self.srch_tree.selection()
+        if not sel:
+            return
+        it = self.search_results[int(sel[0])]
+        self._tk_install_spec(it["install_spec"], it.get("content_type") or self.st_type.get())
+
+    def _inspect_selected_search(self) -> None:
+        sel = self.srch_tree.selection()
+        if not sel:
+            return
+        it = self.search_results[int(sel[0])]
+
+        def _done(info, err) -> None:
+            if err or not info:
+                self._set_status(f"Info error: {err}")
+                return
+            win = self.tk.Toplevel(self.root)
+            win.title(f"{info.get('title', '?')} [{info.get('source', '?')}]")
+            win.geometry("680x480")
+            if self.show_real_icons_var.get() and info.get("icon_url"):
+                hdr = self.ttk.Frame(win, padding=(10, 10, 10, 4))
+                hdr.pack(fill="x")
+                ic_img = self.icon_mgr.get_tk_image(self.tk, info["icon_url"], size=52)
+                if ic_img is not None:
+                    win._icon_ref = ic_img  # keep reference alive for tk
+                    self.ttk.Label(hdr, image=ic_img).pack(side="left", padx=(0, 10))
+                self.ttk.Label(
+                    hdr,
+                    text=f"{info.get('title', '?')}  by {info.get('author') or (info.get('creators') or ['?'])[0]}",
+                    font=("", 12, "bold"),
+                ).pack(side="left", anchor="w")
+            txt = self.tk.Text(win, wrap="word", padx=10, pady=10)
+            txt.pack(fill="both", expand=True)
+            lines = [
+                f"{info.get('title', '?')} by {info.get('author') or (info.get('creators') or ['?'])[0]}",
+                f"Spec: {info.get('install_spec', '-')}  |  DL: {format_compact_count(info.get('downloads'))}  |  Updated: {info.get('updated', '-')}",
+                f"URL: {info.get('url', '-')}",
+                "-" * 60,
+                *_markdown_to_lines(info.get("body") or info.get("description") or "", 78),
+            ]
+            txt.insert("1.0", "\n".join(lines))
+            txt.configure(state="disabled")
+
+        self.runner.start("Inspect", lambda: inspect_content_info(it["install_spec"], cf_api_key=self.cf_api_key), _done)
+
+    def _tk_install_spec(self, spec: str, ctype: str = "auto") -> None:
+        prof = self._active_profile()
+        inst_dir = self._active_instance_dir()
+        is_srv = bool(prof.get("server")) if prof else False
+        mc_v = self.st_mc.get().strip() or (prof.get("mc_version") if prof else DEFAULT_MC_VERSION)
+        ld = self.st_ld.get().strip().lower() or (prof.get("loader") if prof else DEFAULT_CLIENT_LOADER)
+
+        def _task():
+            return install_content_spec(
+                raw_spec=spec,
+                instance_dir=inst_dir,
+                content_type=ctype,
+                mc_version=mc_v,
+                loader=ld,
+                is_server=is_srv,
+                mods_cache_dir=self.mods_cache_dir,
+                cf_api_key=self.cf_api_key,
+            )
+
+        def _done(_r, e) -> None:
+            self._refresh_installed_tree()
+            self._refresh_diag_box()
+            self._set_status(f"Install failed: {e}" if e else f"Installed {spec}.")
+
+        if self.runner.start(f"Install {spec}", _task, _done):
+            self._set_status(f"Installing {spec}...")
+
+    def _refresh_installed_tree(self) -> None:
+        items = load_installed_manifest(self._active_instance_dir())
+        for row in self.inst_tree.get_children():
+            self.inst_tree.delete(row)
+        for idx, e in enumerate(items):
+            self.inst_tree.insert(
+                "", "end", iid=str(idx),
+                values=(e.get("content_type", "?"), e.get("title", "?"), e.get("key", "?"), e.get("version", "?"), ", ".join(e.get("files") or [])),
+            )
+
+    def _prompt_install_spec(self) -> None:
+        spec = self.simpledialog.askstring("Install Content", "Enter spec (e.g. modrinth:sodium, hangar:ViaVersion):")
+        if spec:
+            self._tk_install_spec(spec)
+
+    def _uninstall_selected(self) -> None:
+        sel = self.inst_tree.selection()
+        if not sel:
+            return
+        vals = self.inst_tree.item(sel[0], "values")
+        key = vals[2]
+        if self.messagebox.askyesno("Uninstall", f"Uninstall '{vals[1]}'?"):
+            try:
+                uninstall_content(self._active_instance_dir(), key)
+                self._refresh_installed_tree()
+                self._set_status(f"Uninstalled {vals[1]}.")
+            except Exception as exc:
+                self._set_status(f"Uninstall error: {exc}")
+
+    def _browse_mp(self) -> None:
+        f = self.filedialog.askopenfilename(filetypes=[("Modpacks", "*.mrpack *.zip"), ("All", "*.*")])
+        if f:
+            self.mp_var.set(f)
+            self._inspect_mp()
+
+    def _inspect_mp(self) -> None:
+        src = strip_quotes(self.mp_var.get())
+        if not src:
+            return
+
+        def _task():
+            info, tmp_p, is_tmp = inspect_modpack_source(src)
+            if is_tmp and tmp_p.exists():
+                tmp_p.unlink(missing_ok=True)
+            return info
+
+        def _done(info, err) -> None:
+            if err:
+                self._set_status(f"Modpack error: {err}")
+                return
+            self.modpack_source = src
+            self.modpack_info = info
+            self.mp_text.configure(state="normal")
+            self.mp_text.delete("1.0", "end")
+            self.mp_text.insert(
+                "1.0",
+                f"Source : {src}\nFormat : {info.get('format_label')}\n"
+                f"Name   : {info.get('name')} {info.get('version_id', '')}\n"
+                f"MC Ver : {info.get('mc_version')}\n"
+                f"Loader : {info.get('loader')} ({info.get('loader_version') or 'latest'})\n",
+            )
+            self.mp_text.configure(state="disabled")
+            self._set_status(f"Inspected {info.get('name')}.")
+
+        self.runner.start("Inspect Modpack", _task, _done)
+
+    def _install_mp(self, create_new: bool) -> None:
+        if not self.modpack_source or not self.modpack_info:
+            self._set_status("Inspect a modpack first.")
+            return
+        src = self.modpack_source
+        if create_new:
+            pname = self.simpledialog.askstring("New Profile", "Profile name:", initialvalue=self.modpack_info.get("name") or "modpack")
+            if not pname:
+                return
+            pdir = Path.cwd() / "instances" / sanitize_filename(pname)
+            self.profiles[pname] = {
+                "name": pname,
+                "server": False,
+                "loader": self.modpack_info.get("loader") or DEFAULT_CLIENT_LOADER,
+                "loader_version": self.modpack_info.get("loader_version"),
+                "mc_version": self.modpack_info.get("mc_version") or DEFAULT_MC_VERSION,
+                "dir": str(pdir.resolve()),
+                "min_mem": MIN_MEMORY,
+                "max_mem": MAX_MEMORY,
+            }
+            save_saved_profiles(self.meta_dir, self.profiles)
+            self.active_profile_name = pname
+            self._refresh_profiles_tree()
+            target_dir = pdir.resolve()
+            side = "client"
+        else:
+            target_dir = self._active_instance_dir()
+            prof = self._active_profile()
+            side = "server" if (prof and prof.get("server")) else "client"
+
+        self.runner.start(
+            "Install Modpack",
+            lambda: install_modpack(src, target_dir, cf_api_key=self.cf_api_key, mods_cache_dir=self.mods_cache_dir, side=side),
+            lambda _r, e: self._set_status(f"Modpack failed: {e}" if e else f"Installed modpack into {target_dir.name}."),
+        )
+
+    def _tk_auth(self, force: bool) -> None:
+        self.runner.start(
+            "Microsoft Login",
+            lambda: authenticate(self.meta_dir, client_id=DEFAULT_MS_CLIENT_ID, force_reauth=force),
+            lambda r, e: (
+                self._refresh_diag_box(),
+                self._set_status(f"Auth failed: {e}" if e else f"Signed in as {r.get('username', '?')}."),
+            ),
+        )
+
+    def _tk_logout(self) -> None:
+        af = self.meta_dir / "auth_cache.json"
+        if af.is_file():
+            af.unlink(missing_ok=True)
+            self._refresh_diag_box()
+            self._set_status("Logged out.")
+
+    def _tk_clear_cache(self) -> None:
+        if self.messagebox.askyesno("Clear Cache", f"Delete all files in {self.mods_cache_dir}?"):
+            if self.mods_cache_dir.is_dir():
+                shutil.rmtree(self.mods_cache_dir, ignore_errors=True)
+            self._refresh_diag_box()
+            self._set_status("Cleared ~/.mcmodscache.")
+
+    def _refresh_diag_box(self) -> None:
+        rows = _build_diagnostics_list(self.meta_dir, self.mods_cache_dir)
+        self.diag_text.configure(state="normal")
+        self.diag_text.delete("1.0", "end")
+        for k, v in rows:
+            self.diag_text.insert("end", f"{k:<18}: {v}\n")
+        self.diag_text.configure(state="disabled")
+
+    def run(self) -> int:
+        try:
+            self.root.mainloop()
+            return 0
+        finally:
+            self.icon_mgr.shutdown()
+
+
+def run_gui(
+    meta_dir: Path,
+    mods_cache_dir: Path,
+    cf_api_key: str | None = None,
+    backend: str = "auto",
+    width: int = 1180,
+    height: int = 760,
+) -> int:
+    """
+    Starts the Desktop GUI:
+      - 'auto'   : Uses `pygame` if installed, else falls back cleanly to stdlib `tkinter`
+      - 'pygame' : Forces `pygame` (fails with clear instructions if unavailable)
+      - 'tk'     : Forces built-in `tkinter` fallback
+    """
+    choice = (backend or "auto").lower()
+    if choice not in ("auto", "pygame", "tk"):
+        raise RuntimeError(f"Unsupported GUI backend '{backend}'. Choose: auto, pygame, or tk.")
+
+    if choice in ("auto", "pygame"):
+        try:
+            os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+            import pygame  # type: ignore[import-not-found]
+            app = LauncherPygameGUI(
+                pg=pygame,
+                meta_dir=meta_dir,
+                mods_cache_dir=mods_cache_dir,
+                cf_api_key=cf_api_key,
+                width=width,
+                height=height,
+            )
+            return app.run()
+        except ImportError:
+            if choice == "pygame":
+                raise RuntimeError(
+                    "pygame is not installed. Install it (`pip install pygame`), "
+                    "or omit `--backend pygame` to use the built-in tkinter GUI, or run `fabric.py tui`."
+                )
+            print("[GUI] pygame is not installed; falling back to built-in tkinter GUI...")
+        except Exception as exc:
+            if choice == "pygame":
+                raise RuntimeError(
+                    f"Could not start pygame GUI ({exc}). "
+                    "Try `--backend tk` or `fabric.py tui`."
+                ) from exc
+            print(f"[GUI] pygame display error ({exc}); trying built-in tkinter fallback...")
+
+    # Stdlib tkinter fallback
+    try:
+        tk_app = LauncherTkGUI(
+            meta_dir=meta_dir,
+            mods_cache_dir=mods_cache_dir,
+            cf_api_key=cf_api_key,
+            width=min(width, 1180),
+            height=min(height, 760),
+        )
+        return tk_app.run()
+    except ImportError as exc:
+        raise RuntimeError(
+            "Neither pygame nor tkinter is available in this Python environment.\n"
+            "Run the terminal UI instead (`python fabric.py tui`) or install pygame (`pip install pygame`)."
+        ) from exc
+
+
+# ============================================================
 # CLI PARSERS (STEP 5 SUBCOMMANDS + LEGACY FLAT FLAGS) & MAIN
 # ============================================================
 
@@ -10801,6 +15766,7 @@ SUBCOMMANDS = {
     "wizard",
     "shell",
     "tui",
+    "gui",
 }
 
 
@@ -10877,8 +15843,8 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
         prog="fabric",
         description=(
             f"Cross-Platform Minecraft Launcher CLI v{LAUNCHER_VERSION}\n"
-            "Run with no arguments for the interactive wizard, `fabric tui` for the full-screen TUI,\n"
-            "or `--legacy-help` for backwards-compatible flat flags."
+            "Run with no arguments for the interactive wizard, `fabric gui` for the desktop GUI,\n"
+            "`fabric tui` for the full-screen TUI, or `--legacy-help` for flat flags."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -11035,16 +16001,26 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     # cache
     sp_cache = sub.add_parser("cache", help="Inspect or clear launcher caches.")
     c_sub = sp_cache.add_subparsers(dest="cache_cmd", required=True)
-    c_sub.add_parser("info", help="Show cache sizes.")
-    c_clr = c_sub.add_parser("clear", help="Clear mods or installers cache.")
+    c_sub.add_parser("info", help="Show cache directories and sizes.")
+    c_clr = c_sub.add_parser("clear", help="Clear cached files.")
     c_clr.add_argument("target", choices=("mods", "installers", "all"), default="mods", nargs="?")
 
-    # doctor, wizard, shell, tui
+    # doctor, wizard, shell, tui, gui
     sub.add_parser("doctor", help="Check Java, Git, tunnels, caches, and local launchers.")
     sub.add_parser("wizard", help="Run the interactive step-by-step setup wizard.")
     sub.add_parser("shell", help="Start an interactive `mc>` CLI shell REPL.")
     sp_tui = sub.add_parser("tui", help="Launch the full-screen interactive Terminal UI.")
     sp_tui.add_argument("--no-blessed", action="store_true", help="Force pure-stdlib ANSI backend.")
+    sp_gui = sub.add_parser("gui", help="Launch the desktop GUI (pygame primary, stdlib tkinter fallback).")
+    sp_gui.add_argument(
+        "--backend",
+        choices=("auto", "pygame", "tk"),
+        default="auto",
+        help="GUI backend to use (default: auto -> pygame if installed, else tkinter).",
+    )
+    sp_gui.add_argument("--no-pygame", action="store_true", help="Skip pygame and use built-in tkinter.")
+    sp_gui.add_argument("--width", type=int, default=1180, help="Initial window width (default: 1180).")
+    sp_gui.add_argument("--height", type=int, default=760, help="Initial window height (default: 760).")
 
     return p
 
@@ -11280,6 +16256,17 @@ def _dispatch_subcommand(argv: list[str]) -> int:
             mods_cache_dir=mods_cache_dir,
             cf_api_key=args.cf_api_key,
             force_stdlib=args.no_blessed,
+        )
+
+    if cmd == "gui":
+        chosen_backend = "tk" if args.no_pygame else args.backend
+        return run_gui(
+            meta_dir=meta_dir,
+            mods_cache_dir=mods_cache_dir,
+            cf_api_key=args.cf_api_key,
+            backend=chosen_backend,
+            width=args.width,
+            height=args.height,
         )
 
     if cmd == "wizard":
