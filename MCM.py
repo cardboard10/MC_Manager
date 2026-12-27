@@ -12617,6 +12617,40 @@ class LauncherPygameGUI:
 
         # Console drawer toggle button at bottom of sidebar
         con_btn = pg.Rect(12, self.height - status_h - 36, rail_w - 24, 28)
+        self._button(
+            screen,
+            con_btn,
+            "Console [`]  " + ("ON" if self.log_open else "OFF"),
+            self._toggle_console_drawer,
+            bg=self.C_CARD_ACTIVE if self.log_open else self.C_SURFACE,
+            hover_bg=self.C_CARD,
+            fg=self.C_ACCENT if self.log_open else self.C_MUTED,
+            border_color=(36, 92, 64) if self.log_open else self.C_BORDER,
+            font=self.f_mono_sm,
+            icon="terminal",
+            align="left",
+            register=bg_active,
+        )
+
+        # 2. Top Header Bar
+        pg.draw.rect(screen, self.C_SURFACE, pg.Rect(main_x, 0, main_w, header_h))
+        pg.draw.line(screen, self.C_BORDER, (main_x, header_h - 1), (self.width, header_h - 1))
+
+        tab_title = self.NAV_ITEMS[self.tab][0]
+        self._draw_text(screen, self.f_title, tab_title, main_x + 20, 15, self.C_TEXT)
+
+        if self.runner.busy:
+            spinner = "|/-\\"[int(time.time() * 7) % 4]
+            self._draw_pill(
+                screen,
+                main_x + 150,
+                18,
+                f"{spinner} {self.runner.current_task}",
+                (48, 38, 18),
+                self.C_AMBER,
+                border=(120, 86, 24),
+            )
+
         # Header Right Actions: Real Icons Toggle, Help (?), Stop/Force Kill, Play/Launch
         self._button(
             screen,
