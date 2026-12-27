@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MCM.py Browser Sandbox</title>
+  <!-- Enables SharedArrayBuffer on GitHub Pages if coi-serviceworker.js is in ./ -->
+  <script src="coi-serviceworker.js"></script>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3fb950;
+      --accent-dim: #238636;
+      --warn: #d29922;
+      --err: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    header {
+      padding: 12px 18px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 16px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.ok { color: var(--accent); border-color: var(--accent-dim); }
+    .badge.warn { color: var(--warn); border-color: var(--warn); }
+    .quick-bar {
+      padding: 8px 18px;
+      background: #12161d;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    button {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-family: inherit;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    #terminal {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px 18px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .line-sys { color: var(--muted); }
+    .line-cmd { color: var(--accent); font-weight: bold; }
+    .line-err { color: var(--err); }
+    .input-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 18px;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+    }
+    .prompt { color: var(--accent); font-weight: bold; }
+    #cmdInput {
+      flex: 1;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+    }
+    .note {
+      font-size: 11px;
+      color: var(--muted);
+      padding: 4px 18px 8px;
+      background: var(--panel);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>
+      <span>MCM.py Browser VM Sandbox</span>
+      <span id="statusBadge" class="badge warn">Booting Python VM...</span>
+    </h1>
+    <div style="font-size:12px;color:var(--muted);">
+      Files: <code>./MCM.py</code> mounted at <code>/home/pyodide/MCM.py</code>
+    </div>
+  </header>
+
+  <div class="quick-bar">
+    <span>Quick commands:</span>
+    <button data-cmd="python MCM.py --help" disabled>--help</button>
+    <button data-cmd="python MCM.py doctor" disabled>doctor</button>
+    <button data-cmd="python MCM.py cache info" disabled>cache info</button>
+    <button data-cmd="python MCM.py auth status" disabled>auth status</button>
+    <button data-cmd="ls -la" disabled>ls -la</button>
+    <button id="clearBtn">clear</button>
+  </div>
+
+  <div id="terminal" aria-live="polite"></div>
+
+  <div class="input-row">
+    <span class="prompt">$</span>
+    <input
+      id="cmdInput"
+      type="text"
+      placeholder="Loading WebAssembly Python runtime..."
+      disabled
+      autocomplete="off"
+      spellcheck="false"
+    />
+    <button id="runBtn" disabled>Run</button>
+  </div>
+  <div class="note">
+    Runs 100% client-side in WebAssembly (Pyodide). Launching Java/Minecraft, raw UDP/TCP sockets (UPnP/tunnels), and CORS-blocked APIs are limited in a browser sandbox.
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"></script>
+  <script>
+    const term = document.getElementById("terminal");
+    const cmdInput = document.getElementById("cmdInput");
+    const runBtn = document.getElementById("runBtn");
+    const clearBtn = document.getElementById("clearBtn");
+    const statusBadge = document.getElementById("statusBadge");
+    const quickButtons = Array.from(document.querySelectorAll("[data-cmd]"));
+
+    let pyodide = null;
+    const history = [];
+    let historyIdx = -1;
+
+    function append(text, cls = "") {
+      const span = document.createElement("div");
+      if (cls) span.className = cls;
+      span.textContent = text;
+      term.appendChild(span);
+      term.scrollTop = term.scrollHeight;
+    }
+
+    function setReady(ready) {
+      cmdInput.disabled = !ready;
+      runBtn.disabled = !ready;
+      quickButtons.forEach((b) => (b.disabled = !ready));
+      if (ready) {
+        statusBadge.textContent = "VM Ready";
+        statusBadge.className = "badge ok";
+        cmdInput.placeholder = "Type a command (e.g., python MCM.py --help) and press Enter...";
+        cmdInput.focus();
+      }
+    }
+
+    async function boot() {
+      append("[vm] Loading Pyodide (Python 3.12 WebAssembly)...", "line-sys");
+      try {
+        pyodide = await loadPyodide({
+          stdout: (msg) => append(msg),
+          stderr: (msg) => append(msg, "line-err"),
+        });
+
+        append("[vm] Fetching ./MCM.py from repo...", "line-sys");
+        const res = await fetch("./MCM.py");
+        if (!res.ok) {
+          throw new Error(`Could not fetch ./MCM.py (HTTP ${res.status}). Make sure MCM.py is in the same folder as index.html.`);
+        }
+        const source = await res.text();
+        pyodide.FS.writeFile("/home/pyodide/MCM.py", source);
+        pyodide.runPython(`
+import os
+os.chdir("/home/pyodide")
+        `);
+
+        append("[vm] Mounted ./MCM.py -> /home/pyodide/MCM.py (" + source.length + " bytes)", "line-sys");
+        append("[vm] Ready! Try: python MCM.py --help", "line-sys");
+        setReady(true);
+      } catch (err) {
+        statusBadge.textContent = "Boot Error";
+        statusBadge.className = "badge";
+        append("[error] " + err.message, "line-err");
+      }
+    }
+
+    async function runCommand(raw) {
+      const cmd = raw.trim();
+      if (!cmd || !pyodide) return;
+
+      history.push(cmd);
+      historyIdx = history.length;
+      append("$ " + cmd, "line-cmd");
+      cmdInput.value = "";
+
+      if (cmd === "clear") {
+        term.innerHTML = "";
+        return;
+      }
+
+      if (cmd === "ls" || cmd === "ls -la") {
+        const files = pyodide.FS.readdir("/home/pyodide").filter((f) => f !== "." && f !== "..");
+        append(files.join("  "));
+        return;
+      }
+
+      // Support: python MCM.py [args...] or python3 MCM.py [args...]
+      if (cmd.startsWith("python ") || cmd.startsWith("python3 ")) {
+        const rest = cmd.replace(/^python3?\s+/, "");
+        try {
+          await pyodide.runPythonAsync(`
+import sys, shlex, runpy, traceback
+_argv = shlex.split(${JSON.stringify(rest)})
+if _argv and _argv[0] == "-c" and len(_argv) > 1:
+    exec(_argv[1])
+elif _argv:
+    sys.argv = _argv
+    try:
+        runpy.run_path(_argv[0], run_name="__main__")
+    except SystemExit as _e:
+        if _e.code not in (None, 0):
+            print(f"[exit {_e.code}]", file=sys.stderr)
+    except Exception:
+        traceback.print_exc()
+          `);
+        } catch (err) {
+          append(String(err), "line-err");
+        }
+        return;
+      }
+
+      // Otherwise treat input directly as a Python snippet
+      try {
+        await pyodide.runPythonAsync(cmd);
+      } catch (err) {
+        append(String(err), "line-err");
+      }
+    }
+
+    runBtn.addEventListener("click", () => runCommand(cmdInput.value));
+    clearBtn.addEventListener("click", () => (term.innerHTML = ""));
+    quickButtons.forEach((btn) => {
+      btn.addEventListener("click", () => runCommand(btn.dataset.cmd));
+    });
+
+    cmdInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        runCommand(cmdInput.value);
+      } else if (e.key === "ArrowUp" && history.length) {
+        historyIdx = Math.max(0, historyIdx - 1);
+        cmdInput.value = history[historyIdx];
+      } else if (e.key === "ArrowDown") {
+        historyIdx = Math.min(history.length, historyIdx + 1);
+        cmdInput.value = history[historyIdx] || "";
+      }
+    });
+
+    boot();
+  </script>
+</body>
+</html>
