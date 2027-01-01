@@ -11517,22 +11517,58 @@ def run_interactive_wizard(
     mods_cache_dir: Path,
     cf_api_key: str | None = None,
 ) -> int:
-    """No-args step-by-step interactive wizard for client, server, search, TUI, or GUI."""
+    """No-args step-by-step interactive wizard with a top-level mode/UI selector."""
+    has_webui = "run_webui" in globals()
     print()
     print("=" * 60)
     print(f" Interactive Minecraft Launcher Wizard (v{LAUNCHER_VERSION})")
     print("=" * 60)
-    action = prompt_choice(
-        "Action",
-        ("client", "server", "search", "tui", "gui", "webui"),
-        "client",
+
+    mode_choices = (
+        ("wizard", "pygame", "tk", "webui", "tui", "shell")
+        if has_webui
+        else ("wizard", "pygame", "tk", "tui", "shell")
     )
-    if action == "tui":
+    aliases = {
+        "wizard": "wizard",
+        "w": "wizard",
+        "pygame": "pygame",
+        "gui": "gui",
+        "tk": "tk",
+        "tkinter": "tk",
+        "webui": "webui",
+        "web": "webui",
+        "tui": "tui",
+        "shell": "shell",
+    }
+    for idx, opt in enumerate(mode_choices, start=1):
+        aliases[str(idx)] = opt
+
+    opts_str = "/".join(mode_choices)
+    while True:
+        raw_mode = (prompt_value(f"Mode ({opts_str})", "wizard") or "wizard").strip().lower()
+        mode = aliases.get(raw_mode)
+        if mode == "webui" and not has_webui:
+            print("  WebUI is not installed in this file.")
+            continue
+        if mode:
+            break
+        print(f"  Invalid choice '{raw_mode}'. Choose one of: {', '.join(mode_choices)}.")
+
+    if mode == "tui":
         return run_tui(meta_dir=meta_dir, mods_cache_dir=mods_cache_dir, cf_api_key=cf_api_key)
-    if action == "gui":
-        return run_gui(meta_dir=meta_dir, mods_cache_dir=mods_cache_dir, cf_api_key=cf_api_key)
-    if action == "webui":
+    if mode == "gui":
+        return run_gui(meta_dir=meta_dir, mods_cache_dir=mods_cache_dir, cf_api_key=cf_api_key, backend="auto")
+    if mode == "pygame":
+        return run_gui(meta_dir=meta_dir, mods_cache_dir=mods_cache_dir, cf_api_key=cf_api_key, backend="pygame")
+    if mode == "tk":
+        return run_gui(meta_dir=meta_dir, mods_cache_dir=mods_cache_dir, cf_api_key=cf_api_key, backend="tk")
+    if mode == "webui":
         return run_webui(meta_dir=meta_dir, mods_cache_dir=mods_cache_dir, cf_api_key=cf_api_key)
+    if mode == "shell":
+        return main(["shell"])
+
+    action = prompt_choice("Action", ("client", "server", "search"), "client")
 
     if action == "search":
         q = prompt_value("Search query (blank to browse)", "") or ""
@@ -22921,7 +22957,7 @@ def run_gui(
 # STEP 8: ZERO-DEPENDENCY BROWSER WEB UI (`webui` / `web`)
 # ============================================================
 
-WEBUI_HTML = """<!DOCTYPE html>
+WEBUI_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -22989,10 +23025,10 @@ WEBUI_HTML = """<!DOCTYPE html>
   .cmd-trigger:hover { border-color: var(--border-hi); color: var(--text); }
 
   .nav-label { color: var(--dim); font-size: 10px; letter-spacing: .08em; padding: 4px 6px 0; }
-  .nav-list { display: flex; flex-direction: column; gap: 4px; }
+  .nav-list { display: flex; flex-direction: column; gap: 3px; overflow-y: auto; min-height: 0; }
   .nav-btn {
     background: transparent; border: 1px solid transparent; color: var(--muted);
-    border-radius: 7px; padding: 8px 10px; cursor: pointer; text-align: left;
+    border-radius: 7px; padding: 6px 10px; cursor: pointer; text-align: left;
     display: flex; justify-content: space-between; align-items: center; font-weight: 500;
   }
   .nav-btn:hover { background: var(--card); color: var(--text); }
@@ -23891,8 +23927,8 @@ function appendLogs(lines) {
     if (ln.includes("[ERROR]") || ln.includes("Traceback")) div.className = "log-err";
     else if (ln.includes("[WARN]")) div.className = "log-warn";
     else if (ln.startsWith("> ")) div.className = "log-cmd";
-    else if (/\\[(AUTH|TUNNEL|PORT-FWD|INSTALL|COMBO)\\]/.test(ln)) div.className = "log-info";
-    else if (/\\[(HTTP|DOWNLOAD|MODS-CACHE|META)\\]/.test(ln)) div.className = "log-dim";
+    else if (/\[(AUTH|TUNNEL|PORT-FWD|INSTALL|COMBO)\]/.test(ln)) div.className = "log-info";
+    else if (/\[(HTTP|DOWNLOAD|MODS-CACHE|META)\]/.test(ln)) div.className = "log-dim";
     div.textContent = ln;
     el.appendChild(div);
   }
@@ -25915,6 +25951,11 @@ def run_webui(
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
 
             if path in ("/", "/index.html"):
                 body = WEBUI_HTML.encode("utf-8")
